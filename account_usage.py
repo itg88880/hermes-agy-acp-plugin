@@ -1,0 +1,1481 @@
+"""Per-account AGY usage accounting & official pricing (mirroring agy-max).
+
+Computes per-account request counts, cumulative/today/7d tokens, cache hit rate,
+cache savings, and equivalent API cost in USD/CNY from Hermes ``state.db`` AGY
+sessions and each session's ``transcript.jsonl`` (exact per-step model & tokens).
+
+Pricing follows the same official sources and matching logic as ``agy-max``:
+* Google AI Studio Standard API pricing (``https://aistudio.google.com/docs/pricing``)
+* Google Cloud Model Garden partner models (``https://cloud.google.com/model-garden/partner-models/pricing``)
+* USD -> CNY FX rate (``https://open.er-api.com/v6/latest/USD``)
+
+Never writes into ``agy-accounts/`` (keeps ``AccountStore`` inert on read); caches live
+under ``<profile>/cache/``.
+"""
+
+from __future__ import annotations
+
+from datetime import datetime, timedelta, timezone
+import json
+import logging
+import os
+from pathlib import Path
+import re
+import shutil
+import sqlite3
+import threading
+import time
+from typing import Any, Optional
+import urllib.request
+
+logger = logging.getLogger(__name__)
+
+OFFICIAL_SOURCE = "https://aistudio.google.com/docs/pricing"
+PARTNER_SOURCE = "https://cloud.google.com/model-garden/partner-models/pricing"
+FX_SOURCE = "https://open.er-api.com/v6/latest/USD"
+_VERIFIED_AT = "2026-11-29"
+_PRICING_TTL_S = 24 * 3600
+_FX_TTL_S = 24 * 3600
+_REFRESH_COOLDOWN_S = 1800
+_DEFAULT_FX_CNY = 6.7
+
+_AGY_MAX_DIR = Path.home() / ".gemini" / "antigravity" / "plugin_data" / "agy-max"
+_UUID_RE = re.compile(r"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$")
+_SUBAGENT_CID_RE = re.compile(
+    r'"conversationId"\s*:\s*"([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12})"'
+)
+_SYSTEM_SENDER_RE = re.compile(
+    r"\bsender=([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12})(?=\s)"
+)
+_ID_RE = re.compile(r"^[0-9a-f]{32}$")
+_MAX_SUBAGENT_DEPTH = 4
+_MAX_SUBAGENT_TRANSCRIPTS = 64
+
+# Built-in baseline rates (USD per 1M tokens; output includes thinking), synced with agy-max.
+_BASELINE_RATES: tuple[dict[str, Any], ...] = (
+    {
+        "model": "gemini-4-carbon",
+        "input": 2.0,
+        "output": 10.0,
+        "cache": 0.1,
+        "until": "2026-12-01",
+        "next": {"input": 4.0, "output": 20.0, "cache": 0.2},
+        "source": OFFICIAL_SOURCE,
+        "verifiedAt": _VERIFIED_AT,
+    },
+    {
+        "model": "gemini-4-argon",
+        "input": 2.0,
+        "output": 10.0,
+        "cache": 0.1,
+        "until": "2026-12-01",
+        "next": {"input": 4.0, "output": 20.0, "cache": 0.2},
+        "source": OFFICIAL_SOURCE,
+        "verifiedAt": _VERIFIED_AT,
+    },
+    {
+        "model": "gemini-4-neon",
+        "input": 3.0,
+        "output": 15.0,
+        "cache": 0.15,
+        "source": OFFICIAL_SOURCE,
+        "verifiedAt": _VERIFIED_AT,
+    },
+    {
+        "model": "gemini-4-hydrogen",
+        "input": 1.5,
+        "output": 7.5,
+        "cache": 0.075,
+        "source": OFFICIAL_SOURCE,
+        "verifiedAt": _VERIFIED_AT,
+    },
+    {
+        "model": "gemini-3.8-flash",
+        "input": 0.75,
+        "output": 3.75,
+        "cache": 0.075,
+        "until": "2027-01-01",
+        "next": {"input": 1.5, "output": 7.5, "cache": 0.15},
+        "source": OFFICIAL_SOURCE,
+        "verifiedAt": _VERIFIED_AT,
+    },
+    {
+        "model": "gemini-3.6-flash",
+        "input": 0.75,
+        "output": 3.75,
+        "cache": 0.075,
+        "until": "2027-01-01",
+        "next": {"input": 1.5, "output": 7.5, "cache": 0.15},
+        "source": OFFICIAL_SOURCE,
+        "verifiedAt": _VERIFIED_AT,
+    },
+    {
+        "model": "claude-haiku-5-5",
+        "input": 0.1,
+        "output": 0.5,
+        "cache": 0.01,
+        "cacheWrite": 0.125,
+        "source": PARTNER_SOURCE,
+        "verifiedAt": _VERIFIED_AT,
+    },
+    {
+        "model": "claude-sonnet-5-5",
+        "input": 2.0,
+        "output": 10.0,
+        "cache": 0.1,
+        "cacheWrite": 2.5,
+        "source": PARTNER_SOURCE,
+        "verifiedAt": _VERIFIED_AT,
+    },
+    {
+        "model": "claude-opus-5-5",
+        "input": 4.0,
+        "output": 20.0,
+        "cache": 0.2,
+        "cacheWrite": 5.0,
+        "source": PARTNER_SOURCE,
+        "verifiedAt": _VERIFIED_AT,
+    },
+    {
+        "model": "claude-opus-5",
+        "input": 5.0,
+        "output": 25.0,
+        "cache": 0.5,
+        "cacheWrite": 6.25,
+        "source": PARTNER_SOURCE,
+        "verifiedAt": _VERIFIED_AT,
+    },
+    {
+        "model": "claude-sonnet-5",
+        "input": 2.0,
+        "output": 10.0,
+        "cache": 0.2,
+        "cacheWrite": 2.5,
+        "source": PARTNER_SOURCE,
+        "verifiedAt": _VERIFIED_AT,
+    },
+    {
+        "model": "claude-opus-4-8",
+        "input": 5.0,
+        "output": 25.0,
+        "cache": 0.5,
+        "cacheWrite": 6.25,
+        "source": PARTNER_SOURCE,
+        "verifiedAt": _VERIFIED_AT,
+    },
+    {
+        "model": "claude-opus-4-7",
+        "input": 5.0,
+        "output": 25.0,
+        "cache": 0.5,
+        "cacheWrite": 6.25,
+        "source": PARTNER_SOURCE,
+        "verifiedAt": _VERIFIED_AT,
+    },
+    {
+        "model": "claude-opus-4-6",
+        "input": 5.0,
+        "output": 25.0,
+        "cache": 0.5,
+        "cacheWrite": 6.25,
+        "source": PARTNER_SOURCE,
+        "verifiedAt": _VERIFIED_AT,
+    },
+    {
+        "model": "claude-opus-4-5",
+        "input": 5.0,
+        "output": 25.0,
+        "cache": 0.5,
+        "cacheWrite": 6.25,
+        "source": PARTNER_SOURCE,
+        "verifiedAt": _VERIFIED_AT,
+    },
+    {
+        "model": "claude-sonnet-4-6",
+        "input": 3.0,
+        "output": 15.0,
+        "cache": 0.3,
+        "cacheWrite": 3.75,
+        "source": PARTNER_SOURCE,
+        "verifiedAt": _VERIFIED_AT,
+    },
+    {
+        "model": "claude-sonnet-4-5",
+        "input": 3.0,
+        "output": 15.0,
+        "cache": 0.3,
+        "cacheWrite": 3.75,
+        "source": PARTNER_SOURCE,
+        "verifiedAt": _VERIFIED_AT,
+    },
+    {
+        "model": "claude-haiku-4-5",
+        "input": 1.0,
+        "output": 5.0,
+        "cache": 0.05,
+        "cacheWrite": 1.25,
+        "source": PARTNER_SOURCE,
+        "verifiedAt": _VERIFIED_AT,
+    },
+)
+
+_lock = threading.Lock()
+_pricing_mem: dict[str, tuple[float, dict[str, Any]]] = {}
+_fx_mem: dict[str, tuple[float, dict[str, Any]]] = {}
+_refresh_attempt: dict[str, float] = {}
+_transcript_cache: dict[str, tuple[int, int, tuple[list[dict[str, Any]], list[str]]]] = {}
+_usage_cache: dict[str, tuple[float, str, dict[str, Any]]] = {}
+_TRANSCRIPT_CACHE_LIMIT = 512
+
+
+# --- pricing normalization & matching (agy-max parity) -----------------------
+
+def model_key(label: Any) -> str:
+    s = str(label or "").lower()
+    s = re.sub(r"\([^)]*\)", "", s).strip()
+    s = re.sub(r"\s+", "-", s)
+    s = re.sub(r"(claude-(?:opus|sonnet|haiku)-\d+)\.(\d+)", r"\1-\2", s)
+    return s
+
+
+def pricing_key(model: Any, role: str = "") -> str:
+    raw = str(model or "").strip()
+    if not raw:
+        return ""
+    if re.search(r"orchestrator", raw, re.I):
+        if role == "execution" and re.match(r"^orchestrator\b", raw, re.I):
+            return "gemini-4-hydrogen"
+        m = re.search(r"claude[\s-]*(opus|sonnet|haiku)[\s-]*(\d+)[.-](\d+)", raw, re.I)
+        if m:
+            return f"claude-{m.group(1).lower()}-{m.group(2)}-{m.group(3)}"
+        m = re.search(r"gemini[\s-]*(\d+(?:\.\d+)?)[\s-]*flash", raw, re.I)
+        if m:
+            return f"gemini-{m.group(1)}-flash"
+        for variant in ("hydrogen", "neon", "argon", "carbon"):
+            if re.search(variant, raw, re.I):
+                return f"gemini-4-{variant}"
+        return "gemini-4-hydrogen" if role == "execution" else "gemini-4-carbon"
+    return model_key(raw)
+
+
+def _match_rate(key: str, rates: list[dict[str, Any]]) -> Optional[dict[str, Any]]:
+    if not key or not rates:
+        return None
+    for r in rates:
+        if isinstance(r, dict) and r.get("model") == key:
+            return r
+    best: Optional[dict[str, Any]] = None
+    best_len = -1
+    for r in rates:
+        m = r.get("model") if isinstance(r, dict) else None
+        if isinstance(m, str) and key.startswith(m + "-") and len(m) > best_len:
+            best = r
+            best_len = len(m)
+    return best
+
+
+def _active_rate_for_date(
+    rate: dict[str, Any],
+    timestamp_ms: Optional[float],
+    *,
+    date_str: Optional[str] = None,
+) -> Optional[dict[str, Any]]:
+    if not date_str:
+        if timestamp_ms is not None and timestamp_ms > 0:
+            date_str = datetime.fromtimestamp(timestamp_ms / 1000.0, tz=timezone.utc).strftime("%Y-%m-%d")
+        else:
+            date_str = datetime.now(tz=timezone.utc).strftime("%Y-%m-%d")
+    until = rate.get("until")
+    if isinstance(until, str) and until and date_str >= until and isinstance(rate.get("next"), dict):
+        return rate["next"]
+    return rate
+
+
+def estimate_cost_detail(
+    model: Any,
+    input_tokens: int,
+    cache_read_tokens: int,
+    output_tokens: int,
+    *,
+    cache_write_tokens: int = 0,
+    timestamp_ms: Optional[float] = None,
+    date_str: Optional[str] = None,
+    rates: Optional[list[dict[str, Any]]] = None,
+    role: str = "",
+) -> tuple[Optional[float], float]:
+    """Return ``(cost_usd | None, cache_saved_usd)`` for one request/session."""
+    if not rates:
+        return None, 0.0
+    key = pricing_key(model, role=role)
+    rate = _match_rate(key, rates)
+    if rate is None:
+        return None, 0.0
+    active = _active_rate_for_date(rate, timestamp_ms, date_str=date_str)
+    if not active:
+        return None, 0.0
+    try:
+        in_p = float(active["input"])
+        out_p = float(active["output"])
+        cache_p = float(active["cache"])
+        cw_p = float(active.get("cacheWrite", in_p))
+    except (KeyError, TypeError, ValueError):
+        return None, 0.0
+    inp = max(0, int(input_tokens or 0))
+    cr = max(0, int(cache_read_tokens or 0))
+    cw = max(0, int(cache_write_tokens or 0))
+    out = max(0, int(output_tokens or 0))
+    cost = (inp * in_p + cr * cache_p + cw * cw_p + out * out_p) / 1_000_000.0
+    saved = max(0.0, cr * max(0.0, in_p - cache_p) / 1_000_000.0)
+    return cost, saved
+
+
+# --- official pricing & FX scrapers (same sources as agy-max) ----------------
+
+def parse_official_pricing(markdown: str, date_str: Optional[str] = None) -> list[dict[str, Any]]:
+    if not isinstance(markdown, str) or not markdown:
+        return []
+    today = date_str or datetime.now(tz=timezone.utc).strftime("%Y-%m-%d")
+    rates: list[dict[str, Any]] = []
+    for section in re.split(r"(?m)^## ", markdown)[1:]:
+        m = re.search(r'id="(gemini-[^"]+)"', section, re.I)
+        if not m:
+            continue
+        mid = m.group(1)
+        if re.search(r"image|live|tts|embedding|robotics", mid, re.I):
+            continue
+        parts = re.split(r'tab title="Standard"', section, maxsplit=1)
+        if len(parts) < 2:
+            continue
+        standard = parts[1].split("{% /tab %}", 1)[0]
+
+        def _prices(label: str) -> list[float]:
+            sp = re.split(rf"\* {re.escape(label)}[^\n]*\n", standard, maxsplit=1, flags=re.I)
+            if len(sp) < 2:
+                return []
+            chunk = re.split(r"\n\s*---", sp[1], maxsplit=1)[0]
+            return [float(x) for x in re.findall(r"\$([\d.]+)", chunk)]
+
+        inp, out, cache = _prices("Input price"), _prices("Output price"), _prices("Context caching price")
+        if not inp or not out or not cache:
+            continue
+        entry: dict[str, Any] = {
+            "model": mid,
+            "input": inp[0],
+            "output": out[0],
+            "cache": cache[0],
+            "source": OFFICIAL_SOURCE,
+            "verifiedAt": today,
+        }
+        fm = re.search(r"starting ([A-Z][a-z]+ \d{1,2}, \d{4})", standard, re.I)
+        if fm and len(inp) > 1 and len(out) > 1 and len(cache) > 1:
+            try:
+                dt = datetime.strptime(fm.group(1), "%B %d, %Y")
+                entry["until"] = dt.strftime("%Y-%m-%d")
+                entry["next"] = {"input": inp[1], "output": out[1], "cache": cache[1]}
+            except ValueError:
+                pass
+        if "until" not in entry and any(len(vals) > 1 for vals in (inp, out, cache)):
+            continue
+        rates.append(entry)
+    return rates
+
+
+def parse_partner_pricing(html: str, date_str: Optional[str] = None) -> list[dict[str, Any]]:
+    if not isinstance(html, str) or not html:
+        return []
+    today = date_str or datetime.now(tz=timezone.utc).strftime("%Y-%m-%d")
+    matches = [
+        (m.group(1).lower(), m.group(2).replace(".", "-"), m.start())
+        for m in re.finditer(r">\s*(?:Claude\s+)?(Opus|Sonnet|Haiku)\s+(\d+(?:\.\d+)?)\s*<", html, re.I)
+    ]
+    seen: set[str] = set()
+    rates: list[dict[str, Any]] = []
+    for idx, (family, version, start) in enumerate(matches):
+        mid = f"claude-{family}-{version}"
+        if mid in seen:
+            continue
+        end = min(matches[idx + 1][2] if idx + 1 < len(matches) else len(html), start + 6500)
+        text = re.sub(r"\s+", " ", re.sub(r"<[^>]+>", " ", html[start:end]))
+        m_in = re.search(r"\bInput\s*\$([\d.]+)", text, re.I)
+        m_out = re.search(r"\bOutput\s*\$([\d.]+)", text, re.I)
+        m_cache = re.search(r"\bCache\s+(?:Hit|Read)\s*\$([\d.]+)", text, re.I)
+        if not (m_in and m_out and m_cache):
+            continue
+        seen.add(mid)
+        entry: dict[str, Any] = {
+            "model": mid,
+            "input": float(m_in.group(1)),
+            "output": float(m_out.group(1)),
+            "cache": float(m_cache.group(1)),
+            "source": PARTNER_SOURCE,
+            "verifiedAt": today,
+        }
+        m_cw = re.search(r"\b5m\s+Cache\s+Write\s*\$([\d.]+)", text, re.I)
+        if m_cw:
+            entry["cacheWrite"] = float(m_cw.group(1))
+            entry["cacheWriteTtl"] = "5m"
+        rates.append(entry)
+    return rates
+
+
+def _merge_defaults(rates: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    present = {r.get("model") for r in rates if isinstance(r, dict) and r.get("model")}
+    merged = [dict(r) for r in rates if isinstance(r, dict) and r.get("model")]
+    for base in _BASELINE_RATES:
+        if base["model"] not in present:
+            merged.append(dict(base))
+    return merged
+
+
+def _cache_dir(profile_dir: str | Path) -> Path:
+    return Path(profile_dir) / "cache"
+
+
+def _write_json_atomic(path: Path, data: Any) -> None:
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = path.with_name(f".{path.name}.{os.getpid()}.{threading.get_ident()}.tmp")
+        tmp.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
+        os.replace(tmp, path)
+    except OSError:
+        pass
+
+
+def _parse_iso_ts(value: Any) -> Optional[float]:
+    if isinstance(value, (int, float)) and value > 0:
+        return float(value) / 1000.0 if value > 1e12 else float(value)
+    if not isinstance(value, str) or not value.strip():
+        return None
+    s = value.strip()
+    if s.endswith("Z"):
+        s = s[:-1] + "+00:00"
+    try:
+        return datetime.fromisoformat(s).timestamp()
+    except ValueError:
+        return None
+
+
+def _http_get_text(url: str, *, accept: Optional[str] = None, timeout: float = 8.0) -> Optional[str]:
+    headers = {"User-Agent": "hermes-agy-acp-pricing/1.0"}
+    if accept:
+        headers["Accept"] = accept
+    req = urllib.request.Request(url, headers=headers)
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            if getattr(resp, "status", 200) != 200:
+                return None
+            return resp.read().decode("utf-8", errors="replace")
+    except Exception:
+        return None
+
+
+def refresh_pricing(profile_dir: str | Path, *, include_fx: bool = True) -> dict[str, Any]:
+    """Fetch official AI Studio + Partner pricing (and optional FX rate) to plugin cache."""
+    pkey = str(Path(profile_dir).resolve())
+    existing = load_pricing(profile_dir, allow_bg_refresh=False)
+    main_text = _http_get_text(OFFICIAL_SOURCE, accept="text/markdown", timeout=9.0)
+    partner_text = _http_get_text(PARTNER_SOURCE, timeout=8.0)
+
+    official_rates = parse_official_pricing(main_text or "")
+    partner_rates = parse_partner_pricing(partner_text or "")
+    if official_rates or partner_rates:
+        kept_official = official_rates or [
+            r for r in existing["rates"] if not str(r.get("model", "")).startswith("claude-")
+        ]
+        kept_partner = partner_rates or [
+            r for r in existing["rates"] if str(r.get("model", "")).startswith("claude-")
+        ]
+        data = {
+            "rates": _merge_defaults(kept_official + kept_partner),
+            "checkedAt": datetime.now(tz=timezone.utc).isoformat().replace("+00:00", "Z"),
+            "source": OFFICIAL_SOURCE,
+            "status": "live",
+        }
+        _write_json_atomic(_cache_dir(profile_dir) / "agy-pricing.json", data)
+        with _lock:
+            _pricing_mem[pkey] = (time.monotonic() + 300.0, data)
+            _usage_cache.pop(pkey, None)
+        result = data
+    else:
+        result = existing
+
+    if include_fx:
+        _refresh_fx_rate(profile_dir)
+    return result
+
+
+def _refresh_fx_rate(profile_dir: str | Path) -> dict[str, Any]:
+    pkey = str(Path(profile_dir).resolve())
+    text = _http_get_text(FX_SOURCE, timeout=6.0)
+    if text:
+        try:
+            rate = float(json.loads(text).get("rates", {}).get("CNY"))
+            if 3.0 <= rate <= 15.0:
+                data = {"rate": round(rate, 4), "at": int(time.time() * 1000), "source": "live"}
+                _write_json_atomic(_cache_dir(profile_dir) / "agy-fx-rate.json", data)
+                with _lock:
+                    _fx_mem[pkey] = (time.monotonic() + 3600.0, data)
+                return data
+        except Exception:
+            pass
+    return load_fx_rate(profile_dir, allow_bg_refresh=False)
+
+
+def _schedule_bg_refresh(profile_dir: str | Path) -> None:
+    pkey = str(Path(profile_dir).resolve())
+    now = time.monotonic()
+    with _lock:
+        last = _refresh_attempt.get(pkey, 0.0)
+        if now - last < _REFRESH_COOLDOWN_S:
+            return
+        _refresh_attempt[pkey] = now
+
+    def _run() -> None:
+        try:
+            refresh_pricing(profile_dir, include_fx=True)
+        except Exception:
+            pass
+
+    threading.Thread(target=_run, daemon=True, name="agy-pricing-refresh").start()
+
+
+def load_pricing(profile_dir: str | Path, *, allow_bg_refresh: bool = True) -> dict[str, Any]:
+    """Load newest cached pricing (plugin cache or agy-max cache), else built-in baseline."""
+    pkey = str(Path(profile_dir).resolve())
+    now_m = time.monotonic()
+    with _lock:
+        cached = _pricing_mem.get(pkey)
+        if cached is not None and now_m < cached[0]:
+            return cached[1]
+
+    candidates = [
+        _cache_dir(profile_dir) / "agy-pricing.json",
+        _AGY_MAX_DIR / "pricing.json",
+    ]
+    best_data: Optional[dict[str, Any]] = None
+    best_ts = -1.0
+    for path in candidates:
+        try:
+            if not path.is_file():
+                continue
+            raw = json.loads(path.read_text(encoding="utf-8"))
+            if not isinstance(raw, dict) or not isinstance(raw.get("rates"), list) or not raw["rates"]:
+                continue
+            ts = _parse_iso_ts(raw.get("checkedAt")) or path.stat().st_mtime
+            if ts > best_ts:
+                best_ts = ts
+                best_data = {
+                    "rates": _merge_defaults(raw["rates"]),
+                    "checkedAt": raw.get("checkedAt") or _VERIFIED_AT,
+                    "source": raw.get("source") or OFFICIAL_SOURCE,
+                    "status": raw.get("status") or "cache",
+                }
+        except Exception:
+            continue
+
+    if best_data is None:
+        best_data = {
+            "rates": [dict(r) for r in _BASELINE_RATES],
+            "checkedAt": _VERIFIED_AT,
+            "source": OFFICIAL_SOURCE,
+            "status": "snapshot",
+        }
+        stale = True
+    else:
+        stale = (time.time() - best_ts) > _PRICING_TTL_S
+
+    with _lock:
+        _pricing_mem[pkey] = (now_m + 300.0, best_data)
+    if allow_bg_refresh and stale:
+        _schedule_bg_refresh(profile_dir)
+    return best_data
+
+
+def load_fx_rate(profile_dir: str | Path, *, allow_bg_refresh: bool = True) -> dict[str, Any]:
+    pkey = str(Path(profile_dir).resolve())
+    now_m = time.monotonic()
+    with _lock:
+        cached = _fx_mem.get(pkey)
+        if cached is not None and now_m < cached[0]:
+            return cached[1]
+
+    candidates = [
+        _cache_dir(profile_dir) / "agy-fx-rate.json",
+        _AGY_MAX_DIR / "fx-rate.json",
+    ]
+    best: Optional[dict[str, Any]] = None
+    best_at = -1.0
+    for path in candidates:
+        try:
+            if not path.is_file():
+                continue
+            raw = json.loads(path.read_text(encoding="utf-8"))
+            rate = float(raw.get("rate"))
+            if not (3.0 <= rate <= 15.0):
+                continue
+            at = _parse_iso_ts(raw.get("at")) or path.stat().st_mtime
+            if at > best_at:
+                best_at = at
+                best = {"rate": round(rate, 4), "at": int(at * 1000), "source": "cache"}
+        except Exception:
+            continue
+
+    stale = best is None or (time.time() - best_at) > _FX_TTL_S
+    if best is None:
+        best = {"rate": _DEFAULT_FX_CNY, "at": None, "source": "fallback"}
+    with _lock:
+        _fx_mem[pkey] = (now_m + 1800.0, best)
+    if allow_bg_refresh and stale:
+        _schedule_bg_refresh(profile_dir)
+    return best
+
+
+# --- per-account usage aggregation from state.db + transcript.jsonl ----------
+
+def _transcript_path_ro(agy_sid: str, managed_home: Optional[Path] = None) -> Optional[Path]:
+    sid = str(agy_sid or "").strip()
+    if not _UUID_RE.fullmatch(sid):
+        return None
+    try:
+        base = managed_home if managed_home is not None else Path.home()
+        root = (base / ".gemini" / "antigravity-cli" / "brain").resolve()
+        candidate = (root / sid / ".system_generated" / "logs" / "transcript.jsonl").resolve()
+        candidate.relative_to(root)
+        return candidate if candidate.is_file() else None
+    except Exception:
+        return None
+
+
+def _read_transcript_data(path: Path) -> tuple[list[dict[str, Any]], list[str]]:
+    """Parse ``PLANNER_RESPONSE`` usage events and referenced ACP subagent UUIDs from one transcript."""
+    try:
+        st = path.stat()
+    except OSError:
+        return [], []
+    key = str(path)
+    with _lock:
+        cached = _transcript_cache.get(key)
+        if cached is not None and cached[0] == st.st_mtime_ns and cached[1] == st.st_size:
+            return cached[2]
+
+    events: list[dict[str, Any]] = []
+    child_sids: list[str] = []
+    seen_children: set[str] = set()
+    try:
+        with path.open("r", encoding="utf-8", errors="replace") as fh:
+            for line in fh:
+                is_planner = '"PLANNER_RESPONSE"' in line
+                has_child_ref = ("conversationId" in line and '"GENERIC"' in line) or (
+                    "sender=" in line and '"SYSTEM_MESSAGE"' in line
+                )
+                if not is_planner and not has_child_ref:
+                    continue
+                try:
+                    obj = json.loads(line)
+                except ValueError:
+                    continue
+                if not isinstance(obj, dict):
+                    continue
+                rec_type = obj.get("type")
+                if rec_type == "PLANNER_RESPONSE":
+                    ts_s = _parse_iso_ts(obj.get("created_at"))
+                    def _safe_nonneg_int(val: Any) -> int:
+                        try:
+                            return max(0, int(val or 0))
+                        except (TypeError, ValueError):
+                            return 0
+                    events.append({
+                        "model": str(obj.get("model") or "").strip(),
+                        "in": _safe_nonneg_int(obj.get("input_tokens")),
+                        "cr": _safe_nonneg_int(obj.get("cache_read_tokens")),
+                        "cw": _safe_nonneg_int(obj.get("cache_write_tokens")),
+                        "out": _safe_nonneg_int(obj.get("output_tokens")),
+                        "ts_ms": int(ts_s * 1000) if ts_s is not None else None,
+                    })
+                elif rec_type == "GENERIC":
+                    content = obj.get("content")
+                    if isinstance(content, str) and (
+                        "Created the following subagent" in content
+                        or "logAbsoluteUri" in content
+                        or ("subagent" in content.lower() and "conversationId" in content)
+                    ):
+                        for cid in _SUBAGENT_CID_RE.findall(content):
+                            cid_low = cid.lower()
+                            if cid_low not in seen_children:
+                                seen_children.add(cid_low)
+                                child_sids.append(cid)
+                elif rec_type == "SYSTEM_MESSAGE":
+                    content = obj.get("content")
+                    if isinstance(content, str):
+                        for cid in _SYSTEM_SENDER_RE.findall(content):
+                            cid_low = cid.lower()
+                            if cid_low not in seen_children:
+                                seen_children.add(cid_low)
+                                child_sids.append(cid)
+    except OSError:
+        return [], []
+
+    parsed = (events, child_sids)
+    with _lock:
+        if len(_transcript_cache) >= _TRANSCRIPT_CACHE_LIMIT and key not in _transcript_cache:
+            _transcript_cache.pop(next(iter(_transcript_cache)))
+        _transcript_cache[key] = (st.st_mtime_ns, st.st_size, parsed)
+    return parsed
+
+
+def _read_transcript_events(path: Path) -> list[dict[str, Any]]:
+    return _read_transcript_data(path)[0]
+
+
+def _collect_descendant_transcripts(
+    agy_sid: str,
+    managed_home: Optional[Path],
+    *,
+    extra_child_sids: tuple[str, ...] | list[str] = (),
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]], list[str]]:
+    """Return ``(parent_events, child_events, descendant_sids)`` for one AGY session tree."""
+    root_sid = str(agy_sid or "").strip()
+    parent_events: list[dict[str, Any]] = []
+    queue: list[tuple[str, int]] = []
+    visited: set[str] = set()
+    if root_sid and _UUID_RE.fullmatch(root_sid):
+        visited.add(root_sid.lower())
+        tpath = _transcript_path_ro(root_sid, managed_home)
+        if tpath is not None:
+            p_events, p_children = _read_transcript_data(tpath)
+            parent_events = list(p_events)
+            for cid in p_children:
+                if _UUID_RE.fullmatch(cid) and cid.lower() not in visited:
+                    visited.add(cid.lower())
+                    queue.append((cid, 1))
+
+    for cid in extra_child_sids or ():
+        s = str(cid or "").strip()
+        if s and _UUID_RE.fullmatch(s) and s.lower() not in visited:
+            visited.add(s.lower())
+            queue.append((s, 1))
+
+    child_events: list[dict[str, Any]] = []
+    descendants: list[str] = []
+    idx = 0
+    while idx < len(queue) and len(descendants) < _MAX_SUBAGENT_TRANSCRIPTS:
+        cid, depth = queue[idx]
+        idx += 1
+        cpath = _transcript_path_ro(cid, managed_home)
+        if cpath is None:
+            continue
+        descendants.append(cid)
+        c_events, grand_children = _read_transcript_data(cpath)
+        if c_events:
+            child_events.extend(c_events)
+        if depth < _MAX_SUBAGENT_DEPTH:
+            for gcid in grand_children:
+                if (
+                    _UUID_RE.fullmatch(gcid)
+                    and gcid.lower() not in visited
+                    and (len(descendants) + (len(queue) - idx)) < _MAX_SUBAGENT_TRANSCRIPTS
+                ):
+                    visited.add(gcid.lower())
+                    queue.append((gcid, depth + 1))
+
+    return parent_events, child_events, descendants
+
+
+def _state_account(state: dict[str, Any]) -> Optional[str]:
+    if state.get("provider") != "agy-acp" or not state.get("session_id"):
+        return None
+    account = state.get("account_id") or "system"
+    if account == "system":
+        return "system"
+    return account if isinstance(account, str) and _ID_RE.fullmatch(account) else None
+
+
+def _display_model_key(model: Any) -> str:
+    mk = pricing_key(model) or str(model or "unknown")
+    mk = re.sub(r"-(?:low|medium|high|xhigh|extra-high|max|minimal)$", "", mk)
+    return re.sub(r"-tiered$", "", mk)
+
+
+def _new_bucket() -> dict[str, Any]:
+    return {
+        "requests": 0,
+        "sessions": 0,
+        "input_tokens": 0,
+        "cache_read_tokens": 0,
+        "cache_write_tokens": 0,
+        "output_tokens": 0,
+        "total_tokens": 0,
+        "cost_usd": 0.0,
+        "cache_saved_usd": 0.0,
+        "unpriced_requests": 0,
+    }
+
+
+def _add_event(
+    bucket: dict[str, Any],
+    *,
+    requests: int,
+    inp: int,
+    cr: int,
+    cw: int,
+    out: int,
+    cost: Optional[float],
+    saved: float,
+) -> None:
+    bucket["requests"] += requests
+    bucket["input_tokens"] += inp
+    bucket["cache_read_tokens"] += cr
+    bucket["cache_write_tokens"] += cw
+    bucket["output_tokens"] += out
+    bucket["total_tokens"] += inp + cr + cw + out
+    if cost is None:
+        bucket["unpriced_requests"] += requests
+    else:
+        bucket["cost_usd"] += cost
+        bucket["cache_saved_usd"] += saved
+
+
+def _finalize_bucket(bucket: dict[str, Any], fx_rate: float) -> dict[str, Any]:
+    prompt_total = bucket["input_tokens"] + bucket["cache_read_tokens"]
+    cache_hit_pct = round(bucket["cache_read_tokens"] * 100.0 / prompt_total, 1) if prompt_total > 0 else None
+    cost_usd = round(bucket["cost_usd"], 4)
+    saved_usd = round(bucket["cache_saved_usd"], 4)
+    return {
+        "requests": bucket["requests"],
+        "sessions": bucket["sessions"],
+        "input_tokens": bucket["input_tokens"],
+        "cache_read_tokens": bucket["cache_read_tokens"],
+        "cache_write_tokens": bucket["cache_write_tokens"],
+        "output_tokens": bucket["output_tokens"],
+        "total_tokens": bucket["total_tokens"],
+        "cost_usd": cost_usd,
+        "cost_cny": round(cost_usd * fx_rate, 2),
+        "cache_saved_usd": saved_usd,
+        "cache_hit_pct": cache_hit_pct,
+        "unpriced_requests": bucket["unpriced_requests"],
+    }
+
+
+_LEDGER_VERSION = 1
+_ledger_lock = threading.Lock()
+
+
+def _ledger_path(profile_dir: str | Path) -> Path:
+    return _cache_dir(profile_dir) / "agy-usage-ledger.json"
+
+
+def _local_day_str(ts_ms: Optional[float]) -> str:
+    if ts_ms is not None and ts_ms > 0:
+        try:
+            return datetime.fromtimestamp(ts_ms / 1000.0).astimezone().strftime("%Y-%m-%d")
+        except (OSError, OverflowError, ValueError):
+            pass
+    return datetime.now().astimezone().strftime("%Y-%m-%d")
+
+
+def _session_days_from_source(
+    *,
+    agy_sid: str,
+    sess_model: str,
+    api_calls: int,
+    s_in: int,
+    s_cr: int,
+    s_cw: int,
+    s_out: int,
+    session_ts_ms: Optional[int],
+    managed_home: Optional[Path],
+    extra_child_sids: tuple[str, ...] | list[str] = (),
+) -> dict[str, dict[str, list[int]]]:
+    """Build ``{YYYY-MM-DD: {display_model: [reqs, in, cr, cw, out]}}`` for one Hermes AGY session.
+
+    Includes both the parent AGY session's ``PLANNER_RESPONSE`` events and any ACP subagent
+    transcripts spawned from it (recursively deduplicated by conversation UUID).
+    """
+    days: dict[str, dict[str, list[int]]] = {}
+
+    def _accum(day: str, mk: str, reqs: int, inp: int, cr: int, cw: int, out: int) -> None:
+        if reqs <= 0 and (inp + cr + cw + out) <= 0:
+            return
+        dmap = days.setdefault(day, {})
+        vec = dmap.get(mk)
+        if vec is None:
+            dmap[mk] = [reqs, inp, cr, cw, out]
+        else:
+            vec[0] += reqs
+            vec[1] += inp
+            vec[2] += cr
+            vec[3] += cw
+            vec[4] += out
+
+    def _accum_events(evs: list[dict[str, Any]]) -> None:
+        for ev in evs:
+            model_name = ev["model"] or sess_model
+            ts_ms = ev["ts_ms"] if ev["ts_ms"] is not None else session_ts_ms
+            _accum(
+                _local_day_str(ts_ms),
+                _display_model_key(model_name),
+                1,
+                ev["in"],
+                ev["cr"],
+                ev["cw"],
+                ev["out"],
+            )
+
+    parent_events, child_events, _ = _collect_descendant_transcripts(
+        agy_sid, managed_home, extra_child_sids=extra_child_sids,
+    )
+    if parent_events:
+        _accum_events(parent_events)
+    else:
+        req_n = max(0, int(api_calls or 0))
+        inp = max(0, int(s_in or 0))
+        cr = max(0, int(s_cr or 0))
+        cw = max(0, int(s_cw or 0))
+        out = max(0, int(s_out or 0))
+        _accum(_local_day_str(session_ts_ms), _display_model_key(sess_model), req_n, inp, cr, cw, out)
+
+    if child_events:
+        _accum_events(child_events)
+    return days
+
+
+def _days_totals(days: dict[str, Any]) -> tuple[int, int]:
+    reqs = 0
+    toks = 0
+    if not isinstance(days, dict):
+        return 0, 0
+    for dmap in days.values():
+        if not isinstance(dmap, dict):
+            continue
+        for vec in dmap.values():
+            if isinstance(vec, list) and len(vec) >= 5:
+                reqs += max(0, int(vec[0] or 0))
+                toks += sum(max(0, int(v or 0)) for v in vec[1:5])
+    return reqs, toks
+
+
+def _read_ledger(profile_dir: str | Path) -> dict[str, Any]:
+    path = _ledger_path(profile_dir)
+    try:
+        if not path.is_file():
+            return {"version": _LEDGER_VERSION, "sessions": {}}
+        raw = json.loads(path.read_text(encoding="utf-8"))
+        if isinstance(raw, dict) and isinstance(raw.get("sessions"), dict):
+            return raw
+    except Exception:
+        pass
+    return {"version": _LEDGER_VERSION, "sessions": {}}
+
+
+def _write_ledger(profile_dir: str | Path, ledger: dict[str, Any]) -> None:
+    path = _ledger_path(profile_dir)
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = path.with_name(f".{path.name}.{os.getpid()}.{threading.get_ident()}.tmp")
+        tmp.write_text(json.dumps(ledger, ensure_ascii=False, separators=(",", ":")), encoding="utf-8")
+        try:
+            os.chmod(tmp, 0o600)
+        except OSError:
+            pass
+        os.replace(tmp, path)
+    except OSError:
+        pass
+
+
+def _merge_ledger_entry(
+    sessions: dict[str, Any],
+    *,
+    account_id: str,
+    agy_sid: str,
+    hermes_sid: str,
+    days: dict[str, dict[str, list[int]]],
+    mark_deleted: bool = False,
+) -> bool:
+    """Upsert one session into *sessions*; returns True if the ledger changed."""
+    if not days and not mark_deleted:
+        return False
+    key = f"{account_id}:{agy_sid}" if agy_sid else f"{account_id}:hermes:{hermes_sid}"
+    existing = sessions.get(key)
+    new_reqs, new_toks = _days_totals(days)
+    changed = False
+
+    if not isinstance(existing, dict):
+        if not days:
+            return False
+        sessions[key] = {
+            "account_id": account_id,
+            "agy_sid": agy_sid,
+            "hermes_sid": hermes_sid,
+            "deleted": bool(mark_deleted),
+            "updated_at": int(time.time()),
+            "days": days,
+        }
+        return True
+
+    old_days = existing.get("days") if isinstance(existing.get("days"), dict) else {}
+    old_reqs, old_toks = _days_totals(old_days)
+    # Only replace days when the fresh scan has at least as much recorded usage (guards against
+    # partial/deleted transcript reads overwriting a complete snapshot).
+    if days and (new_reqs > old_reqs or new_toks > old_toks or (new_reqs == old_reqs and new_toks == old_toks and days != old_days)):
+        existing["days"] = days
+        existing["updated_at"] = int(time.time())
+        changed = True
+    if hermes_sid and existing.get("hermes_sid") != hermes_sid:
+        existing["hermes_sid"] = hermes_sid
+        changed = True
+    if mark_deleted and not existing.get("deleted"):
+        existing["deleted"] = True
+        existing["updated_at"] = int(time.time())
+        changed = True
+    return changed
+
+
+def _resolve_managed_home(profile_path: Path, account_id: str, homes_dir: Optional[Path] = None) -> Optional[Path]:
+    if account_id == "system":
+        return None
+    if not _ID_RE.fullmatch(account_id):
+        return None
+    root = (homes_dir if homes_dir is not None else (profile_path / "agy-accounts" / "homes")).resolve()
+    cand = root / account_id
+    try:
+        if cand.is_symlink() or not cand.is_dir():
+            return None
+        resolved = cand.resolve()
+        resolved.relative_to(root)
+        return resolved
+    except Exception:
+        return None
+
+
+def snapshot_sessions_before_delete(
+    profile_dir: str | Path,
+    records: list[dict[str, Any]],
+    *,
+    mark_deleted: bool = True,
+    homes_dir: Optional[Path] = None,
+) -> int:
+    """Persist Hermes AGY session usage into ``agy-usage-ledger.json`` before deleting files."""
+    if not records:
+        return 0
+    profile_path = Path(profile_dir).resolve()
+    saved = 0
+    with _ledger_lock:
+        ledger = _read_ledger(profile_path)
+        sessions = ledger.setdefault("sessions", {})
+        dirty = False
+        for rec in records:
+            acct = str(rec.get("account_id") or "").strip()
+            agy_sid = str(rec.get("agy_sid") or "").strip()
+            hermes_sid = str(rec.get("hermes_sid") or "").strip()
+            if not acct or (acct != "system" and not _ID_RE.fullmatch(acct)):
+                continue
+            managed_home = _resolve_managed_home(profile_path, acct, homes_dir=homes_dir)
+            ts_s = rec.get("ts_s")
+            ts_ms = int(float(ts_s) * 1000) if isinstance(ts_s, (int, float)) and ts_s > 0 else None
+            extra_kids = rec.get("extra_child_sids")
+            days = _session_days_from_source(
+                agy_sid=agy_sid,
+                sess_model=str(rec.get("model") or ""),
+                api_calls=int(rec.get("api_calls") or 0),
+                s_in=int(rec.get("input_tokens") or 0),
+                s_cr=int(rec.get("cache_read_tokens") or 0),
+                s_cw=int(rec.get("cache_write_tokens") or 0),
+                s_out=int(rec.get("output_tokens") or 0),
+                session_ts_ms=ts_ms,
+                managed_home=managed_home,
+                extra_child_sids=list(extra_kids) if isinstance(extra_kids, (list, tuple, set)) else None,
+            )
+            if _merge_ledger_entry(
+                sessions,
+                account_id=acct,
+                agy_sid=agy_sid,
+                hermes_sid=hermes_sid,
+                days=days,
+                mark_deleted=mark_deleted,
+            ):
+                dirty = True
+                saved += 1
+        if dirty:
+            _write_ledger(profile_path, ledger)
+    with _lock:
+        _usage_cache.pop(str(profile_path), None)
+    return saved
+
+
+def cleanup_agy_session_files(
+    profile_dir: str | Path,
+    account_id: str,
+    agy_sid: str,
+    *,
+    homes_dir: Optional[Path] = None,
+) -> dict[str, Any]:
+    """Safely remove local AGY conversation DB + brain directory for one deleted Hermes session.
+
+    Strict confinement: requires UUID ``agy_sid``, refuses symlinks, verifies ``relative_to``,
+    and evicts any live pooled ACP process first so SQLite WAL handles close cleanly.
+    """
+    result: dict[str, Any] = {"removed_files": [], "removed_brain": False}
+    sid = str(agy_sid or "").strip()
+    if not _UUID_RE.fullmatch(sid):
+        return result
+    acct = str(account_id or "").strip()
+    profile_path = Path(profile_dir).resolve()
+    if acct == "system":
+        base = Path.home()
+    else:
+        managed = _resolve_managed_home(profile_path, acct, homes_dir=homes_dir)
+        if managed is None:
+            return result
+        base = managed
+
+    # Discover ACP subagent conversation UUIDs before deleting the parent transcript.
+    managed_for_scan = None if acct == "system" else base
+    _, _, descendant_sids = _collect_descendant_transcripts(sid, managed_for_scan)
+    target_sids = [sid, *[c for c in descendant_sids if _UUID_RE.fullmatch(c)]]
+    result["removed_children"] = 0
+
+    # Evict any idle pooled ACP process holding open handles to this AGY session DB.
+    try:
+        from . import acp_client
+        for tsid in target_sids:
+            acp_client.evict_pooled_session(tsid, close_bridges=True)
+    except Exception:
+        pass
+
+    agy_root = base / ".gemini" / "antigravity-cli"
+    if agy_root.is_symlink() or not agy_root.is_dir():
+        return result
+    agy_root_resolved = agy_root.resolve()
+
+    conv_dir = agy_root_resolved / "conversations"
+    conv_root = conv_dir.resolve() if (not conv_dir.is_symlink() and conv_dir.is_dir()) else None
+    brain_dir = agy_root_resolved / "brain"
+    brain_root = brain_dir.resolve() if (not brain_dir.is_symlink() and brain_dir.is_dir()) else None
+
+    for idx_t, tsid in enumerate(target_sids):
+        removed_this_child = False
+        # 1. Remove conversations/<uuid>.db (+ -wal/-shm/-journal)
+        if conv_root is not None:
+            for suffix in (".db", ".db-wal", ".db-shm", ".db-journal"):
+                target = conv_root / f"{tsid}{suffix}"
+                try:
+                    if target.is_symlink() or not target.exists():
+                        continue
+                    resolved = target.resolve()
+                    resolved.relative_to(conv_root)
+                    if resolved.is_file():
+                        resolved.unlink()
+                        result["removed_files"].append(str(resolved))
+                        removed_this_child = True
+                except Exception:
+                    logger.debug("agy cleanup: failed to unlink %s", target, exc_info=True)
+
+        # 2. Remove brain/<uuid>/
+        if brain_root is not None:
+            target_dir = brain_root / tsid
+            try:
+                if not target_dir.is_symlink() and target_dir.is_dir():
+                    resolved_dir = target_dir.resolve()
+                    resolved_dir.relative_to(brain_root)
+                    if resolved_dir != brain_root:
+                        tpath_key = str((resolved_dir / ".system_generated" / "logs" / "transcript.jsonl").resolve())
+                        shutil.rmtree(resolved_dir)
+                        if idx_t == 0:
+                            result["removed_brain"] = True
+                        else:
+                            removed_this_child = True
+                        with _lock:
+                            _transcript_cache.pop(tpath_key, None)
+            except Exception:
+                logger.debug("agy cleanup: failed to remove brain dir %s", target_dir, exc_info=True)
+
+        if idx_t > 0 and removed_this_child:
+            result["removed_children"] += 1
+
+    return result
+
+
+def _db_stamp(db: Path, ledger: Path) -> str:
+    parts = []
+    for p in (db, Path(f"{db}-wal"), ledger):
+        try:
+            st = p.stat()
+            parts.append(f"{st.st_mtime_ns}:{st.st_size}")
+        except OSError:
+            parts.append("")
+    return "|".join(parts)
+
+
+def collect_accounts_usage(profile_dir: str | Path, *, store: Any = None) -> dict[str, Any]:
+    """Compute per-account usage stats for *profile_dir* (live state.db + persistent ledger).
+
+    Returns ``{"by_account": {account_id: {...}}, "pricing": {...}, "fx_cny": float}``.
+    """
+    profile_path = Path(profile_dir).resolve()
+    pkey = str(profile_path)
+    pricing = load_pricing(profile_path)
+    fx = load_fx_rate(profile_path)
+    fx_rate = float(fx.get("rate") or _DEFAULT_FX_CNY)
+    rates = pricing.get("rates") or []
+
+    db_path = profile_path / "state.db"
+    ledger_path = _ledger_path(profile_path)
+    local_now = datetime.now().astimezone()
+    today_str = local_now.strftime("%Y-%m-%d")
+    week_cutoff_str = (local_now - timedelta(days=6)).strftime("%Y-%m-%d")
+    stamp = f"{_db_stamp(db_path, ledger_path)}|{pricing.get('checkedAt')}|{fx_rate}|{today_str}"
+
+    now_m = time.monotonic()
+    with _lock:
+        cached = _usage_cache.get(pkey)
+        if cached is not None and now_m < cached[0] and cached[1] == stamp:
+            return cached[2]
+
+    rows = []
+    children_by_parent: dict[str, list[str]] = {}
+    if db_path.is_file():
+        try:
+            conn = sqlite3.connect(f"{db_path.as_uri()}?mode=ro", uri=True, timeout=2.0)
+            try:
+                rows = conn.execute(
+                    """
+                    SELECT id, model, model_config,
+                           COALESCE(api_call_count, 0),
+                           COALESCE(input_tokens, 0),
+                           COALESCE(cache_read_tokens, 0),
+                           COALESCE(cache_write_tokens, 0),
+                           COALESCE(output_tokens, 0),
+                           started_at, ended_at, last_activity_at
+                    FROM sessions
+                    WHERE model_config LIKE '%agy_acp_session%'
+                    """
+                ).fetchall()
+                sub_rows = conn.execute(
+                    """
+                    SELECT parent_session_id, model_config
+                    FROM sessions
+                    WHERE source = 'subagent' AND model_config LIKE '%agy_child_conversation_id%'
+                    """
+                ).fetchall()
+                for p_sid, raw_sub_cfg in sub_rows:
+                    if not raw_sub_cfg:
+                        continue
+                    try:
+                        scfg = json.loads(raw_sub_cfg) if isinstance(raw_sub_cfg, (str, bytes, bytearray)) else raw_sub_cfg
+                    except (TypeError, ValueError):
+                        continue
+                    if not isinstance(scfg, dict):
+                        continue
+                    cid = str(scfg.get("agy_child_conversation_id") or "").strip()
+                    if not cid or not _UUID_RE.fullmatch(cid):
+                        continue
+                    parent_key = str(p_sid or scfg.get("_delegate_from") or "").strip()
+                    if parent_key:
+                        children_by_parent.setdefault(parent_key, []).append(cid)
+            finally:
+                conn.close()
+        except (sqlite3.Error, OSError):
+            rows = []
+
+    homes_dir = getattr(store, "homes_dir", None) if store is not None else (profile_path / "agy-accounts" / "homes")
+    live_updates: list[tuple[str, str, str, dict[str, dict[str, list[int]]]]] = []
+    for row in rows:
+        sid, sess_model, raw_cfg, api_calls, s_in, s_cr, s_cw, s_out, started_at, ended_at, last_act = row
+        if not raw_cfg:
+            continue
+        try:
+            cfg = json.loads(raw_cfg) if isinstance(raw_cfg, (str, bytes, bytearray)) else raw_cfg
+        except (TypeError, ValueError):
+            continue
+        if not isinstance(cfg, dict):
+            continue
+        state = cfg.get("agy_acp_session")
+        if not isinstance(state, dict):
+            continue
+        acct = _state_account(state)
+        if acct is None:
+            continue
+        agy_sid = str(state.get("session_id") or "")
+        managed_home = _resolve_managed_home(profile_path, acct, homes_dir=Path(homes_dir) if homes_dir is not None else None)
+        session_ts_s = last_act or ended_at or started_at
+        session_ts_ms = int(float(session_ts_s) * 1000) if isinstance(session_ts_s, (int, float)) and session_ts_s > 0 else None
+        days = _session_days_from_source(
+            agy_sid=agy_sid,
+            sess_model=str(sess_model or ""),
+            api_calls=int(api_calls or 0),
+            s_in=int(s_in or 0),
+            s_cr=int(s_cr or 0),
+            s_cw=int(s_cw or 0),
+            s_out=int(s_out or 0),
+            session_ts_ms=session_ts_ms,
+            managed_home=managed_home,
+            extra_child_sids=children_by_parent.get(str(sid or ""), ()),
+        )
+        live_updates.append((acct, agy_sid, str(sid or ""), days))
+
+    with _ledger_lock:
+        ledger = _read_ledger(profile_path)
+        sessions = ledger.setdefault("sessions", {})
+        dirty = False
+        for acct, agy_sid, hermes_sid, days in live_updates:
+            if _merge_ledger_entry(
+                sessions,
+                account_id=acct,
+                agy_sid=agy_sid,
+                hermes_sid=hermes_sid,
+                days=days,
+                mark_deleted=False,
+            ):
+                dirty = True
+        if dirty:
+            _write_ledger(profile_path, ledger)
+        # Take an immutable shallow view of entries to aggregate outside the lock.
+        all_entries = [dict(v) for v in sessions.values() if isinstance(v, dict)]
+
+    acc_all: dict[str, dict[str, Any]] = {}
+    acc_today: dict[str, dict[str, Any]] = {}
+    acc_week: dict[str, dict[str, Any]] = {}
+    acc_models: dict[str, dict[str, dict[str, Any]]] = {}
+
+    for entry in all_entries:
+        acct = entry.get("account_id")
+        days = entry.get("days")
+        if not isinstance(acct, str) or not acct or not isinstance(days, dict) or not days:
+            continue
+        b_all = acc_all.setdefault(acct, _new_bucket())
+        b_today = acc_today.setdefault(acct, _new_bucket())
+        b_week = acc_week.setdefault(acct, _new_bucket())
+        m_map = acc_models.setdefault(acct, {})
+
+        saw_any = False
+        saw_today = False
+        saw_week = False
+        for day_str, model_map in days.items():
+            if not isinstance(day_str, str) or not isinstance(model_map, dict):
+                continue
+            in_today = day_str == today_str
+            in_week = day_str >= week_cutoff_str
+            for mk, vec in model_map.items():
+                if not isinstance(vec, list) or len(vec) < 5:
+                    continue
+                reqs = max(0, int(vec[0] or 0))
+                inp = max(0, int(vec[1] or 0))
+                cr = max(0, int(vec[2] or 0))
+                cw = max(0, int(vec[3] or 0))
+                out = max(0, int(vec[4] or 0))
+                if reqs <= 0 and (inp + cr + cw + out) <= 0:
+                    continue
+                saw_any = True
+                cost, saved = estimate_cost_detail(
+                    mk, inp, cr, out, cache_write_tokens=cw, date_str=day_str, rates=rates,
+                )
+                _add_event(
+                    b_all, requests=reqs, inp=inp, cr=cr, cw=cw, out=out,
+                    cost=cost, saved=saved,
+                )
+                if in_today:
+                    saw_today = True
+                    _add_event(
+                        b_today, requests=reqs, inp=inp, cr=cr, cw=cw, out=out,
+                        cost=cost, saved=saved,
+                    )
+                if in_week:
+                    saw_week = True
+                    _add_event(
+                        b_week, requests=reqs, inp=inp, cr=cr, cw=cw, out=out,
+                        cost=cost, saved=saved,
+                    )
+                me = m_map.setdefault(mk, {"model": mk, "requests": 0, "total_tokens": 0, "cost_usd": 0.0})
+                me["requests"] += reqs
+                me["total_tokens"] += inp + cr + cw + out
+                if cost is not None:
+                    me["cost_usd"] += cost
+        if saw_any:
+            b_all["sessions"] += 1
+        if saw_today:
+            b_today["sessions"] += 1
+        if saw_week:
+            b_week["sessions"] += 1
+
+    by_account: dict[str, dict[str, Any]] = {}
+    for acct, b_all in acc_all.items():
+        top_models = sorted(
+            acc_models.get(acct, {}).values(),
+            key=lambda x: (x["cost_usd"], x["total_tokens"]),
+            reverse=True,
+        )[:4]
+        by_account[acct] = {
+            "all": _finalize_bucket(b_all, fx_rate),
+            "today": _finalize_bucket(acc_today[acct], fx_rate),
+            "week": _finalize_bucket(acc_week[acct], fx_rate),
+            "models": [
+                {
+                    "model": m["model"],
+                    "requests": m["requests"],
+                    "total_tokens": m["total_tokens"],
+                    "cost_usd": round(m["cost_usd"], 4),
+                }
+                for m in top_models
+            ],
+        }
+
+    result = {
+        "by_account": by_account,
+        "pricing": {
+            "status": pricing.get("status", "snapshot"),
+            "checked_at": pricing.get("checkedAt", _VERIFIED_AT),
+            "source": pricing.get("source", OFFICIAL_SOURCE),
+            "fx_cny": fx_rate,
+        },
+        "fx_cny": fx_rate,
+    }
+    fresh_stamp = f"{_db_stamp(db_path, ledger_path)}|{pricing.get('checkedAt')}|{fx_rate}|{today_str}"
+    with _lock:
+        _usage_cache[pkey] = (now_m + 5.0, fresh_stamp, result)
+    return result
+
+
+def session_cache_heat(
+    agy_sid: str,
+    managed_home: Optional[Path] = None,
+    *,
+    ttl_ms: int = 300_000,
+) -> Optional[dict[str, Any]]:
+    """Compute implicit KV-cache heat & step vs cumulative hit rate for one AGY session.
+
+    Skips trailing zero-token / failed calls so a failed last request never clobbers the
+    session's cache reading. Pure local read backed by ``_transcript_cache`` (zero network).
+    """
+    tpath = _transcript_path_ro(agy_sid, managed_home)
+    if tpath is None:
+        return None
+    events, _ = _read_transcript_data(tpath)
+    valid = [ev for ev in events if (int(ev.get("in") or 0) + int(ev.get("cr") or 0)) > 0]
+    if not valid:
+        return None
+    last = valid[-1]
+    last_in = int(last.get("in") or 0)
+    last_cr = int(last.get("cr") or 0)
+    last_prompt = last_in + last_cr
+    last_ts_ms = last.get("ts_ms")
+    if last_ts_ms is None:
+        try:
+            last_ts_ms = int(tpath.stat().st_mtime * 1000)
+        except OSError:
+            last_ts_ms = None
+    cum_in = sum(int(e.get("in") or 0) for e in valid)
+    cum_cr = sum(int(e.get("cr") or 0) for e in valid)
+    cum_prompt = cum_in + cum_cr
+    return {
+        "last_step_ts_ms": last_ts_ms,
+        "last_hit_pct": round(last_cr * 100.0 / last_prompt, 1) if last_prompt > 0 else None,
+        "cum_hit_pct": round(cum_cr * 100.0 / cum_prompt, 1) if cum_prompt > 0 else None,
+        "last_prompt_tokens": last_prompt,
+        "steps": len(valid),
+        "ttl_ms": int(ttl_ms),
+    }
+
+
+def empty_usage(fx_rate: float = _DEFAULT_FX_CNY) -> dict[str, Any]:
+    zero = _finalize_bucket(_new_bucket(), fx_rate)
+    return {"all": zero, "today": dict(zero), "week": dict(zero), "models": []}

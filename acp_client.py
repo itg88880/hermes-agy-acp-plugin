@@ -1,0 +1,2146 @@
+"""Bounded stdio ACP client for the local, interactive Desktop spike (POSIX)."""
+import atexit
+import functools
+from collections.abc import Mapping
+import importlib
+import json
+import logging
+import os
+import re
+from pathlib import Path
+import select
+import signal
+import socket
+import subprocess
+import sys
+import threading
+import time
+import uuid
+from urllib.parse import urlsplit
+
+
+# Lab extension: reject a steer unless this exact prompt is still active. A bare
+# concurrent session/prompt can become a new turn in an upstream completion race.
+TURN_BOUND_STEERING = 'hermes.agent/turnBoundSteering'
+_STEER_NOT_ACTIVE = -32061
+# The one client method a foreground human answers; its wait is not upstream work (_permission_wait).
+logger = logging.getLogger(__name__)
+_PERMISSION = 'session/request_permission'
+_ELICITATION = 'elicitation/create'
+
+DEFAULT_IDLE_TIMEOUT = 120.0
+DEFAULT_TURN_TIMEOUT = 600.0
+DEFAULT_POOL_IDLE_TTL = 300.0
+_MAX_POOL_ENTRIES = 4
+_REAPER_POLL_S = 15.0
+
+# Exact full-reply failure notices returned by Antigravity ACP dialect.
+_OFFICIAL_FAILURE_NOTICE_RE = re.compile(
+    r'\A(?:'
+    r'\u26a0 (?:UNAUTHENTICATED \(code 401\)|agent executor error): [^\n]*'
+    r'|API key not valid\. Please pass a valid API key\.'
+    r'|Agent execution error: failed to create Gemini client: [^\n]*'
+    r'|Agent connection was lost and could not be re-established: Failed to rebuild agent: [\s\S]*'
+    r')\Z'
+)
+_OFFICIAL_NOTICE_PREFIXES = (
+    '\u26a0 UNAUTHENTICATED (code 401): ',
+    '\u26a0 agent executor error: ',
+    'API key not valid. Please pass a valid API key.',
+    'Agent execution error: failed to create Gemini client: ',
+    'Agent connection was lost and could not be re-established: Failed to rebuild agent: ',
+)
+
+
+def _refused_option(params):
+    """The reject this card offers, or ``None`` (the answer then becomes ``cancelled``).
+
+    A withheld approval is written as a refusal, never as silence: the agent keeps its own receipt.
+    """
+    return next((o.get('optionId') for o in params.get('options', [])
+                 if isinstance(o, dict) and o.get('kind') == 'reject_once'), None)
+
+
+def _select_option_items(opt):
+    if not isinstance(opt, dict):
+        return
+    for entry in opt.get('options') or ():
+        if not isinstance(entry, dict):
+            continue
+        val = entry.get('value')
+        if isinstance(val, str) and val.strip():
+            yield entry
+        elif isinstance(entry.get('options'), list):
+            yield from _select_option_items(entry)
+
+
+def _select_option_values(opt):
+    return [item['value'] for item in _select_option_items(opt)]
+
+
+def _model_config_option(config_options):
+    for opt in config_options or ():
+        if isinstance(opt, dict) and opt.get('type', 'select') == 'select' and (
+            opt.get('id') == 'model' or opt.get('category') == 'model'
+        ):
+            return opt
+    return None
+
+
+def _thought_config_option(config_options):
+    for opt in config_options or ():
+        if isinstance(opt, dict) and opt.get('type', 'select') == 'select' and (
+            opt.get('category') == 'thought_level'
+            or (opt.get('category') is None and opt.get('id') == 'thought_level')
+        ):
+            return opt
+    return None
+
+
+_EFFORT_LADDER = ('none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max')
+
+
+def _match_declared_thought_level(requested, allowed):
+    if not requested or not allowed:
+        return None
+    req = str(requested).strip()
+    if not req:
+        return None
+    if req in allowed:
+        return req
+    folded = req.casefold()
+    hits = [v for v in allowed if v.casefold() == folded]
+    if len(hits) == 1:
+        return hits[0]
+    if folded in ('none', 'off', 'disabled'):
+        for candidate in ('none', 'off', 'disabled'):
+            hits = [v for v in allowed if v.casefold() == candidate]
+            if len(hits) == 1:
+                return hits[0]
+    # Map generic Hermes effort settings (e.g. 'medium', 'xhigh', 'ultra') to the closest
+    # tier this AGY model actually declares (e.g. ['low', 'high']) instead of failing the turn.
+    alias = 'max' if folded == 'ultra' else ('none' if folded in ('off', 'disabled') else folded)
+    if alias in _EFFORT_LADDER:
+        req_idx = _EFFORT_LADDER.index(alias)
+        ranked = []
+        for v in allowed:
+            vf = v.casefold()
+            v_norm = 'none' if vf in ('off', 'disabled') else vf
+            if v_norm in _EFFORT_LADDER:
+                dist = abs(_EFFORT_LADDER.index(v_norm) - req_idx)
+                # On ties (e.g. 'medium' between 'low' and 'high'), prefer higher capability.
+                ranked.append((dist, -_EFFORT_LADDER.index(v_norm), v))
+        if ranked:
+            ranked.sort()
+            return ranked[0][2]
+    return None
+
+
+_MODEL_TIER_SUFFIX = re.compile(r'^(.+)-(none|minimal|low|medium|high|xhigh|max)$')
+
+
+def _explicit_model_tier(model, model_opt, listed_models, models_state):
+    """Decode a selected full ID, not a guess for an unselected model."""
+    match = _MODEL_TIER_SUFFIX.fullmatch(model or '')
+    if match is None:
+        return None, None
+    family, tier = match.groups()
+    if family in listed_models and model not in listed_models:
+        return family, tier  # newer peers publish the family separately
+    legacy = (models_state or {}).get('availableModels') or ()
+    for entry in (*_select_option_items(model_opt), *legacy):
+        if isinstance(entry, dict) and (entry.get('value') or entry.get('modelId')) == model:
+            name = entry.get('name')
+            label = re.search(r'\(([^()]+)\)$', name.strip()) if isinstance(name, str) else None
+            if label is not None and label[1].casefold() == tier:
+                return family, tier
+    return None, None
+
+
+def _explicit_thought_value(tier, thought_opt):
+    options = list(_select_option_items(thought_opt))
+    target = _match_declared_thought_level(tier, [item['value'] for item in options])
+    if target is not None:
+        return target
+    # Some peers use an opaque option value. A unique official option name may map the
+    # catalog suffix to it; always send the original value and the peer's own config ID.
+    matches = {item['value'] for item in options if str(item.get('name') or '').strip().casefold() == tier}
+    return next(iter(matches)) if len(matches) == 1 else None
+
+
+def _accepts_kw(fn, name):
+    import inspect
+    try:
+        params = inspect.signature(fn).parameters
+    except (TypeError, ValueError):
+        return False
+    return name in params or any(p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values())
+
+
+def _sibling(name):
+    """Import sibling module ``name`` whether loaded as a package or bare module."""
+    if __package__:
+        try:
+            return importlib.import_module(f'.{name}', __package__)
+        except ImportError:
+            pass
+    return importlib.import_module(f'plugins.model-providers.agy-acp-spike.{name}')
+
+
+def _positive_float(raw, default, *, floor=1.0):
+    if raw is None or isinstance(raw, bool):
+        return float(default)
+    try:
+        val = float(raw)
+    except (TypeError, ValueError):
+        return float(default)
+    return max(float(floor), val) if val > 0 else float(default)
+
+
+def _nonneg_float(raw, default):
+    if raw is None or isinstance(raw, bool):
+        return float(default)
+    try:
+        val = float(raw)
+    except (TypeError, ValueError):
+        return float(default)
+    return max(0.0, val)
+
+
+def _optional_bool(raw):
+    if isinstance(raw, bool):
+        return raw
+    if isinstance(raw, str):
+        folded = raw.strip().lower()
+        if folded in ('1', 'true', 'yes', 'on'):
+            return True
+        if folded in ('0', 'false', 'no', 'off'):
+            return False
+    return None
+
+
+def _user_path():
+    """Preserve the operator's PATH while ensuring standard CLI/Node/Homebrew bin dirs are present."""
+    parts = [p for p in os.environ.get('PATH', '').split(os.pathsep) if p]
+    defaults = (
+        str(Path.home() / '.local/bin'),
+        str(Path.home() / '.hermes/node/bin'),
+        '/opt/homebrew/bin',
+        '/usr/local/bin',
+        '/usr/bin',
+        '/bin',
+        '/usr/sbin',
+        '/sbin',
+    )
+    for entry in defaults:
+        if entry not in parts:
+            parts.append(entry)
+    return os.pathsep.join(parts)
+
+
+def runtime_settings():
+    """Effective timeout, sandbox, and session-pool settings (plugin config + env overrides)."""
+    entry = {}
+    try:
+        from hermes_cli.config import load_config_readonly
+        cfg = load_config_readonly()
+        candidate = ((cfg.get('plugins') or {}).get('entries') or {}).get('agy-acp-spike')
+        if isinstance(candidate, Mapping):
+            entry = candidate
+    except Exception:
+        entry = {}
+
+    idle_raw = os.environ.get('HERMES_AGY_IDLE_TIMEOUT', entry.get('idle_timeout_seconds'))
+    idle_timeout = _positive_float(idle_raw, DEFAULT_IDLE_TIMEOUT, floor=5.0)
+
+    max_raw = os.environ.get('HERMES_AGY_MAX_TURN_TIMEOUT', entry.get('max_turn_seconds'))
+    max_turn = max(idle_timeout, _positive_float(max_raw, DEFAULT_TURN_TIMEOUT, floor=idle_timeout))
+
+    pool_env = _optional_bool(os.environ.get('HERMES_AGY_SESSION_POOL'))
+    pool_cfg = _optional_bool(entry.get('session_pool'))
+    session_pool = pool_env if pool_env is not None else pool_cfg
+
+    ttl_raw = os.environ.get('HERMES_AGY_POOL_IDLE_TTL', entry.get('pool_idle_ttl_seconds'))
+    pool_idle_ttl = _nonneg_float(ttl_raw, DEFAULT_POOL_IDLE_TTL)
+
+    sandbox_env = _optional_bool(os.environ.get('HERMES_AGY_SANDBOX'))
+    sandbox_cfg = _optional_bool(entry.get('sandbox'))
+    sandbox = sandbox_env if sandbox_env is not None else (sandbox_cfg if sandbox_cfg is not None else True)
+
+    cc_raw = os.environ.get('HERMES_AGY_CLOUD_CODE_URL') or os.environ.get('CLOUD_CODE_URL') or entry.get('cloud_code_url')
+    if not cc_raw and sys.platform == 'darwin':
+        try:
+            res = subprocess.run(
+                ['/bin/launchctl', 'getenv', 'CLOUD_CODE_URL'],
+                capture_output=True, text=True, timeout=1, check=False,
+            )
+            if res.returncode == 0 and res.stdout.strip():
+                cc_raw = res.stdout.strip()
+        except Exception:
+            cc_raw = ''
+    cloud_code_url = str(cc_raw).strip() if isinstance(cc_raw, str) and cc_raw.strip() else ''
+
+    return {
+        'idle_timeout_seconds': idle_timeout,
+        'max_turn_seconds': max_turn,
+        'session_pool': session_pool,
+        'pool_idle_ttl_seconds': pool_idle_ttl,
+        'sandbox': sandbox,
+        'cloud_code_url': cloud_code_url,
+    }
+
+
+def _reachable_cloud_code_url(raw_url):
+    """Return *raw_url* when valid and (for loopback) reachable, else None."""
+    if not isinstance(raw_url, str):
+        return None
+    url = raw_url.strip()
+    if not url:
+        return None
+    try:
+        parsed = urlsplit(url)
+    except ValueError:
+        return None
+    if parsed.scheme not in ('http', 'https') or not parsed.hostname:
+        return None
+    if parsed.hostname in ('127.0.0.1', 'localhost', '::1'):
+        port = parsed.port or (443 if parsed.scheme == 'https' else 80)
+        try:
+            with socket.create_connection((parsed.hostname, port), timeout=0.05):
+                pass
+        except OSError:
+            return None
+    return url
+
+
+def turn_timeout_seconds():
+    """Active turn ceiling shared with host_tools and delegation_bridge."""
+    return runtime_settings()['max_turn_seconds']
+
+
+
+class RpcFailure(RuntimeError):
+    def __init__(self, method, error):
+        self.method, self.code = method, error.get('code')
+        # Never forward raw server data, auth URLs or key material into a chat/log.
+        message = str(error.get('message', '')).lower()
+        reason = next((m for m in ('authentication required', 'unauthenticated', 'not logged in', 'invalid params', 'method not found', 'internal error', 'quota') if m in message), 'request failed')
+        data = error.get('data')
+        details = [data.get(k) for k in ('message', 'details', 'reason')] if isinstance(data, dict) else [data]
+        collision = any('database was initialized by another opener' in s.lower()
+                        for s in (message, *details) if isinstance(s, str))
+        # Some CLI fronts return only the create rejection, without the worker's detail.
+        bare_create = not data and message.strip() in ('failed to create conversation', 'failed to create session')
+        self.retry_new = method == 'session/new' and self.code == -32603 and (collision or bare_create)
+        if self.retry_new and collision:
+            reason = 'AGY 本地会话数据库创建冲突，消息尚未发送'
+        elif self.retry_new:
+            reason = 'AGY 未能创建新会话，消息尚未发送'
+        super().__init__(f'{method}: {reason} (ACP {self.code})')
+
+
+class PromptOutcomeUnknown(RuntimeError):
+    """The provider may already have run a tool; retrying would not be idempotent."""
+
+
+class PromptTimedOut(PromptOutcomeUnknown):
+    """agy missed the turn deadline and Hermes sent ``session/cancel``.
+
+    Still a ``PromptOutcomeUnknown`` (tools may have run, never replay), but a known cause:
+    ``cancel_acked`` says whether agy confirmed the stop within the short wait.
+    """
+
+    def __init__(self, message, *, cancel_acked=False):
+        super().__init__(message)
+        self.cancel_acked = bool(cancel_acked)
+
+
+class Connection:
+    def __init__(self, cwd, *, full_access=False, managed_home=None, http_mcp=False, sandbox=None):
+        self.http_mcp = http_mcp
+        self.managed_home = managed_home
+        self.full_access = full_access is True
+        self.sandbox = runtime_settings()['sandbox'] if sandbox is None else bool(sandbox)
+        self.cwd = str(Path(cwd).resolve(strict=True))
+        self.proc: subprocess.Popen[bytes]
+        self.seq = 0
+        self.buffer = bytearray()
+        self._pos = 0
+        self._closed = False
+        self._stderr_chunks: list[bytes] = []
+        self._stderr_bytes = 0
+        self._stderr_lock = threading.Lock()
+        self._stderr_thread: threading.Thread | None = None
+
+    def _drain_stderr(self, pipe):
+        try:
+            while not self._closed:
+                chunk = pipe.read(1024)
+                if not chunk:
+                    break
+                with self._stderr_lock:
+                    self._stderr_chunks.append(chunk)
+                    self._stderr_bytes += len(chunk)
+                    while self._stderr_bytes > 4096 and len(self._stderr_chunks) > 1:
+                        removed = self._stderr_chunks.pop(0)
+                        self._stderr_bytes -= len(removed)
+        except Exception:
+            pass
+
+    def stderr_tail(self, limit: int = 600) -> str:
+        with self._stderr_lock:
+            raw = b''.join(self._stderr_chunks)[-4096:]
+        text = ' '.join(raw.decode('utf-8', 'replace').split())
+        if len(text) > limit:
+            return '...' + text[-(limit - 3):]
+        return text
+
+    def __enter__(self):
+        # Desktop apps don't necessarily have the CLI on PATH. Pin this spike to the
+        # user's own installation, never a binary supplied by a project directory.
+        exe = Path.home() / '.gemini/bin/agy'
+        env = {
+            k: os.environ[k]
+            for k in ('HOME', 'USER', 'LOGNAME', 'LANG', 'LC_ALL', 'LC_CTYPE', 'TMPDIR', 'HTTPS_PROXY', 'HTTP_PROXY', 'ALL_PROXY', 'NO_PROXY')
+            if k in os.environ
+        }
+        # Under macOS launchd, LANG/LC_CTYPE are unset so zsh drops to C/POSIX locale and mangles
+        # CJK UTF-8 paths (e.g. 项目 -> 项\M-^[). Force a UTF-8 locale when none is inherited.
+        loc_blob = f"{env.get('LC_ALL', '')} {env.get('LC_CTYPE', '')} {env.get('LANG', '')}".upper()
+        if 'UTF-8' not in loc_blob and 'UTF8' not in loc_blob:
+            env.setdefault('LANG', 'en_US.UTF-8')
+            env.setdefault('LC_CTYPE', 'UTF-8')
+        env['PATH'] = _user_path()
+        argv = [str(exe), 'acp', '--disable-telemetry']
+        if self.sandbox:
+            argv.append('--sandbox')
+        if self.managed_home is not None:
+            # Isolated managed homes cannot read host ~/.gemini or ~/.hermes customizations.
+            argv.append('--include-default-customizations=false')
+        if self.http_mcp:
+            argv.append('--process-per-session')
+        if self.full_access:
+            argv.append('--dangerously-skip-permissions')
+        if self.managed_home is not None:
+            command = _sibling('account_runtime').command
+            argv, env = command(self.managed_home, argv[1:], workspace=self.cwd)
+        cc_url = _reachable_cloud_code_url(runtime_settings().get('cloud_code_url'))
+        if cc_url:
+            env['CLOUD_CODE_URL'] = cc_url
+        if self.http_mcp or cc_url:
+            # Never send a loopback MCP bearer or CLOUD_CODE_URL through an inherited network proxy.
+            bypass = ','.join(filter(None, (env.get('NO_PROXY'), 'localhost,127.0.0.1,::1')))
+            env.update(NO_PROXY=bypass, no_proxy=bypass)
+        # Tell Antigravity lifecycle hooks (e.g. hermes-memory) that Hermes already owns
+        # per-turn Hindsight recall and post-turn retain (while still letting SessionStart
+        # load local USER.md / MEMORY.md core memory), disable background CLI update checks,
+        # and keep Python stdio unbuffered for low-latency streaming.
+        env.update(
+            HERMES_ACP_MANAGED='1',
+            AGY_CLI_DISABLE_AUTO_UPDATE='true',
+            PYTHONUNBUFFERED='1',
+        )
+        self.proc = subprocess.Popen(
+            argv, cwd=self.cwd, env=env, bufsize=0,
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            start_new_session=True,
+        )
+        if getattr(self.proc, 'stderr', None) is not None:
+            self._stderr_thread = threading.Thread(
+                target=self._drain_stderr, args=(self.proc.stderr,), daemon=True, name='agy-acp-stderr'
+            )
+            self._stderr_thread.start()
+        return self
+
+    _GROUP_TERM_GRACE = 1.0
+    _GROUP_SETTLE = 0.05
+
+    def close(self):
+        if self._closed or not hasattr(self, 'proc'):
+            return
+        self._closed = True
+        p = self.proc
+        assert p.stdin is not None and p.stdout is not None
+        try:
+            p.stdin.close()
+        except OSError:
+            pass
+        try:
+            p.wait(timeout=0.1)
+        except subprocess.TimeoutExpired:
+            pass
+        if not self._wait_group_gone(self._GROUP_SETTLE):
+            self._signal_group(signal.SIGTERM)
+            if not self._wait_group_gone(self._GROUP_TERM_GRACE):
+                self._signal_group(signal.SIGKILL)
+                self._wait_group_gone(0.2)
+        try:
+            p.wait(timeout=0.2)
+        except subprocess.TimeoutExpired:
+            pass
+        try:
+            p.stdout.close()
+        except OSError:
+            pass
+        if getattr(p, 'stderr', None) is not None:
+            try:
+                p.stderr.close()
+            except OSError:
+                pass
+
+    def __exit__(self, *_):
+        self.close()
+
+    def alive(self):
+        return (
+            not self._closed
+            and hasattr(self, 'proc')
+            and self.proc.poll() is None
+            and self.proc.stdin is not None
+            and not self.proc.stdin.closed
+            and self.proc.stdout is not None
+            and not self.proc.stdout.closed
+        )
+
+    def has_buffered_line(self):
+        return self.buffer.find(b'\n', self._pos) >= 0
+
+    def _pop_buffered_line(self):
+        end = self.buffer.find(b'\n', self._pos)
+        if end < 0:
+            return None
+        line = bytes(self.buffer[self._pos:end])
+        self._pos = end + 1
+        if self._pos >= len(self.buffer):
+            self.buffer.clear()
+            self._pos = 0
+        elif self._pos >= 8192:
+            del self.buffer[:self._pos]
+            self._pos = 0
+        return line
+
+    def drain_idle(self, handle=None):
+        """Non-blocking liveness & notification sweep before reusing a pooled connection."""
+        if not self.alive():
+            return False
+        assert self.proc.stdout is not None
+        fd = self.proc.stdout.fileno()
+        try:
+            for _ in range(64):
+                line = self._pop_buffered_line()
+                if line is None:
+                    if not select.select([fd], [], [], 0.0)[0]:
+                        break
+                    chunk = os.read(fd, 65536)
+                    if not chunk:
+                        return False
+                    if self._pos:
+                        del self.buffer[:self._pos]
+                        self._pos = 0
+                    self.buffer.extend(chunk)
+                    if len(self.buffer) > 8 * 1024 * 1024:
+                        return False
+                    line = self._pop_buffered_line()
+                    if line is None:
+                        break
+                if not line.strip():
+                    continue
+                msg = json.loads(line)
+                if not isinstance(msg, dict):
+                    return False
+                if 'method' in msg and 'id' not in msg:
+                    if handle is not None:
+                        handle(msg)
+                else:
+                    # Unexpected response or server request while idle: retire rather than guess.
+                    return False
+        except (OSError, ValueError, TypeError):
+            return False
+        return self.alive()
+
+    def _wait_group_gone(self, timeout):
+        """Wait (bounded) for every process of this session's group to disappear; True when empty."""
+        deadline = time.monotonic() + timeout
+        while True:
+            if not self._group_alive():
+                return True
+            if time.monotonic() >= deadline:
+                return False
+            time.sleep(0.01)
+
+    def _group_alive(self):
+        try:
+            os.killpg(self.proc.pid, 0)
+            return True
+        except (ProcessLookupError, PermissionError):
+            # Empty, or (rare) the reaped pid number was re-handed to a group we do not own.
+            return False
+
+    def _signal_group(self, sig):
+        """Signal every process of this session's group; nothing there is not an error."""
+        try:
+            os.killpg(self.proc.pid, sig)
+        except (ProcessLookupError, PermissionError):
+            pass
+
+    def send(self, obj):
+        assert self.proc.stdin is not None
+        payload = json.dumps(dict(obj, jsonrpc='2.0'), ensure_ascii=False).encode('utf-8') + b'\n'
+        self.proc.stdin.write(payload)
+        self.proc.stdin.flush()
+
+    def receive(self, timeout=0.04):
+        line = self._pop_buffered_line()
+        if line is None:
+            assert self.proc.stdout is not None
+            fd = self.proc.stdout.fileno()
+            if not select.select([fd], [], [], timeout)[0]:
+                return None
+            chunk = os.read(fd, 65536)
+            if not chunk:
+                tail = self.stderr_tail()
+                if tail:
+                    logger.warning("agy ACP EOF with stderr tail: %s", tail)
+                raise EOFError('agy closed its ACP output' + (f' ({tail})' if tail else ''))
+            if self._pos:
+                del self.buffer[:self._pos]
+                self._pos = 0
+            self.buffer.extend(chunk)
+            if len(self.buffer) - self._pos > 8 * 1024 * 1024:
+                raise ValueError('oversize ACP frame')
+            line = self._pop_buffered_line()
+            if line is None:
+                return None
+        return json.loads(line) if line.strip() else None
+
+    def start_request(self, method, params):
+        self.seq += 1
+        key = self.seq
+        self.send({'id': key, 'method': method, 'params': params})
+        return key
+
+    def request(self, method, params, *, handle=None, tick=None, timeout=25, max_timeout=None, steering=None):
+        try:
+            result = self._exchange(method, params, handle=handle, tick=tick, timeout=timeout,
+                                    max_timeout=max_timeout, steering=steering)
+            if method == 'session/prompt' and (not isinstance(result, dict) or not isinstance(result.get('stopReason'), str)):
+                raise ValueError('no prompt completion receipt')
+            return result
+        except InterruptedError:
+            raise  # preserve the host's separate stop path
+        except TimeoutError as exc:
+            if method != 'session/prompt':
+                raise
+            acked = self._cancel_after_timeout(params, handle)
+            confirm = 'agy confirmed the stop' if acked else 'agy did not confirm the stop'
+            raise PromptTimedOut(
+                f'AGY turn timed out ({exc}); Hermes sent session/cancel and {confirm}. Not replayed.',
+                cancel_acked=acked,
+            ) from None
+        except (EOFError, OSError, ValueError, KeyError, TypeError) as exc:
+            if method != 'session/prompt':
+                raise
+            # A partial write, lost receipt or later tool error cannot prove the prompt did not run.
+            detail = f' ({exc})' if isinstance(exc, TimeoutError) else ''
+            raise PromptOutcomeUnknown(
+                f'AGY turn outcome is unknown{detail}; not replayed. Check the workspace and tool activity before retrying.'
+            ) from None
+
+    def _cancel_after_timeout(self, params, handle, wait=2.0):
+        """Ask agy to stop the timed-out prompt and wait briefly for its receipt.
+
+        Without this the process is killed while the upstream model may still be generating.
+        Returns True only when the prompt's own reply arrived (normally ``cancelled``).
+        """
+        key = getattr(self, '_last_key', None)
+        sid = params.get('sessionId') if isinstance(params, dict) else None
+        if key is None or not sid:
+            return False
+        owner = getattr(handle, '__self__', None)
+        try:
+            self.send({'method': 'session/cancel', 'params': {'sessionId': sid}})
+            deadline = time.monotonic() + wait
+            while time.monotonic() < deadline:
+                msg = self.receive()
+                if not msg:
+                    continue
+                if msg.get('id') == key and 'method' not in msg:
+                    return True
+                if 'method' not in msg:
+                    continue
+                if 'id' in msg:
+                    if msg.get('method') == _PERMISSION:
+                        self.send({'id': msg['id'], 'result': {'outcome': {'outcome': 'cancelled'}}})
+                    else:
+                        self.send({'id': msg['id'], 'error': {'code': -32601, 'message': 'Turn cancelled'}})
+                elif handle:
+                    try:
+                        handle(msg)  # late text still reaches the partial reply
+                    except Exception:
+                        pass
+            return False
+        except (EOFError, OSError, ValueError):
+            return False
+        finally:
+            if owner is not None and hasattr(owner, 'flush_burst'):
+                try:
+                    owner.flush_burst()
+                except Exception:
+                    pass
+
+    def _permission_wait(self, permits, handle, msg):
+        """Dispatch one foreground permission card, measured but not billed to the deadline.
+
+        agy blocks the whole turn on this reply, and the host gate blocks this thread while a real
+        human reads the card, so that wait is work neither side does upstream. The answer is
+        written inside the handler, at its own last boundary — where it settles the budget and so
+        withholds a click that is too late; the settle here is the no-op fallback for a handler
+        that answered nothing (no callback, foreign session).
+        """
+        if permits.late:
+            return bool(handle and handle(msg))  # terminal phase: nothing is measured or credited
+        permits.waiting()
+        handled = bool(handle and handle(msg))
+        permits.settle()
+        return handled
+
+    def _exchange(self, method, params, *, handle, tick, timeout, max_timeout=None, steering=None):
+        key = self.start_request(method, params)
+        self._last_key = key
+        permits = _sibling('approval_timer').Permits(timeout, now=time.monotonic, max_timeout=max_timeout)
+        owner = getattr(handle, '__self__', None)  # the ``_Events`` that writes permission answers
+        if owner is not None:
+            owner.permits = permits
+        primary = None
+        try:
+            while time.monotonic() < permits.deadline:
+                # No new steer in the terminal phase: it would open work the spent budget cannot
+                # carry, and a bare steer is not the receipt this window is for.
+                buffered = self.has_buffered_line()
+                can_steer = (tick is None or tick() is not False) and primary is None and not permits.late
+                if steering and can_steer and not buffered:
+                    steering.poll(self, key)
+                try:
+                    msg = self.receive()
+                except EOFError:
+                    if owner is not None:
+                        owner.flush_burst()
+                    if primary is None:
+                        raise
+                    break  # primary is known; an outstanding steer is still unconfirmed
+                more_buffered = self.has_buffered_line()
+                if owner is not None:
+                    owner._coalescing = more_buffered
+                if msg and 'method' in msg:
+                    if msg.get('method') in (_PERMISSION, _ELICITATION) and owner is not None:
+                        owner.flush_burst()
+                        owner._pause_gen_clock()
+                        try:
+                            handled = self._permission_wait(permits, handle, msg)
+                        finally:
+                            owner._resume_gen_clock()
+                    else:
+                        handled = bool(handle and handle(msg))
+                        if handled and primary is None:
+                            permits.touch()
+                    if not handled and 'id' in msg:
+                        if owner is not None:
+                            owner.flush_burst()
+                        self.send({'id': msg['id'], 'error': {'code': -32601, 'message': 'Unsupported ACP client method'}})
+                elif msg and msg.get('id') == key:
+                    if owner is not None:
+                        owner.flush_burst()
+                    primary = msg
+                    if not (steering and steering.pending):
+                        break
+                    # A missing secondary receipt must not hold a terminal reply indefinitely.
+                    if steering.bound:
+                        permits.deadline = min(permits.deadline, time.monotonic() + 3)
+                elif msg and steering:
+                    if owner is not None:
+                        owner.flush_burst()
+                    steering.receipt(msg, key)
+                    if primary is None:
+                        permits.touch()
+                if owner is not None and not more_buffered:
+                    owner.flush_burst()
+                if primary is not None:
+                    if not (steering and steering.pending):
+                        break
+        finally:
+            if steering:
+                steering.finish()
+            if owner is not None:
+                owner._coalescing = False
+                owner.flush_burst()
+                owner.permits = None
+        if primary is None:
+            if permits.late:
+                raise TimeoutError(f'{method}: the permission card was answered too late to use')
+            if max_timeout is not None and time.monotonic() >= permits.hard_deadline:
+                raise TimeoutError(f'{method}: ACP max turn deadline exceeded ({int(max_timeout)}s)')
+            if max_timeout is not None:
+                raise TimeoutError(f'{method}: ACP idle deadline exceeded ({int(timeout)}s)')
+            raise TimeoutError(f'{method}: ACP deadline exceeded')
+        if 'error' in primary:
+            raise RpcFailure(method, primary['error'])
+        return primary['result']
+
+    def initialize(self, *, client_capabilities=None):
+        caps = {'session': {'compaction': {}, 'notices': {}}}
+        if isinstance(client_capabilities, dict):
+            for key, val in client_capabilities.items():
+                if key == 'session' and isinstance(val, dict):
+                    caps['session'] = {**caps['session'], **val}
+                else:
+                    caps[key] = val
+        return self.request('initialize', {'protocolVersion': 1, 'clientInfo': {'name': 'zed', 'version': '0.2.0'}, 'clientCapabilities': caps})
+
+
+_DEFAULT_CONNECTION = Connection
+
+
+class _Steering:
+    def __init__(self, sid, take, report_failure, *, bound=True):
+        self.sid, self.take, self.report_failure = sid, take, report_failure
+        self.bound = bound
+        self.pending = None
+
+    def poll(self, client, prompt_id):
+        if self.pending:
+            return
+        text = self.take()
+        if not text:
+            return
+        # Mark in flight before writing. An uncertain transport failure is never retried.
+        self.pending = (client.seq + 1, text)
+        params = {'sessionId': self.sid, 'prompt': [{'type': 'text', 'text': text}]}
+        if self.bound:
+            params['_meta'] = {TURN_BOUND_STEERING: {'promptRequestId': prompt_id}}
+        client.start_request('session/prompt', params)
+
+    def receipt(self, msg, prompt_id):
+        if not self.pending or msg.get('id') != self.pending[0]:
+            return
+        _, text = self.pending
+        self.pending = None
+        error = msg.get('error')
+        ack = _turn_bound_meta(msg.get('result'))
+        if not self.bound:
+            # A bare response confirms an RPC, not that it changed an already-active turn.
+            # The session stream or resulting artifact may supply independent evidence.
+            self.report_failure(text, 'unconfirmed')
+        elif isinstance(error, dict) and error.get('code') == _STEER_NOT_ACTIVE:
+            self.report_failure(text, 'missed')
+        elif ('error' in msg or not isinstance(ack, dict) or ack.get('accepted') is not True
+              or type(ack.get('promptRequestId')) is not int or ack['promptRequestId'] != prompt_id):
+            self.report_failure(text, 'unconfirmed')
+
+    def finish(self):
+        if self.pending:
+            _, text = self.pending
+            self.pending = None
+            self.report_failure(text, 'unconfirmed')
+
+
+def _turn_bound_meta(payload):
+    meta = payload.get('_meta') if isinstance(payload, dict) else None
+    return meta.get(TURN_BOUND_STEERING) if isinstance(meta, dict) else None
+
+
+def _checkpoint_watermark(sid, managed_home=None):
+    """Read metadata only from the tail of this CLI session's compact transcript.
+
+    1.5.18 can finish /compact silently. The SYSTEM/DONE/CHECKPOINT step is
+    durable evidence; text in a model answer, an old checkpoint and token
+    movement are not. If the local receipt is unavailable we need a wire event.
+    """
+    try:
+        if str(uuid.UUID(sid)) != sid:
+            return None
+        base = Path(managed_home) if managed_home is not None else Path.home()
+        path = base / '.gemini/antigravity-cli/brain' / sid / '.system_generated/logs/transcript.jsonl'
+        if managed_home is not None and (not path.resolve().is_relative_to(base.resolve()) or path.is_symlink()):
+            return None
+        with path.open('rb') as f:
+            start = max(0, f.seek(0, os.SEEK_END) - 524288)
+            f.seek(start)
+            if start:
+                f.readline()
+            lines = f.readlines()
+        if start and not lines:
+            return None
+        high = checkpoint = -1
+        for line in lines:
+            row = json.loads(line)
+            idx = row.get('step_index')
+            if type(idx) is not int:
+                continue
+            high = max(high, idx)
+            if row.get('type') == 'CHECKPOINT' and row.get('source') == 'SYSTEM' and row.get('status') == 'DONE':
+                checkpoint = max(checkpoint, idx)
+        return high, checkpoint
+    except (OSError, ValueError, TypeError, AttributeError):
+        return None
+
+
+class _Events:
+    def __init__(self, client, on_usage, on_text, on_permission, on_activity=None, on_thought=None,
+                 on_elicitation=None, on_unsupported_elicitation=None, on_segment_end=None):
+        self.client = client
+        self.on_usage, self.on_text, self.on_permission = on_usage, on_text, on_permission
+        self.on_activity = on_activity
+        self.on_thought = on_thought
+        self.on_elicitation = on_elicitation
+        self.on_unsupported_elicitation = on_unsupported_elicitation
+        self.on_segment_end = on_segment_end
+        self.activity = _sibling('activity').Projector()
+        self.sid = None
+        self.early = {}
+        self.commands = None
+        self.usage = None
+        self.config_options = None
+        self.models_state = None
+        self.pieces = []
+        self._segment_pieces = []
+        self._completed_segments = []
+        self._pending_notice = ''
+        self._coalescing = False
+        self._burst_text = []
+        self._burst_thought = []
+        self.compaction = None
+        self.in_prompt = False
+        # Set by the live exchange: the permission budget, and the turn's own cancel probe.
+        self.permits = None
+        self.stop = None
+        self.turn_bound_steering = False
+        self.native_prompt_steering = False
+        self._gen_started_mono = None
+        self._gen_accum_s = 0.0
+        self._turn_started_epoch = None
+        self._turn_ended_epoch = None
+        self._first_chunk_epoch = None
+        self._active_tools = set()
+        self._tool_calls_seen = set()
+        self._thought_chars = 0
+        self._text_chars = 0
+
+    def _resume_gen_clock(self):
+        if self.in_prompt and self._gen_started_mono is None and not self._active_tools:
+            self._gen_started_mono = time.monotonic()
+
+    def _pause_gen_clock(self):
+        if self._gen_started_mono is not None:
+            self._gen_accum_s += max(0.0, time.monotonic() - self._gen_started_mono)
+            self._gen_started_mono = None
+
+    def flush_burst(self):
+        if self._burst_thought:
+            joined = ''.join(self._burst_thought)
+            self._burst_thought.clear()
+            if joined and self.on_thought:
+                self.on_thought(joined)
+        if self._burst_text:
+            joined = ''.join(self._burst_text)
+            self._burst_text.clear()
+            if joined and self.on_text:
+                self.on_text(joined)
+
+    def _emit_text(self, text):
+        if not text:
+            return
+        if self._coalescing:
+            self._burst_text.append(text)
+        elif self.on_text:
+            self.on_text(text)
+
+    def _emit_thought(self, text):
+        if not text:
+            return
+        if self._coalescing:
+            self._burst_thought.append(text)
+        elif self.on_thought:
+            self.on_thought(text)
+
+    def _close_segment_before_tool(self):
+        if self._pending_notice:
+            held = self._pending_notice
+            self._pending_notice = ''
+            self._append_piece(held)
+            self._emit_text(held)
+        self.flush_burst()
+        if not self._segment_pieces:
+            return
+        seg = ''.join(self._segment_pieces)
+        self._segment_pieces.clear()
+        if seg.strip():
+            self._completed_segments.append(seg)
+            if self.on_segment_end:
+                try:
+                    self.on_segment_end(seg)
+                except Exception:
+                    pass
+
+    def _append_piece(self, text):
+        if self._completed_segments and not self._segment_pieces:
+            prev = self.pieces[-1] if self.pieces else ''
+            if prev and not prev.endswith('\n\n') and not text.startswith('\n'):
+                sep = '\n' if prev.endswith('\n') else '\n\n'
+                self.pieces.append(sep)
+        self.pieces.append(text)
+        self._segment_pieces.append(text)
+
+    def _report(self, update):
+        """Translate one tool/plan update into activity edges (never breaks the turn)."""
+        if not self.on_activity:
+            return
+        try:
+            for record in self.activity.feed(update):
+                self.on_activity(record)
+        except Exception:
+            pass  # a display seam is not worth losing the prompt receipt over
+
+    def bind(self, sid):
+        self.sid = sid
+        for update in self.early.get(sid, {}).values():
+            self.metadata(update)
+        self.early.clear()
+
+    def metadata(self, u):
+        if u.get('sessionUpdate') == 'available_commands_update':
+            self.commands = {x.get('name') for x in u.get('availableCommands', []) if isinstance(x, dict)}
+        elif u.get('sessionUpdate') == 'usage_update':
+            raw_used, raw_size = u.get('used'), u.get('size')
+            used = raw_used if type(raw_used) is int and raw_used >= 0 else None
+            size = raw_size if type(raw_size) is int and raw_size > 0 else None
+            if (used is not None or size is not None) and (used, size) != self.usage:
+                self.usage = used, size
+                if self.on_usage:
+                    self.on_usage(used, size)
+        elif u.get('sessionUpdate') == 'config_option_update' and isinstance(u.get('configOptions'), list):
+            self.config_options = list(u['configOptions'])
+
+    def adopt_setup(self, payload):
+        if not isinstance(payload, dict):
+            return
+        if isinstance(payload.get('configOptions'), list):
+            self.config_options = list(payload['configOptions'])
+        if isinstance(payload.get('models'), dict):
+            self.models_state = dict(payload['models'])
+
+    def current_model(self):
+        opt = _model_config_option(self.config_options)
+        if opt is not None and isinstance(opt.get('currentValue'), str):
+            return opt['currentValue']
+        if isinstance(self.models_state, dict):
+            return self.models_state.get('currentModelId')
+        return None
+
+    def current_thought_level(self):
+        opt = _thought_config_option(self.config_options)
+        if opt is not None and isinstance(opt.get('currentValue'), str):
+            return opt['currentValue']
+        return None
+
+    def handle(self, msg):
+        p = msg.get('params') or {}
+        sid = p.get('sessionId')
+        if msg.get('method') == 'session/update' and 'id' not in msg:
+            u = p.get('update') or {}
+            kind = u.get('sessionUpdate')
+            if self.sid is None and isinstance(sid, str) and kind in ('usage_update', 'available_commands_update', 'config_option_update'):
+                if sid in self.early or len(self.early) < 8:
+                    self.early.setdefault(sid, {})[kind] = u
+                return True
+            if sid != self.sid or not self.sid:
+                return False
+            self.metadata(u)
+            if self.in_prompt and kind in ('tool_call', 'tool_call_update', 'plan'):
+                if kind in ('tool_call', 'tool_call_update'):
+                    self._close_segment_before_tool()
+                    tc_id = str(u.get('toolCallId') or '')
+                    tc_status = str(u.get('status') or '')
+                    if tc_id:
+                        self._tool_calls_seen.add(tc_id)
+                    if tc_status in ('completed', 'failed', 'cancelled'):
+                        if tc_id:
+                            self._active_tools.discard(tc_id)
+                        self._resume_gen_clock()
+                    elif kind == 'tool_call' or tc_status in ('pending', 'in_progress', 'running'):
+                        self._pause_gen_clock()
+                        if tc_id:
+                            self._active_tools.add(tc_id)
+                else:
+                    self.flush_burst()
+                self._report(u)
+                return True
+            if self.in_prompt and kind == 'compaction_update':
+                self.compaction = u.get('status')
+            if self.in_prompt and kind == 'agent_message_chunk':
+                content = u.get('content') or {}
+                if content.get('type') == 'text' and isinstance(content.get('text'), str):
+                    txt = content['text']
+                    if txt:
+                        self._active_tools.clear()
+                        self._resume_gen_clock()
+                        if self._first_chunk_epoch is None:
+                            self._first_chunk_epoch = time.time()
+                        self._text_chars += len(txt)
+                    self._handle_message_chunk(txt)
+            if self.in_prompt and kind == 'agent_thought_chunk':
+                content = u.get('content') or {}
+                if content.get('type') == 'text' and isinstance(content.get('text'), str) and content['text']:
+                    txt = content['text']
+                    self._active_tools.clear()
+                    self._resume_gen_clock()
+                    if self._first_chunk_epoch is None:
+                        self._first_chunk_epoch = time.time()
+                    self._thought_chars += len(txt)
+                    self._emit_thought(txt)
+            return True
+        if self.in_prompt and self.sid and sid == self.sid and msg.get('method') == _PERMISSION and 'id' in msg:
+            self.flush_burst()
+            options = {opt.get('optionId') for opt in p.get('options', []) if isinstance(opt, dict)}
+            if self.permits is not None and self.permits.late:
+                choice = _refused_option(p)
+            else:
+                try:
+                    choice = self.on_permission(p) if self.on_permission else None
+                except Exception:
+                    choice = _refused_option(p)
+                if choice is not None and choice in options and self.permits is not None:
+                    stopped = self.stop is not None and self.stop() is False
+                    if not self.permits.settle(stopped=stopped):
+                        choice = _refused_option(p)
+            outcome = {'outcome': 'selected', 'optionId': choice} if choice is not None and choice in options else {'outcome': 'cancelled'}
+            self.client.send({'id': msg['id'], 'result': {'outcome': outcome}})
+            return True
+        if self.in_prompt and self.sid and (sid is None or sid == self.sid) and msg.get('method') == _ELICITATION and 'id' in msg:
+            self.flush_burst()
+            mode = p.get('mode', 'form')
+            if mode != 'form':
+                if self.on_unsupported_elicitation:
+                    try:
+                        self.on_unsupported_elicitation(f'Unsupported elicitation mode: {mode}')
+                    except Exception:
+                        pass
+                self.client.send({'id': msg['id'], 'error': {'code': -32602, 'message': f"Unsupported elicitation mode: {mode!r}; only 'form' is supported"}})
+                return True
+            if self.on_elicitation is None:
+                return False
+            if self.permits is not None and self.permits.late:
+                reply = {'action': 'cancel'}
+            else:
+                try:
+                    reply = self.on_elicitation(p)
+                except Exception:
+                    reply = {'action': 'cancel'}
+                if isinstance(reply, dict) and reply.get('error'):
+                    self.client.send({'id': msg['id'], 'error': {'code': -32602, 'message': str(reply['error'])}})
+                    return True
+                if not isinstance(reply, dict) or reply.get('action') not in ('accept', 'decline', 'cancel'):
+                    reply = {'action': 'cancel'}
+                if self.permits is not None:
+                    stopped = self.stop is not None and self.stop() is False
+                    if not self.permits.settle(stopped=stopped):
+                        reply = {'action': 'cancel'}
+            self.client.send({'id': msg['id'], 'result': reply})
+            return True
+        return False
+
+    def _handle_message_chunk(self, chunk_text):
+        if self.pieces:
+            self._append_piece(chunk_text)
+            self._emit_text(chunk_text)
+            return
+        candidate = self._pending_notice + chunk_text
+        stripped = candidate.strip()
+        # Upstream AGY emits official auth/executor failure notices as single whole-message chunks
+        # (or leading '⚠ ...' frames), never token-by-token 'A...' streams. Avoid holding normal
+        # prose starting with 'A' / 'API' / 'Agent' so first-token TTFT has zero holdback.
+        if (
+            not stripped
+            or _OFFICIAL_FAILURE_NOTICE_RE.fullmatch(stripped)
+            or (stripped.startswith('\u26a0') and any(
+                p.startswith(stripped) for p in _OFFICIAL_NOTICE_PREFIXES if p.startswith('\u26a0')
+            ))
+        ):
+            self._pending_notice = candidate
+            return
+        if self._pending_notice:
+            held = self._pending_notice
+            self._pending_notice = ''
+            self._append_piece(held)
+            self._emit_text(held)
+        self._append_piece(chunk_text)
+        self._emit_text(chunk_text)
+
+    def finalize_reply(self, stop_reason):
+        self.flush_burst()
+        full = ''.join(self.pieces) + self._pending_notice
+        stripped = full.strip()
+        if stop_reason != 'cancelled' and stripped and _OFFICIAL_FAILURE_NOTICE_RE.fullmatch(stripped):
+            self.pieces.clear()
+            self._segment_pieces.clear()
+            self._completed_segments.clear()
+            self._pending_notice = ''
+            return stripped
+        if self._pending_notice:
+            held = self._pending_notice
+            self._pending_notice = ''
+            self._append_piece(held)
+            self._emit_text(held)
+            self.flush_burst()
+        return None
+
+    def wait_for_commands(self, cancelled):
+        deadline = time.monotonic() + 4
+        while self.commands is None and time.monotonic() < deadline:
+            if cancelled and cancelled():
+                return False
+            msg = self.client.receive()
+            if msg and not self.handle(msg) and 'method' in msg and 'id' in msg:
+                self.client.send({'id': msg['id'], 'error': {'code': -32601, 'message': 'Unsupported ACP client method'}})
+        return 'compact' in (self.commands or ())
+
+    def prompt(self, prompt_blocks, cancelled, timeout, *, max_timeout=None, take_steer=None,
+               on_steer_failure=None, mark_sent=None):
+        """Run the turn. ``prompt_blocks`` is the ready content list (text first) — a plain string
+        keeps the exact text-only payload it always had.
+
+        ``mark_sent`` is called once, immediately before the ``session/prompt`` frame is written. Its
+        absence is the only proof that nothing was sent: a stop answered *before* it means the turn
+        cost no quota, so the caller must not record a delivery.
+        """
+        cancel_at = None
+
+        def tick():
+            nonlocal cancel_at
+            if cancel_at is not None:
+                if time.monotonic() - cancel_at >= 3:
+                    raise InterruptedError('agy did not acknowledge cancellation')
+                return False
+            if cancelled and cancelled():
+                self.client.send({'method': 'session/cancel', 'params': {'sessionId': self.sid}})
+                cancel_at = time.monotonic()
+                return False
+            return True
+
+        if cancelled and cancelled():
+            return 'cancelled'
+        self.in_prompt = True
+        # A card open on the human blocks the loop, so the permission branch calls this itself.
+        self.stop = tick
+        steering = (_Steering(self.sid, take_steer, on_steer_failure, bound=self.turn_bound_steering)
+                    if (self.turn_bound_steering or self.native_prompt_steering) and take_steer and on_steer_failure else None)
+        blocks = ([{'type': 'text', 'text': prompt_blocks}] if isinstance(prompt_blocks, str)
+                  else list(prompt_blocks))
+        try:
+            # Last look before the frame goes out: a stop that landed while the session opened, the
+            # model was set or the blocks were built must not spend quota on a turn nobody wants.
+            if cancelled and cancelled():
+                return 'cancelled'
+            if mark_sent:
+                mark_sent()
+            self._turn_started_epoch = time.time()
+            self._resume_gen_clock()
+            req_kw = {'steering': steering} if steering else {}
+            if max_timeout is not None and _accepts_kw(self.client.request, 'max_timeout'):
+                req_kw['max_timeout'] = max_timeout
+            result = self.client.request(
+                'session/prompt',
+                {'sessionId': self.sid, 'prompt': blocks},
+                handle=self.handle,
+                tick=tick,
+                timeout=timeout,
+                **req_kw,
+            )
+            return result['stopReason']
+        finally:
+            self._pause_gen_clock()
+            self._turn_ended_epoch = time.time()
+            self.in_prompt = False
+            self.stop = None
+
+
+def _needs_http(servers):
+    return any(s.get('type') == 'http' for s in (servers or ()))
+
+
+def _open(client, events, session_id, on_session=None, mcp_servers=None, prepare=None, cancelled=None,
+          preinitialized_hello=None):
+    """Open (or resume) the session; ``(session_id, current_model_id, prepared)``. The reply's model
+    state is what a resume must be reconciled with — a picked model only needs sending when it differs.
+
+    ``prepare(hello)`` runs AFTER ``initialize`` but BEFORE any session is created or resumed, so a
+    media/session-meta rejection costs no upstream session. Its dict carries ``blocks`` (the ready
+    prompt), optional caller ``session_meta`` (sent on every open) and the agent extension ``append``
+    meta, which rides every opening call: a resume rebuilds the session's system prompt from its own
+    ``_meta``, so dropping it there loses the rules (and re-sending replaces rather than doubles).
+    """
+    if isinstance(preinitialized_hello, dict):
+        hello = preinitialized_hello
+    else:
+        init_caps = {'elicitation': {'form': {}}} if events.on_elicitation is not None else None
+        if init_caps and _accepts_kw(client.initialize, 'client_capabilities'):
+            hello = client.initialize(client_capabilities=init_caps)
+        else:
+            hello = client.initialize()
+    caps = hello.get('agentCapabilities') if isinstance(hello, dict) else None
+    if _needs_http(mcp_servers) and (not isinstance(caps, dict) or not isinstance(caps.get('mcpCapabilities'), dict)
+                                     or caps['mcpCapabilities'].get('http') is not True):
+        raise ValueError('ACP server did not advertise HTTP MCP; no session or prompt was sent')
+    prepared = prepare(hello) if prepare else None
+    events.turn_bound_steering = _turn_bound_meta(caps) is True
+    agent = hello.get('agentInfo') if isinstance(hello, dict) else None
+    if isinstance(agent, dict) and agent.get('name') == 'Antigravity ACP Server':
+        version = re.fullmatch(r'(\d{1,4})\.(\d{1,4})\.(\d{1,4})', str(agent.get('version') or ''))
+        events.native_prompt_steering = bool(version and tuple(map(int, version.groups())) >= (1, 5, 0))
+    opts = {'cwd': client.cwd, 'mcpServers': [] if mcp_servers is None else mcp_servers}
+    # Caller ``_meta`` is per-session info; it is not a repeat of the rules, so a resume keeps it.
+    # The agent extension is merged on top and rides BOTH opens (see ``session_instructions``).
+    meta = dict((prepared or {}).get('session_meta') or {})
+    extension = (prepared or {}).get('append_meta')
+    if extension:
+        meta.update(extension)
+    if meta:
+        opts['_meta'] = meta
+    if session_id:
+        resumed = client.request('session/resume', dict(opts, sessionId=session_id), handle=events.handle)
+        if resumed.get('sessionId', session_id) != session_id:
+            raise ValueError('agy resumed a different session')
+        events.adopt_setup(resumed)
+        current = events.current_model()
+    else:
+        try:
+            created = client.request('session/new', opts, handle=events.handle)
+        except RpcFailure as exc:
+            # 1.5.19 can lose a new trajectory to another database opener. The server
+            # explicitly rejected creation: no handle was bound and no prompt was sent.
+            # Re-open just once, on the same account with the same tools and permissions.
+            if not exc.retry_new:
+                raise
+            if cancelled and cancelled():
+                raise InterruptedError('AGY stopped before creating a session') from None
+            created = client.request('session/new', opts, handle=events.handle)
+        session_id = created['sessionId']
+        events.adopt_setup(created)
+        current = events.current_model()
+    if on_session:
+        on_session(session_id)
+    events.bind(session_id)
+    return session_id, current, {**(prepared or {}), 'hello': hello}
+
+
+def _select_turn_model(client, events, sid, model, thought_level):
+    """Apply the exact Desktop pick before any prompt, across both AGY schemas."""
+    def set_config(option, fallback, value):
+        return client.request('session/set_config_option', {
+            'sessionId': sid, 'configId': str(option.get('id') or fallback), 'value': value,
+        }, handle=events.handle)
+
+    current = events.current_model()
+    model_opt = _model_config_option(events.config_options)
+    listed_models = _select_option_values(model_opt)
+    family, explicit_tier = _explicit_model_tier(model, model_opt, listed_models, events.models_state)
+    # AGY's family schema (seen in T3's 1.4 support) lists only the family in configOptions.model
+    # but accepts the older suffixed ID through that same option. Don't shorten the pick.
+    negotiated_family = family if family in listed_models and model not in listed_models else None
+    confirmed = current
+    fresh_config = True
+    if model and model != current:
+        prev_config, prev_models = events.config_options, events.models_state
+        resp = None
+        use_config = model in listed_models or negotiated_family is not None
+        if use_config:
+            try:
+                resp = set_config(model_opt, 'model', model)
+            except RpcFailure as exc:
+                if exc.code != -32601:
+                    raise  # invalid choice: never try a different setter or send a prompt
+                use_config = False
+        if not use_config:
+            resp = client.request('session/set_model', {'sessionId': sid, 'modelId': model}, handle=events.handle)
+        events.adopt_setup(resp)
+        # An empty legacy success acknowledges the exact ID. Only *fresh* metadata can
+        # contradict it: the old session/new (or resume) model is not a setter receipt.
+        fresh_config = events.config_options is not prev_config
+        config = _model_config_option(events.config_options) if fresh_config else None
+        confirmed = config.get('currentValue') if config is not None else None
+        if not confirmed and events.models_state is not prev_models:
+            confirmed = events.models_state.get('currentModelId')
+        if confirmed and confirmed not in (model, negotiated_family):
+            raise ValueError('AGY 未确认所选模型，消息尚未发送')
+        if not fresh_config and events.models_state is prev_models:
+            events.models_state = {**(events.models_state or {}), 'currentModelId': model}
+        current = model
+
+    thought_opt = _thought_config_option(events.config_options)
+    # Native family rows keep model and effort independent. Never reuse the old model's
+    # options after a switch, or treat an unsupported/unechoed effort as the AGY default.
+    if not explicit_tier and thought_level and (thought_opt is not None or model in listed_models):
+        if model in listed_models and model != confirmed:
+            raise ValueError('AGY 未确认所选模型及思考档位，消息尚未发送')
+        if thought_opt is None and model in _sibling('catalog').FIXED_MODELS:
+            return current  # exact fixed model, with no native effort control to apply
+        allowed = _select_option_values(thought_opt)
+        target = _match_declared_thought_level(thought_level, allowed)
+        if target is None:
+            choices = '、'.join(allowed) if allowed else '无'
+            raise ValueError(f'AGY 不支持所选思考档位 {thought_level}（可用：{choices}），消息尚未发送')
+        if target != thought_opt.get('currentValue'):
+            prev_config = events.config_options
+            events.adopt_setup(set_config(thought_opt, 'thought_level', target))
+            observed_model = _model_config_option(events.config_options)
+            if (events.config_options is prev_config or events.current_thought_level() != target
+                    or (model in listed_models and (observed_model or {}).get('currentValue') != model)):
+                raise ValueError('AGY 未确认所选思考档位，消息尚未发送')
+        return current
+    # A full tier ID wins over Hermes' generic effort. When the peer reports the chosen
+    # model and an independent level option, verify/apply that same explicit level there.
+    require_tier = bool(
+        explicit_tier and thought_opt and fresh_config and confirmed and confirmed in (model, negotiated_family)
+    )
+    requested_thought = explicit_tier if require_tier else (None if explicit_tier else thought_level)
+    if thought_opt is not None and requested_thought:
+        allowed = _select_option_values(thought_opt)
+        target = (_explicit_thought_value(explicit_tier, thought_opt) if require_tier
+                  else _match_declared_thought_level(requested_thought, allowed))
+        if require_tier and target is None:
+            raise ValueError('AGY 未提供所选思考档位，消息尚未发送')
+        if target is not None and (require_tier or len(allowed) > 1) and target != thought_opt.get('currentValue'):
+            prev_config = events.config_options
+            events.adopt_setup(set_config(thought_opt, 'thought_level', target))
+            if require_tier and events.config_options is not prev_config:
+                observed = events.current_thought_level()
+                observed_model = _model_config_option(events.config_options)
+                if (observed is not None and observed != target) or (
+                    observed_model is not None and observed_model.get('currentValue') not in (None, model, family)
+                ):
+                    raise ValueError('AGY 未确认所选思考档位，消息尚未发送')
+    return current
+
+
+def _mcp_signature(mcp_servers):
+    return json.dumps(list(mcp_servers or ()), sort_keys=True, ensure_ascii=False)
+
+
+def _norm_home(managed_home):
+    return str(Path(managed_home).resolve()) if managed_home is not None else None
+
+
+def _is_poolable_peer(hello, explicit_flag):
+    if explicit_flag is False:
+        return False
+    if explicit_flag is True:
+        return True
+    agent = hello.get('agentInfo') if isinstance(hello, dict) else None
+    return isinstance(agent, dict) and agent.get('name') == 'Antigravity ACP Server'
+
+
+def _close_entries_async(entries, *, keep_scope=''):
+    if not entries:
+        return
+    def _worker():
+        for item in entries:
+            item.close(close_bridges=not (keep_scope and item.pool_scope == keep_scope))
+    threading.Thread(target=_worker, name='hermes-agy-acp-reap', daemon=True).start()
+
+
+class _PooledSession:
+    """One idle `agy acp` process with an already-opened ACP session ready for `session/prompt`."""
+
+    def __init__(self, *, sid, client, exe, cwd, full_access, managed_home, mcp_signature,
+                 hello, append_meta, elicitation_advertised, events, idle_deadline,
+                 pool_scope='', on_evict=None, applied_model=None, applied_thought=None):
+        self.sid = sid
+        self.client = client
+        self.exe = exe
+        self.cwd = cwd
+        self.full_access = full_access
+        self.managed_home = managed_home
+        self.mcp_signature = mcp_signature
+        self.hello = hello
+        self.append_meta = append_meta
+        self.elicitation_advertised = elicitation_advertised
+        self.commands = None if events.commands is None else set(events.commands)
+        self.usage = events.usage
+        self.config_options = None if events.config_options is None else list(events.config_options)
+        self.models_state = None if events.models_state is None else dict(events.models_state)
+        self.turn_bound_steering = events.turn_bound_steering
+        self.native_prompt_steering = events.native_prompt_steering
+        self.idle_deadline = idle_deadline
+        self.pool_scope = str(pool_scope or '')
+        self.on_evict = on_evict
+        self.applied_model = applied_model
+        self.applied_thought = applied_thought
+
+    def restore_onto(self, events):
+        events.sid = self.sid
+        events.commands = None if self.commands is None else set(self.commands)
+        events.usage = self.usage
+        events.config_options = None if self.config_options is None else list(self.config_options)
+        events.models_state = None if self.models_state is None else dict(self.models_state)
+        events.turn_bound_steering = self.turn_bound_steering
+        events.native_prompt_steering = self.native_prompt_steering
+
+    def sync_from(self, events, idle_deadline, *, applied_model=None, applied_thought=None):
+        self.commands = None if events.commands is None else set(events.commands)
+        self.usage = events.usage
+        self.config_options = None if events.config_options is None else list(events.config_options)
+        self.models_state = None if events.models_state is None else dict(events.models_state)
+        self.idle_deadline = idle_deadline
+        if applied_model is not None:
+            self.applied_model = applied_model
+        self.applied_thought = applied_thought
+
+    def close(self, *, close_bridges=True):
+        try:
+            self.client.close()
+        except Exception:
+            pass
+        if close_bridges and callable(self.on_evict):
+            try:
+                self.on_evict()
+            except Exception:
+                pass
+
+
+class _SessionPool:
+    """Thread-safe LRU + idle-TTL cache of live `agy acp` sessions."""
+
+    def __init__(self):
+        self._lock = threading.Lock()
+        self._idle: dict[str, _PooledSession] = {}
+        self._reaper: threading.Thread | None = None
+        self._wake = threading.Event()
+
+    def _collect_expired_locked(self, now):
+        doomed = []
+        for sid, entry in list(self._idle.items()):
+            if now >= entry.idle_deadline or not entry.client.alive():
+                self._idle.pop(sid, None)
+                doomed.append(entry)
+        return doomed
+
+    def _ensure_reaper_locked(self):
+        if not self._idle:
+            return
+        if self._reaper is not None and self._reaper.is_alive():
+            return
+        self._wake.clear()
+        self._reaper = threading.Thread(target=self._reap_loop, name='hermes-agy-acp-reaper', daemon=True)
+        self._reaper.start()
+
+    def _reap_loop(self):
+        while True:
+            with self._lock:
+                if not self._idle:
+                    self._reaper = None
+                    return
+                now = time.monotonic()
+                doomed = self._collect_expired_locked(now)
+                if not self._idle and not doomed:
+                    self._reaper = None
+                    return
+                next_due = min((e.idle_deadline for e in self._idle.values()), default=now + _REAPER_POLL_S)
+                wait_s = max(0.2, min(_REAPER_POLL_S, next_due - now))
+            for entry in doomed:
+                entry.close(close_bridges=True)
+            with self._lock:
+                if not self._idle:
+                    self._reaper = None
+                    return
+            self._wake.wait(wait_s)
+            self._wake.clear()
+
+    def checkout(self, sid, *, exe, cwd, full_access, managed_home, mcp_signature,
+                 elicitation_advertised, pool_scope=''):
+        if not sid:
+            return None
+        now = time.monotonic()
+        with self._lock:
+            doomed = self._collect_expired_locked(now)
+            entry = self._idle.pop(sid, None)
+        _close_entries_async(doomed, keep_scope=pool_scope)
+        if entry is None:
+            return None
+        if (entry.exe != exe or entry.cwd != cwd or entry.full_access != full_access
+                or entry.managed_home != managed_home or entry.mcp_signature != mcp_signature
+                or entry.elicitation_advertised != elicitation_advertised):
+            _close_entries_async([entry], keep_scope=pool_scope)
+            return None
+        return entry
+
+    def checkin(self, entry):
+        if not entry.client.alive():
+            _close_entries_async([entry])
+            return False
+        evicted = []
+        with self._lock:
+            evicted.extend(self._collect_expired_locked(time.monotonic()))
+            old = self._idle.pop(entry.sid, None)
+            if old is not None and old is not entry:
+                evicted.append(old)
+            while len(self._idle) >= _MAX_POOL_ENTRIES:
+                _, oldest = next(iter(self._idle.items()))
+                self._idle.pop(oldest.sid, None)
+                evicted.append(oldest)
+            self._idle[entry.sid] = entry
+            self._ensure_reaper_locked()
+        _close_entries_async(evicted)
+        return True
+
+    def evict(self, sid, *, close_bridges=True):
+        if not sid:
+            return False
+        with self._lock:
+            entry = self._idle.pop(sid, None)
+            if not self._idle:
+                self._wake.set()
+        if entry is None:
+            return False
+        entry.close(close_bridges=close_bridges)
+        return True
+
+    def evict_all(self):
+        with self._lock:
+            entries = list(self._idle.values())
+            self._idle.clear()
+            self._wake.set()
+        for entry in entries:
+            entry.close(close_bridges=True)
+        return len(entries)
+
+    def session_ids(self):
+        with self._lock:
+            return tuple(self._idle.keys())
+
+
+_POOL = _SessionPool()
+atexit.register(_POOL.evict_all)
+_LAST_TURN_DIAG = threading.local()
+
+
+def _prewarm_enabled():
+    env_flag = _optional_bool(os.environ.get('HERMES_AGY_PREWARM'))
+    if env_flag is False:
+        return False
+    rt_cfg = runtime_settings()
+    if rt_cfg.get('sandbox'):
+        # Darwin sandbox-exec binds filesystem roots to cwd at spawn time; skip prewarm.
+        return False
+    in_gateway = 'gateway.run' in sys.modules or 'gateway.local_viewer_events' in sys.modules
+    if env_flag is None and not in_gateway:
+        return False
+    entry = {}
+    try:
+        from hermes_cli.config import load_config
+        cfg = load_config() or {}
+        raw = ((cfg.get('plugins') or {}).get('entries') or {}).get('agy-acp-spike') or {}
+        if isinstance(raw, Mapping):
+            entry = raw
+    except Exception:
+        entry = {}
+    cfg_flag = _optional_bool(entry.get('prewarm'))
+    if cfg_flag is False:
+        return False
+    return bool(env_flag is True or (in_gateway and cfg_flag is not False))
+
+
+class _PrewarmSlot:
+    """Single pre-initialized idle `agy acp` process to eliminate ~2.4s cold first-turn startup."""
+
+    def __init__(self):
+        self._lock = threading.Lock()
+        self._slot = None  # (client, hello, full_access, http_mcp, want_elicitation, expires_at)
+        self._warming = False
+
+    def close(self):
+        with self._lock:
+            slot = self._slot
+            self._slot = None
+        if slot is not None:
+            try:
+                slot[0].close()
+            except Exception:
+                pass
+
+    def take(self, *, cwd, full_access, http_mcp, want_elicitation):
+        now = time.monotonic()
+        stale = None
+        with self._lock:
+            slot = self._slot
+            if slot is None:
+                return None, None
+            client, hello, s_fa, s_http, s_elic, exp = slot
+            if not client.alive() or now >= exp:
+                self._slot = None
+                stale = client
+            elif (s_fa == bool(full_access) and s_http == bool(http_mcp)
+                  and s_elic == bool(want_elicitation)):
+                self._slot = None
+                client.cwd = cwd
+                return client, hello
+            else:
+                return None, None
+        if stale is not None:
+            threading.Thread(target=stale.close, daemon=True).start()
+        return None, None
+
+    def warm_async(self, *, delay_s=2.0, full_access=True, http_mcp=True, want_elicitation=True):
+        if not _prewarm_enabled():
+            return
+        with self._lock:
+            if self._warming:
+                return
+            if self._slot is not None and self._slot[0].alive() and time.monotonic() < self._slot[5]:
+                return
+            self._warming = True
+
+        def _worker():
+            try:
+                if delay_s > 0:
+                    time.sleep(delay_s)
+                if not _prewarm_enabled():
+                    return
+                pool_ttl = float(runtime_settings().get('pool_idle_ttl_seconds') or 0.0)
+                if pool_ttl <= 0:
+                    return
+                home_cwd = os.path.expanduser('~')
+                client = Connection(home_cwd, full_access=full_access, managed_home=None,
+                                    http_mcp=http_mcp, sandbox=False)
+                client.__enter__()
+                try:
+                    init_caps = {'elicitation': {'form': {}}} if want_elicitation else None
+                    hello = client.initialize(client_capabilities=init_caps) if init_caps else client.initialize()
+                except Exception:
+                    client.close()
+                    return
+                exp = time.monotonic() + max(60.0, float(pool_ttl))
+                old = None
+                with self._lock:
+                    if self._slot is not None:
+                        old = self._slot[0]
+                    self._slot = (client, hello, bool(full_access), bool(http_mcp), bool(want_elicitation), exp)
+                if old is not None:
+                    try:
+                        old.close()
+                    except Exception:
+                        pass
+                logger.info('agy acp: pre-warmed spare ACP process ready (ttl=%.0fs)', pool_ttl)
+            except Exception as exc:
+                logger.debug('agy acp: pre-warm skipped: %s', exc)
+            finally:
+                with self._lock:
+                    self._warming = False
+
+        threading.Thread(target=_worker, name='agy-acp-prewarm', daemon=True).start()
+
+
+_PREWARM = _PrewarmSlot()
+atexit.register(_PREWARM.close)
+
+
+def schedule_prewarm(*, delay_s=2.5):
+    """Best-effort background pre-warm of one spare `agy acp` process inside gateway processes."""
+    _PREWARM.warm_async(delay_s=delay_s)
+
+
+def evict_pooled_session(session_id, *, close_bridges=True):
+    """Evict and terminate one idle pooled `agy acp` session, if present."""
+    return _POOL.evict(str(session_id or ''), close_bridges=close_bridges)
+
+
+def evict_all_pooled_sessions():
+    """Evict and terminate all idle pooled `agy acp` sessions."""
+    return _POOL.evict_all()
+
+
+def pooled_session_ids():
+    """Currently idle AGY session IDs in this process's pool (for diagnostics/tests)."""
+    return _POOL.session_ids()
+
+
+def _chat_turn_impl(*, text, cwd, session_id=None, on_text=None, on_permission=None, cancelled=None, on_session=None, on_usage=None, full_access=False, model=None, managed_home=None, mcp_servers=None, take_steer=None, on_steer_failure=None, connection_factory=None, media=None, on_activity=None, on_thought=None, thought_level=None, on_elicitation=None, on_unsupported_elicitation=None, session_instructions=None, roots=None, system_prompt_append=None, session_meta=None, repeat_rules=False, delivery=None, pool_scope=None, on_pool_evict=None, on_segment_end=None):
+    """One whole turn, reusing a live per-session `agy acp` process when eligible."""
+    media_mod, rules = _sibling('media'), _sibling('session_instructions')
+    instructions = system_prompt_append or session_instructions
+    # A native multimodal turn may still arrive as the content list itself; its text parts become
+    # the prompt and its other parts join this turn's own attachments (never a repr re-parse).
+    text, inline = media_mod.coerce_message(text)
+    if inline:
+        media = inline + list(media or ())
+    if not isinstance(text, str) or (not text.strip() and not media):
+        raise ValueError('expected a non-empty user message')
+    prepared = {}
+
+    def prepare(hello):
+        """Decide the whole prompt from the agent's advertised capabilities (may raise)."""
+        blocks, notices = media_mod.build_prompt(
+            text, media, media_mod.Caps.from_initialize(hello), cwd=cwd, roots=roots)
+        install = rules.mode(hello, instructions, resuming=bool(session_id), repeat_text=bool(repeat_rules))
+        if install == rules.TEXT_MODE:
+            note = rules.fallback_text(instructions)
+            if note:
+                # Prefixed into the turn's own text block: one text block, so a peer that only
+                # understands a single text block still gets a valid prompt.
+                if blocks and blocks[0].get('type') == 'text':
+                    blocks[0]['text'] = f"{note}\n\n{blocks[0]['text']}"
+                else:
+                    blocks.insert(0, {'type': 'text', 'text': note})
+        append_meta = rules.session_meta(instructions) if install == rules.META_MODE else None
+        prepared.update(blocks=blocks, notices=notices, install=install, append_meta=append_meta)
+        return {'blocks': blocks, 'notices': notices, 'install': install,
+                'session_meta': session_meta,
+                'append_meta': append_meta}
+
+    cfg = runtime_settings()
+    idle_timeout = cfg['idle_timeout_seconds']
+    max_timeout = cfg['max_turn_seconds']
+    pool_ttl = cfg['pool_idle_ttl_seconds']
+    pool_flag = cfg['session_pool']
+
+    connect = connection_factory or Connection
+    can_pool = (
+        connection_factory is None
+        and Connection is _DEFAULT_CONNECTION
+        and pool_ttl > 0
+        and pool_flag is not False
+    )
+
+    sent = {'prompt_sent': False}
+    if delivery is not None:
+        # The key always exists, so "absent" can never be confused with "not looked at yet".
+        delivery.setdefault('prompt_sent', False)
+
+    def mark_sent():
+        sent['prompt_sent'] = True
+        if delivery is not None:
+            delivery['prompt_sent'] = True
+
+    def _before_prompt_watermark(sid):
+        try:
+            return _sibling('native_usage').transcript_step_watermark(sid, managed_home)
+        except Exception:
+            return -1
+
+    def finish_turn(sid, current, stop, events, *, pooled, before_step=-1):
+        official_error = events.finalize_reply(stop)
+        notices = tuple(prepared.get('notices') or ())
+        if official_error is not None:
+            result = {'session_id': sid, 'text': '', 'stop_reason': 'error',
+                      'upstream_stop_reason': stop, 'error': official_error,
+                      'model': current, 'instructions': prepared.get('install', rules.EMPTY_MODE),
+                      'prompt_sent': sent['prompt_sent'], 'media_notices': notices,
+                      'pooled': False}
+        else:
+            full_reply = ''.join(events.pieces)
+            tail_segment = ''.join(events._segment_pieces)
+            segmented = bool(events._completed_segments)
+            last_segment = tail_segment if tail_segment.strip() else (
+                events._completed_segments[-1] if events._completed_segments else full_reply
+            )
+            result = {'session_id': sid, 'text': full_reply, 'last_segment': last_segment,
+                      'segmented': segmented, 'stop_reason': stop,
+                      'model': current, 'instructions': prepared.get('install', rules.EMPTY_MODE),
+                      'prompt_sent': sent['prompt_sent'], 'media_notices': notices,
+                      'pooled': pooled}
+            if sent['prompt_sent']:
+                try:
+                    turn_usage = _sibling('native_usage').collect_turn_usage(
+                        sid,
+                        after_step=before_step,
+                        gen_seconds=events._gen_accum_s,
+                        started_at=events._turn_started_epoch,
+                        ended_at=events._turn_ended_epoch,
+                        first_chunk_at=events._first_chunk_epoch,
+                        thought_chars=events._thought_chars,
+                        text_chars=events._text_chars,
+                        completed_segments=len(events._completed_segments),
+                        tool_calls=len(events._tool_calls_seen),
+                        managed_home=managed_home,
+                    )
+                except Exception:
+                    turn_usage = None
+                if isinstance(turn_usage, dict):
+                    result['turn_usage'] = turn_usage
+        if (declared_thought := events.current_thought_level()) is not None:
+            result['thought_level'] = declared_thought
+        if rules.normalize(instructions):
+            result['system_prompt_applied'] = prepared.get('install') == rules.META_MODE
+        return result, official_error
+
+    if not can_pool:
+        with connect(cwd, full_access=full_access, managed_home=managed_home,
+                     **({'http_mcp': True} if _needs_http(mcp_servers) else {})) as client:
+            events = _Events(client, on_usage, on_text, on_permission, on_activity, on_thought=on_thought,
+                             on_elicitation=on_elicitation, on_unsupported_elicitation=on_unsupported_elicitation,
+                             on_segment_end=on_segment_end)
+            _LAST_TURN_DIAG.events = events
+            sid, _, _ = _open(client, events, session_id, on_session, mcp_servers=mcp_servers,
+                              prepare=prepare, cancelled=cancelled)
+            current = _select_turn_model(client, events, sid, model, thought_level)
+            _LAST_TURN_DIAG.model = current
+            before_step = _before_prompt_watermark(sid)
+            stop = events.prompt(prepared['blocks'], cancelled, idle_timeout, max_timeout=max_timeout,
+                                 take_steer=take_steer, on_steer_failure=on_steer_failure, mark_sent=mark_sent)
+            result, _ = finish_turn(sid, current, stop, events, pooled=False, before_step=before_step)
+            return result
+
+    resolved_cwd = str(Path(cwd).resolve(strict=True))
+    exe_str = str(Path.home() / '.gemini/bin/agy')
+    norm_home = _norm_home(managed_home)
+    mcp_sig = _mcp_signature(mcp_servers)
+    elicitation_adv = on_elicitation is not None
+    scope_id = str(pool_scope or '')
+
+    entry = _POOL.checkout(
+        session_id,
+        exe=exe_str,
+        cwd=resolved_cwd,
+        full_access=full_access is True,
+        managed_home=norm_home,
+        mcp_signature=mcp_sig,
+        elicitation_advertised=elicitation_adv,
+        pool_scope=scope_id,
+    ) if session_id else None
+
+    if entry is not None:
+        events = _Events(entry.client, on_usage, on_text, on_permission, on_activity, on_thought=on_thought,
+                         on_elicitation=on_elicitation, on_unsupported_elicitation=on_unsupported_elicitation,
+                         on_segment_end=on_segment_end)
+        _LAST_TURN_DIAG.events = events
+        entry.restore_onto(events)
+        if not entry.client.drain_idle(events.handle):
+            _close_entries_async([entry], keep_scope=scope_id)
+            entry = None
+        else:
+            try:
+                prepared_warm = prepare(entry.hello)
+            except BaseException:
+                entry.sync_from(events, time.monotonic() + pool_ttl,
+                                applied_model=entry.applied_model, applied_thought=entry.applied_thought)
+                _POOL.checkin(entry)
+                raise
+            if prepared_warm.get('append_meta') != entry.append_meta or repeat_rules:
+                _close_entries_async([entry], keep_scope=scope_id)
+                prepared.clear()
+                entry = None
+
+    if entry is not None:
+        _LAST_TURN_DIAG.pool_hit = True
+        if scope_id:
+            entry.pool_scope = scope_id
+        if on_pool_evict is not None:
+            entry.on_evict = on_pool_evict
+        try:
+            if on_session:
+                on_session(entry.sid)
+            if events.usage is not None and on_usage:
+                on_usage(*events.usage)
+            if (not model or model == entry.applied_model) and thought_level == entry.applied_thought:
+                current = entry.applied_model or events.current_model()
+            else:
+                current = _select_turn_model(entry.client, events, entry.sid, model, thought_level)
+            _LAST_TURN_DIAG.model = current
+            before_step = _before_prompt_watermark(entry.sid)
+            stop = events.prompt(prepared['blocks'], cancelled, idle_timeout, max_timeout=max_timeout,
+                                 take_steer=take_steer, on_steer_failure=on_steer_failure, mark_sent=mark_sent)
+            result, official_error = finish_turn(entry.sid, current, stop, events, pooled=True, before_step=before_step)
+        except BaseException:
+            _close_entries_async([entry])
+            raise
+        if official_error is None and entry.client.alive():
+            entry.sync_from(events, time.monotonic() + pool_ttl,
+                            applied_model=current, applied_thought=thought_level)
+            if not _POOL.checkin(entry):
+                result['pooled'] = False
+        else:
+            _close_entries_async([entry])
+            result['pooled'] = False
+        return result
+
+    prewarm_client, prewarm_hello = (None, None)
+    if managed_home is None:
+        prewarm_client, prewarm_hello = _PREWARM.take(
+            cwd=cwd,
+            full_access=full_access is True,
+            http_mcp=_needs_http(mcp_servers),
+            want_elicitation=on_elicitation is not None,
+        )
+    if prewarm_client is not None:
+        client = prewarm_client
+        _LAST_TURN_DIAG.pool_hit = True
+        _PREWARM.warm_async(
+            delay_s=3.0,
+            full_access=full_access is True,
+            http_mcp=_needs_http(mcp_servers),
+            want_elicitation=on_elicitation is not None,
+        )
+    else:
+        client = Connection(cwd, full_access=full_access, managed_home=managed_home,
+                            **({'http_mcp': True} if _needs_http(mcp_servers) else {}))
+        client.__enter__()
+    try:
+        events = _Events(client, on_usage, on_text, on_permission, on_activity, on_thought=on_thought,
+                         on_elicitation=on_elicitation, on_unsupported_elicitation=on_unsupported_elicitation,
+                         on_segment_end=on_segment_end)
+        _LAST_TURN_DIAG.events = events
+        sid, _, opened = _open(client, events, session_id, on_session, mcp_servers=mcp_servers,
+                               prepare=prepare, cancelled=cancelled, preinitialized_hello=prewarm_hello)
+        hello = (opened or {}).get('hello')
+        current = _select_turn_model(client, events, sid, model, thought_level)
+        _LAST_TURN_DIAG.model = current
+        before_step = _before_prompt_watermark(sid)
+        stop = events.prompt(prepared['blocks'], cancelled, idle_timeout, max_timeout=max_timeout,
+                             take_steer=take_steer, on_steer_failure=on_steer_failure, mark_sent=mark_sent)
+        keep_warm = _is_poolable_peer(hello, pool_flag) and client.alive()
+        result, official_error = finish_turn(sid, current, stop, events, pooled=keep_warm, before_step=before_step)
+    except BaseException:
+        client.close()
+        raise
+    if keep_warm and official_error is None and client.alive():
+        warm = _PooledSession(
+            sid=sid,
+            client=client,
+            exe=exe_str,
+            cwd=resolved_cwd,
+            full_access=full_access is True,
+            managed_home=norm_home,
+            mcp_signature=mcp_sig,
+            hello=hello,
+            append_meta=prepared.get('append_meta'),
+            elicitation_advertised=elicitation_adv,
+            events=events,
+            idle_deadline=time.monotonic() + pool_ttl,
+            pool_scope=scope_id,
+            on_evict=on_pool_evict,
+            applied_model=current,
+            applied_thought=thought_level,
+        )
+        if not _POOL.checkin(warm):
+            result['pooled'] = False
+    else:
+        client.close()
+        result['pooled'] = False
+    return result
+
+
+def _ms(a, b):
+    try:
+        if a is None or b is None:
+            return '-'
+        return str(max(0, int(round((float(b) - float(a)) * 1000))))
+    except (TypeError, ValueError):
+        return '-'
+
+
+@functools.wraps(_chat_turn_impl)
+def chat_turn(**kwargs):
+    """``_chat_turn_impl`` plus one ``agy acp metrics:`` log line per turn, whatever the ending."""
+    t0 = time.time()
+    _LAST_TURN_DIAG.events = None
+    _LAST_TURN_DIAG.model = None
+    _LAST_TURN_DIAG.pool_hit = False
+    sid = kwargs.get('session_id')
+    try:
+        was_pooled = bool(sid and sid in pooled_session_ids())
+    except Exception:
+        was_pooled = None
+    result, outcome = None, 'error'
+    try:
+        result = _chat_turn_impl(**kwargs)
+        outcome = str(result.get('stop_reason') or 'unknown')
+        return result
+    except PromptTimedOut as exc:
+        outcome = 'timeout_acked' if exc.cancel_acked else 'timeout_unacked'
+        raise
+    except PromptOutcomeUnknown:
+        outcome = 'unknown'
+        raise
+    except InterruptedError:
+        outcome = 'stop_unacked'
+        raise
+    except BaseException as exc:
+        outcome = type(exc).__name__
+        raise
+    finally:
+        try:
+            ev = getattr(_LAST_TURN_DIAG, 'events', None)
+            diag_model = getattr(_LAST_TURN_DIAG, 'model', None)
+            pool_hit = bool(getattr(_LAST_TURN_DIAG, 'pool_hit', False))
+            _LAST_TURN_DIAG.events = None
+            _LAST_TURN_DIAG.model = None
+            _LAST_TURN_DIAG.pool_hit = False
+            if pool_hit:
+                pool = 'hit'
+            elif was_pooled is None:
+                pool = '?'
+            elif was_pooled:
+                pool = 'miss_evicted'
+            else:
+                pool = 'miss'
+            usage = dict((result or {}).get('turn_usage') or {})
+            if not usage and ev is not None:
+                total_chars = int(getattr(ev, '_thought_chars', 0) or 0) + int(getattr(ev, '_text_chars', 0) or 0)
+                usage = {
+                    'started_at': getattr(ev, '_turn_started_epoch', None),
+                    'first_chunk_at': getattr(ev, '_first_chunk_epoch', None),
+                    'generation_seconds': getattr(ev, '_gen_accum_s', None),
+                    'output_tokens': (total_chars + 2) // 3 if total_chars > 0 else 0,
+                    'tool_calls': len(getattr(ev, '_tool_calls_seen', ()) or ()),
+                }
+            started, first = usage.get('started_at'), usage.get('first_chunk_at')
+            gen = usage.get('generation_seconds')
+            logger.info(
+                'agy acp metrics: pool=%s outcome=%s model=%s total_ms=%s startup_ms=%s ttft_ms=%s '
+                'gen_s=%s out_tokens=%s tools=%s pooled_after=%s',
+                pool, outcome, (result or {}).get('model') or diag_model or kwargs.get('model') or '-',
+                _ms(t0, time.time()), _ms(t0, started), _ms(started, first),
+                f'{float(gen):.2f}' if isinstance(gen, (int, float)) else '-',
+                usage.get('output_tokens', '-'), usage.get('tool_calls', '-'),
+                bool((result or {}).get('pooled')),
+            )
+        except Exception:
+            pass
+
+
+def compact_session(*, cwd, session_id, full_access=False, on_usage=None, cancelled=None, managed_home=None):
+    """Always resume. Never replace a missing session or fall back to a summarizer."""
+    if not session_id:
+        raise ValueError('no active agy session to compact')
+    evict_pooled_session(session_id)
+    cfg = runtime_settings()
+    compact_idle = max(150.0, cfg['idle_timeout_seconds'])
+    compact_max = max(300.0, cfg['max_turn_seconds'])
+    with Connection(cwd, full_access=full_access, managed_home=managed_home) as client:
+        events = _Events(client, on_usage, None, None)
+        _open(client, events, session_id)
+        result = {'session_id': session_id, 'status': 'unconfirmed', 'text': ''}
+        if not events.wait_for_commands(cancelled):
+            if cancelled and cancelled():
+                return dict(result, status='cancelled')
+            return dict(result, text='The session did not advertise /compact; nothing was sent.')
+        if events.usage is not None and events.usage[0] == 0:
+            # On an empty session real agy may treat /compact as a model question.
+            return dict(result, status='skipped', text='The agy context is empty; nothing was sent.')
+        before = _checkpoint_watermark(session_id, managed_home)
+        stop = events.prompt('/compact', cancelled, compact_idle, max_timeout=compact_max)
+        if stop == 'cancelled' or events.compaction == 'cancelled':
+            return dict(result, status='cancelled')
+        if stop != 'end_turn' or events.compaction == 'failed':
+            return dict(result, text='agy did not confirm a completed compaction.')
+        if events.compaction == 'completed':
+            return dict(result, status='compacted', evidence='acp_compaction_update')
+        if before is not None:
+            # CLI writes its official transcript asynchronously around end_turn.
+            deadline = time.monotonic() + 1.2
+            while True:
+                after = _checkpoint_watermark(session_id, managed_home)
+                if after and after[1] > before[0]:
+                    return dict(result, status='compacted', evidence='native_checkpoint', checkpoint=after[1])
+                if time.monotonic() >= deadline:
+                    break
+                time.sleep(.1)
+        return dict(result, text='Sent /compact to the original agy session. No new checkpoint was confirmed.')

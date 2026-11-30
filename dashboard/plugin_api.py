@@ -1,0 +1,1140 @@
+"""Desktop account quota + confirmation backend.
+
+Three read/write routes under ``/api/plugins/agy-acp-spike/``:
+
+* ``GET  /quota``           — current route (account id or canonical ``system``) and its quota
+* ``GET  /accounts``        — roster with per-account 5h/weekly status, active marker, login state
+* ``POST /accounts/select`` — confirmed active-route switch (revision CAS)
+
+Plus ``GET /accounts/session?session_id=…`` — which account the named conversation is
+already bound to. The default route is *not* the conversation: an old chat keeps the account it
+started on, so a focused status-bar reading must come from this binding, never from ``/quota``.
+
+Scoped *private* state (roster, active revision, staged homes) belongs to ``account_store``;
+quota for a managed account is read by the parent's ``account_runtime.read_quota`` in that
+account's staged HOME, the system route by the original in-place ``agy -p /usage`` probe. This
+module never opens a credential file.
+
+Every handler requires an authenticated local native principal
+(``request.state.native_http_principal``, set by the dashboard's
+``authenticate_native_http`` seam from the Desktop's ticket) — not bare loopback, and not a
+forwarded proxy credential. The grant must be the object shape that seam emits: a non-empty
+profile, a purpose the host still knows, that purpose's exact capability set, and a
+profile-level scope. The grant's profile must be the profile being read; the host offers no
+room/user granularity for plugin HTTP, so any other ``?profile=`` is refused rather than
+resolved. That check is exported as :func:`require_principal` so ``dashboard/login_routes.py``
+gates its own handlers the same way; the session-scoped read adds
+:func:`require_session_principal` for the ticket's session permission.
+
+Reads are inert (an absent store simply means the system route). Only a confirmed select
+switches the route; ``GET`` and a new login never do. Managed quota results are cached per
+profile+account for :data:`TTL` seconds. System reads share an in-flight probe but do not
+reuse its identity after completion: the operator can change the CLI login outside Hermes.
+Managed emails come from the same profile's verified roster, never from display labels.
+
+Because the roster is filled in the background, an integration test should not expect every
+row to carry a reading on its first response: rows answer ``pending`` right away and are
+probed within :data:`ACCOUNTS_WAIT_S` per request, so polling ``/accounts`` (or the blocking
+``/quota`` for the active route) converges within a few seconds without any upstream contact
+beyond the stubbed/live CLI itself.
+
+A real (confirmed, actually different) route change drops the account-dependent model catalog
+— the provider's in-process memo and the host's per-profile models cache row — so the picker
+re-lists the new login's models on the next read, with no upstream call here.
+"""
+
+from __future__ import annotations
+
+from concurrent.futures import Future, TimeoutError as FutureTimeout
+from contextvars import copy_context
+import importlib
+import importlib.util
+import json
+import os
+from pathlib import Path
+import re
+import sqlite3
+import sys
+import threading
+import time
+import types
+
+from fastapi import APIRouter, Body, Depends, HTTPException, Request, Response
+from hermes_constants import get_hermes_home
+
+router = APIRouter()
+
+#: Cache lifetime for one profile+account probe, success or failure.
+TTL = 300
+#: How long one ``/accounts`` request waits for missing rows before answering ``pending``.
+ACCOUNTS_WAIT_S = 2.5
+#: A fresh system identity may take longer than the managed roster's quota budget.
+SYSTEM_PROBE_S = 15
+SYSTEM_WAIT_S = SYSTEM_PROBE_S + 1
+#: Simultaneous CLI probes; the rest queue on their own account key.
+MAX_PROBES = 3
+
+_HERE = Path(__file__).resolve().parent
+_PLUGIN_DIR = _HERE.parent
+_PKG = "_hermes_agy_acp_spike_runtime"
+
+#: ``(profile, account_key) -> (expiry_monotonic, version, data)``; kept as a plain dict so an
+#: isolated import can clear it. ``account_key`` is the account id or ``"system"``.
+_cache: dict = {}
+_state_lock = threading.Lock()
+_versions: dict = {}
+_inflight: dict = {}
+_slots = threading.BoundedSemaphore(MAX_PROBES)
+#: Max age (seconds) for serving a disk-cached quota snapshot as ``stale`` on cold boot
+#: while a live background probe runs.
+DISK_CACHE_MAX_AGE_S = 24 * 3600
+
+SYSTEM_LABEL = "系统默认（agy）"
+#: Chip label when an isolated profile has no account selected yet.
+UNSELECTED_LABEL = "未选择账号"
+
+
+def _now() -> float:
+    """Monotonic clock indirection (one seam tests can freeze)."""
+    return time.monotonic()
+
+
+# --- sibling modules ---------------------------------------------------------
+
+def _plugin_package() -> types.ModuleType:
+    """A namespace package for the plugin root, so siblings' relative imports resolve.
+
+    The dashboard loads this file by path (no package), and ``account_runtime`` imports
+    ``from .quota_windows import ...``; a namespace package keeps that working without
+    executing ``__init__.py`` (and re-registering the provider) a second time.
+    """
+    pkg = sys.modules.get(_PKG)
+    if pkg is None:
+        pkg = types.ModuleType(_PKG)
+        pkg.__path__ = [str(_PLUGIN_DIR)]
+        pkg.__package__ = _PKG
+        sys.modules[_PKG] = pkg
+    return pkg
+
+
+def _load(name: str, directory: Path):
+    """Import a plugin sibling, preferring the shared namespace package."""
+    _plugin_package()
+    try:
+        return importlib.import_module(f"{_PKG}.{name}")
+    except ModuleNotFoundError as exc:
+        if exc.name not in (f"{_PKG}.{name}", name):
+            raise
+    path = directory / f"{name}.py"
+    spec = importlib.util.spec_from_file_location(f"{_PKG}.{name}", path)
+    if spec is None or spec.loader is None:
+        raise ImportError(f"cannot load {path}")
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[f"{_PKG}.{name}"] = module
+    try:
+        spec.loader.exec_module(module)
+    except Exception:
+        sys.modules.pop(f"{_PKG}.{name}", None)
+        raise
+    return module
+
+
+def account_store():
+    return _load("account_store", _PLUGIN_DIR)
+
+
+def get_store(profile_dir=None):
+    """The scoped store; creates nothing (frozen interface re-export)."""
+    return account_store().get_store(profile_dir)
+
+
+# Extracted verbatim by the parent so the agent half validates the same receipt shape.
+windows = _load("quota_windows", _PLUGIN_DIR).windows
+
+
+_EMAIL = re.compile(r"[^\s@,;<>()'\"]+@[^\s@,;<>()'\"]+\.[A-Za-z]{2,}")
+# Observed in the pinned agy 1.5.19 /usage process. An unrecognized version/shape,
+# auth method, or ambiguous receipt must not make another field look like an identity.
+_NATIVE_AUTH_RESULT = re.compile(
+    rb"I[0-9]{4} [0-9]{2}:[0-9]{2}:[0-9]{2}\.[0-9]{6} +[0-9]+ "
+    rb"server_oauth\.go:[0-9]+\] applyAuthResult: email=([^\s,]*), authMethod=([^\s,]+), "
+)
+
+
+def _email(value):
+    return value.lower() if isinstance(value, str) and len(value) <= 254 and _EMAIL.fullmatch(value) else None
+
+
+def _system_email(raw: bytes | bytearray) -> str | None:
+    # Match only the native authentication result in this subprocess, not arbitrary
+    # strings in its output. A second, different result (including no identity) is ambiguous.
+    seen = set()
+    for line in raw.splitlines():
+        match = _NATIVE_AUTH_RESULT.match(line)
+        if match:
+            email, method = match.groups()
+            try:
+                seen.add(_email(email.decode('utf-8')) if method == b'consumer' else None)
+            except UnicodeDecodeError:
+                seen.add(None)
+    return seen.pop() if len(seen) == 1 else None
+
+
+def _fetch() -> tuple[list, str | None]:
+    """Probe the pinned system CLI with zero turns; identity comes only from its own log pipe.
+
+    The public --log-file flag routes the fresh process's native auth report to an
+    anonymous pipe, never to an on-disk diagnostic log. Nothing here reads credential
+    stores, historical logs, another Google client, or text containing an arbitrary email.
+    """
+    import os
+    import selectors
+    import signal
+    import subprocess
+
+    exe = Path.home() / '.gemini/bin/agy'
+    env = {k: os.environ[k] for k in ('HOME', 'USER', 'LOGNAME', 'LANG', 'TMPDIR', 'HTTPS_PROXY', 'HTTP_PROXY', 'ALL_PROXY', 'NO_PROXY') if k in os.environ}
+    env['PATH'] = '/usr/bin:/bin:/usr/sbin:/sbin:/opt/homebrew/bin'
+    read_fd, write_fd = os.pipe()
+    deadline = time.monotonic() + SYSTEM_PROBE_S
+    with os.fdopen(read_fd, 'rb') as auth, os.fdopen(write_fd, 'wb') as writer, selectors.DefaultSelector() as reads:
+        args = [str(exe), '-p', '/usage', '--output-format', 'json', '--log-file', f'/dev/fd/{write_fd}']
+        with subprocess.Popen(args, cwd=exe.parent, env=env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                              stderr=subprocess.DEVNULL, start_new_session=True, pass_fds=(write_fd,)) as p:
+            writer.close()
+            raw, native = bytearray(), bytearray()
+            complete = False
+            try:
+                assert p.stdout is not None
+                reads.register(p.stdout, selectors.EVENT_READ, raw)
+                reads.register(auth, selectors.EVENT_READ, native)
+                while reads.get_map():
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        raise TimeoutError('quota command timed out')
+                    for key, _ in reads.select(remaining):
+                        chunk = os.read(key.fd, 65536)
+                        if not chunk:
+                            reads.unregister(key.fd)
+                        else:
+                            key.data.extend(chunk)
+                            if len(key.data) > 1_000_000:
+                                raise ValueError('quota command output exceeds limit')
+                p.wait(timeout=max(0.0, deadline - time.monotonic()))
+                complete = True
+            finally:
+                if not complete:
+                    try:
+                        os.killpg(p.pid, signal.SIGKILL)
+                    except ProcessLookupError:
+                        pass
+            if p.returncode:
+                raise ValueError('quota command unavailable')
+    groups = windows(json.loads(raw))  # verifies success and a genuine zero-turn /usage
+    return groups, _system_email(native)
+
+
+# --- auth --------------------------------------------------------------------
+
+#: The host's own purpose → capability table (``gateway.runtime_bootstrap``). Kept as a fallback
+#: for an isolated import; the host module is preferred so a future purpose cannot go unnoticed.
+_NATIVE_CAPABILITIES = {"native-http": frozenset({"http:owner"})}
+
+_SCOPE_KINDS = frozenset({"profile", "host"})
+
+
+def _purpose_capabilities() -> dict:
+    try:
+        from gateway.runtime_bootstrap import _PURPOSE_CAPABILITIES
+
+        return dict(_PURPOSE_CAPABILITIES)
+    except Exception:  # pragma: no cover - isolated unit import
+        return dict(_NATIVE_CAPABILITIES)
+
+
+def _principal_grant(request: Request | None) -> dict:
+    """The verified local native grant on the request, or 401.
+
+    ``request.state.native_http_principal`` is stamped by the dashboard's
+    ``authenticate_native_http`` seam after the socket peer, one-use ticket, served profile and
+    purpose→capability table have all been checked there. This is the second, local check: the
+    grant must be the SHAPE that seam emits — an object, a non-empty profile, a purpose the host
+    still knows, the capability that purpose implies, and a profile-level scope. Anything else is
+    refused before a handler touches a row, so a truthy-but-empty value is not authority.
+
+    Only the local profile is readable here: the host has no room/user granularity for plugin
+    HTTP, so a request that names any other profile is a 403 scope mismatch, not a hint.
+    """
+    if request is None:  # a direct unit call is trusted
+        return {}
+    grant = getattr(getattr(request, "state", None), "native_http_principal", None)
+    if not isinstance(grant, dict):
+        raise HTTPException(status_code=401, detail="Unauthorized")
+    profile_id = grant.get("profile_id")
+    if not isinstance(profile_id, str) or not profile_id.strip():
+        raise HTTPException(status_code=401, detail="Unauthorized")
+    purpose = grant.get("purpose")
+    if not isinstance(purpose, str):
+        raise HTTPException(status_code=401, detail="Unauthorized")
+    required = _purpose_capabilities().get(purpose)
+    if required is None:
+        raise HTTPException(status_code=401, detail="Unauthorized")
+    capabilities = grant.get("capabilities")
+    if capabilities is not None:
+        if not isinstance(capabilities, (set, frozenset)):
+            raise HTTPException(status_code=401, detail="Unauthorized")
+        # A declared set must BE the purpose's set: a wider or narrowed claim is not the host's.
+        if frozenset(capabilities) != required:
+            raise HTTPException(status_code=401, detail="Unauthorized")
+    scope = grant.get("scope")
+    if scope is not None and scope not in _SCOPE_KINDS:
+        raise HTTPException(status_code=401, detail="Unauthorized")
+    try:
+        if Path(profile_id).resolve() != Path(get_hermes_home()).resolve():
+            raise HTTPException(status_code=403, detail="profile_scope_mismatch")
+    except OSError:  # pragma: no cover - unresolvable grant home
+        raise HTTPException(status_code=403, detail="profile_scope_mismatch") from None
+    return grant
+
+
+def require_principal(request: Request | None):
+    """Any verified local native grant for this profile (quota/roster/login routes)."""
+    return _principal_grant(request)
+
+
+def require_session_principal(request: Request | None):
+    """The grant a SESSION-scoped read needs, or 401/403.
+
+    Beyond :func:`require_principal`, the ticket must carry the session permission the host
+    models for a plugin HTTP call (``http:owner``). This plugin cannot verify a room or user on
+    its own and never pretends to: a grant without that capability is an unsupported entry and
+    fails closed. A ``?profile=`` selector must also resolve to this very home, because the row
+    is read from the profile's own database.
+    """
+    grant = _principal_grant(request)
+    if not grant:
+        return grant
+    if "http:owner" not in (grant.get("capabilities") or frozenset()):
+        required = _purpose_capabilities().get(str(grant.get("purpose")))
+        if not required or "http:owner" not in required:
+            raise HTTPException(status_code=401, detail="Unauthorized")
+    params = getattr(getattr(request, "query_params", None), "getlist", None)
+    if params is not None:
+        home = Path(get_hermes_home()).resolve()
+        for value in params("profile"):
+            if not isinstance(value, str) or not value.strip() or value.strip().lower() == "current":
+                continue
+            if not _selector_is_home(value, home):
+                raise HTTPException(status_code=403, detail="profile_scope_mismatch")
+    return grant
+
+
+def _selector_is_home(value: str, home: Path) -> bool:
+    """Whether a ``?profile=`` selector names *home* — a profile name as the host resolves it,
+    or an absolute path. Unknown/unresolvable selectors answer False (fail closed)."""
+    raw = value.strip()
+    if Path(raw).expanduser().is_absolute():
+        try:
+            return Path(raw).expanduser().resolve() == home
+        except OSError:  # pragma: no cover
+            return False
+    try:
+        from hermes_cli.web_server_profiles import _resolve_profile_dir
+
+        return Path(_resolve_profile_dir(raw)).resolve() == home
+    except (HTTPException, OSError):
+        return False
+
+
+def _profile() -> str:
+    return str(get_hermes_home())
+
+
+def _require_account_owner(request: Request | None, payload=None) -> None:
+    """Require an actual native owner grant before exposing any account identity."""
+    if request is None:
+        return
+    headers = getattr(request, 'headers', None)
+    if headers is not None and 'origin' in headers:
+        raise HTTPException(status_code=401, detail="Unauthorized")
+    grant = _principal_grant(request)
+    if grant.get('purpose') != 'native-http':
+        raise HTTPException(status_code=401, detail="Unauthorized")
+    if 'instance_id' in grant:
+        instance_id = grant.get('instance_id')
+        if not isinstance(instance_id, str) or not instance_id.strip():
+            raise HTTPException(status_code=401, detail="Unauthorized")
+    if 'subject' in grant:
+        if os.name != 'posix' or grant.get('subject') != f'uid:{os.getuid()}':
+            raise HTTPException(status_code=403, detail="owner_identity_mismatch")
+    home = Path(get_hermes_home()).resolve()
+    getlist = getattr(getattr(request, 'query_params', None), 'getlist', None)
+    selectors = list(getlist('profile')) if callable(getlist) else []
+    if isinstance(payload, dict) and 'profile' in payload:
+        selectors.append(payload['profile'])
+    for value in selectors:
+        if not isinstance(value, str) or (value.strip() and value.strip().lower() != 'current'
+                                         and not _selector_is_home(value, home)):
+            raise HTTPException(status_code=403, detail="profile_scope_mismatch")
+
+
+# --- cache -------------------------------------------------------------------
+
+def _key(profile: str, account: str | None) -> tuple[str, str]:
+    return profile, account or "system"
+
+
+def _disk_cache_path(profile: str) -> Path:
+    return Path(profile) / "cache" / "agy-quota-cache.json"
+
+
+def _read_disk_snapshot(profile: str, account_key: str) -> dict | None:
+    """Best-effort read of the last good quota snapshot for cold-boot display."""
+    path = _disk_cache_path(profile)
+    try:
+        if not path.is_file():
+            return None
+        raw = json.loads(path.read_text(encoding="utf-8"))
+        if not isinstance(raw, dict):
+            return None
+        entry = raw.get(account_key)
+        if not isinstance(entry, dict):
+            return None
+        groups = entry.get("groups")
+        checked_at = entry.get("checked_at")
+        if not isinstance(groups, list) or not groups:
+            return None
+        if not isinstance(checked_at, (int, float)) or (time.time() - float(checked_at)) > DISK_CACHE_MAX_AGE_S:
+            return None
+        snap = {
+            "status": "ok" if (time.time() - float(checked_at)) < TTL else "stale",
+            "groups": groups,
+            "checked_at": int(checked_at),
+        }
+        if account_key == "system":
+            snap["email"] = entry.get("email")
+        return snap
+    except Exception:
+        return None
+
+
+def _write_disk_snapshot(profile: str, account_key: str, data: dict) -> None:
+    """Persist a successful quota reading under ``<profile>/cache/`` (never touches agy-accounts)."""
+    if data.get("status") != "ok" or not data.get("groups"):
+        return
+    path = _disk_cache_path(profile)
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        existing: dict = {}
+        if path.is_file():
+            try:
+                loaded = json.loads(path.read_text(encoding="utf-8"))
+                if isinstance(loaded, dict):
+                    existing = loaded
+            except Exception:
+                existing = {}
+        record = {
+            "groups": data["groups"],
+            "checked_at": int(data.get("checked_at") or time.time()),
+        }
+        if account_key == "system" and data.get("email"):
+            record["email"] = data.get("email")
+        existing[account_key] = record
+        tmp = path.with_name(f".{path.name}.{os.getpid()}.{threading.get_ident()}.tmp")
+        tmp.write_text(json.dumps(existing, ensure_ascii=False), encoding="utf-8")
+        try:
+            os.chmod(tmp, 0o600)
+        except OSError:
+            pass
+        os.replace(tmp, path)
+    except Exception:
+        pass
+
+
+def _store_cache(key: tuple[str, str], data: dict) -> int:
+    with _state_lock:
+        version = _versions.get(key, 0) + 1
+        _versions[key] = version
+        _cache[key] = (_now() + TTL, version, data)
+    _write_disk_snapshot(key[0], key[1], data)
+    return version
+
+
+def _probe(profile: str, account: str | None) -> dict:
+    """Read one route's quota and cache it, failures included. Never raises."""
+    key = _key(profile, account)
+    email = None
+    with _slots:
+        try:
+            if account is None:
+                fetched = _fetch()
+                groups, email = fetched if isinstance(fetched, tuple) else (fetched, None)
+            else:
+                groups = _load("account_runtime", _PLUGIN_DIR).read_quota(account, get_store(profile))
+            data = {'status': 'ok', 'groups': groups}
+            if account is None:
+                data['email'] = email
+        except Exception:
+            # An empty/error result is not zero quota; never pass it off as the old sample.
+            # Broad on purpose: the probe thread must always settle its Future.
+            data = {'status': 'unavailable', 'groups': []}
+            if account is None:
+                data['email'] = None
+    data['checked_at'] = int(time.time())
+    version = _store_cache(key, data)
+    return dict(data, version=version) if account is None else data
+
+
+def _start_probe(profile: str, account: str | None) -> Future:
+    """Both surfaces share the cached value or the same in-flight read."""
+    key = _key(profile, account)
+    with _state_lock:
+        pending = _inflight.get(key)
+        if pending is not None:
+            return pending
+        pending = Future()
+        entry = _cache.get(key)
+        if entry is not None and _now() < entry[0]:
+            pending.set_result(dict(entry[2], version=entry[1]) if account is None else entry[2])
+            return pending
+        _inflight[key] = pending
+
+    def run():
+        try:
+            data = _probe(profile, account)
+        except Exception as exc:
+            with _state_lock:
+                _inflight.pop(key, None)
+            pending.set_exception(exc)
+        else:
+            with _state_lock:
+                _inflight.pop(key, None)
+            pending.set_result(data)
+
+    threading.Thread(target=copy_context().run, args=(run,), daemon=True, name='agy-quota-probe').start()
+    return pending
+
+
+def _refresh(profile: str, account: str | None) -> dict:
+    return _start_probe(profile, account).result()
+
+
+def _owner_rows(store):
+    # Reuse the older store's guarded, non-creating connection without patching its API.
+    conn = store._connect(create=False)
+    if conn is None:
+        return []
+    try:
+        return [dict(row) for row in conn.execute('SELECT id, label, identity FROM accounts ORDER BY created_at, id')]
+    finally:
+        conn.close()
+
+
+def _account(store, account_id: str | None, *, system_email=None) -> dict:
+    if account_id is None:
+        info = {'id': 'system', 'label': SYSTEM_LABEL}
+        if system_email:
+            info['email'] = system_email
+        return info
+    try:
+        row = next((a for a in _owner_rows(store) if a['id'] == account_id), {})
+    except Exception:  # a cosmetic read must not invalidate a successful switch
+        row = {}
+    info = {'id': account_id, 'label': row.get('label') or account_id[:8]}
+    email = _email(row.get('identity'))
+    if email:
+        info['email'] = email
+    return info
+
+
+def _private_response(response: Response) -> None:
+    response.headers['Cache-Control'] = 'private, no-store'
+
+
+def _system_result(pending: Future, timeout: float) -> dict:
+    try:
+        return pending.result(timeout=max(0.0, timeout))
+    except FutureTimeout:
+        return {'status': 'pending', 'groups': [], 'version': 0, 'email': None}
+
+
+# --- conversation binding ----------------------------------------------------
+
+#: A stored session id is only ever interpolated as a bound parameter, but a shape guard keeps
+#: an obviously wrong path or uuid-ish string out of the sqlite call.
+SESSION_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$")
+
+
+def _session_state(profile: str, session_id: str) -> tuple[dict, bool, bool]:
+    """``(agy state, row_exists, readable)`` for ONE session row of this profile.
+
+    Read-only and single-row: the profile home decides the database, so another profile's (or
+    user's) sessions are never enumerated. A missing/locked/unreadable database or corrupt
+    ``model_config`` answers ``readable=False`` rather than being mistaken for "unbound".
+    """
+    db = Path(profile) / "state.db"
+    if not db.is_file():
+        return {}, False, False
+    try:
+        conn = sqlite3.connect(f"{db.resolve().as_uri()}?mode=ro", uri=True, timeout=2.0)
+        try:
+            row = conn.execute("SELECT model_config FROM sessions WHERE id = ?", (session_id,)).fetchone()
+        finally:
+            conn.close()
+    except (sqlite3.Error, OSError):
+        return {}, False, False
+    if row is None:
+        return {}, False, True
+    raw_config = row[0]
+    if raw_config is None or (isinstance(raw_config, str) and not raw_config.strip()):
+        return {}, True, True
+    try:
+        config = json.loads(raw_config) if isinstance(raw_config, (str, bytes, bytearray)) else raw_config
+    except (TypeError, ValueError):
+        return {}, True, False
+    if not isinstance(config, dict):
+        return {}, True, False
+    state = config.get("agy_acp_session")
+    if state is not None and not isinstance(state, dict):
+        return {}, True, False
+    return (dict(state) if isinstance(state, dict) else {}), True, True
+
+
+def _state_account(state: dict) -> str | None:
+    """The account a persisted agy handle really runs on, or None when it is not bound.
+
+    ``account_runtime.session_route`` only honours ``account_id`` once both the CLI handle and
+    that field exist; a row carrying just an account id (or another provider's state) is not a
+    binding and must not be shown as one. Historical handles without the field are ``system``.
+    """
+    if state.get("provider") != "agy-acp" or not state.get("session_id"):
+        return None
+    account = state.get("account_id") or "system"
+    if account == "system":
+        return account
+    return account if isinstance(account, str) and account_store().ID_RE.fullmatch(account) else None
+
+
+def _invalidate_catalog() -> None:
+    """Drop the account-dependent model listing (memo + host disk row); no upstream contact."""
+    try:
+        _load("catalog", _PLUGIN_DIR).invalidate()
+    except Exception:  # pragma: no cover - catalog is best effort
+        pass
+    try:
+        from hermes_cli.models import clear_provider_models_cache
+
+        clear_provider_models_cache("agy-acp")
+    except Exception:  # pragma: no cover - host cache is best effort
+        pass
+
+
+# --- routes ------------------------------------------------------------------
+
+def _accounts_usage_bundle(profile: str, store) -> dict:
+    try:
+        mod = _load("account_usage", _PLUGIN_DIR)
+        return mod.collect_accounts_usage(profile, store=store)
+    except Exception:
+        return {'by_account': {}, 'pricing': {'status': 'unavailable', 'fx_cny': 6.7}, 'fx_cny': 6.7}
+
+
+def _empty_account_usage(bundle: dict) -> dict:
+    try:
+        mod = _load("account_usage", _PLUGIN_DIR)
+        return mod.empty_usage(float(bundle.get('fx_cny') or 6.7))
+    except Exception:
+        zero = {
+            'requests': 0, 'sessions': 0, 'input_tokens': 0, 'cache_read_tokens': 0,
+            'cache_write_tokens': 0, 'output_tokens': 0, 'total_tokens': 0,
+            'cost_usd': 0.0, 'cost_cny': 0.0, 'cache_saved_usd': 0.0,
+            'cache_hit_pct': None, 'unpriced_requests': 0,
+        }
+        return {'all': zero, 'today': dict(zero), 'week': dict(zero), 'models': []}
+
+
+@router.get('/quota', dependencies=[Depends(_private_response)])
+def quota(request: Request = None):
+    """The active route and its quota. Never switches the route.
+
+    In a launcher-isolated (``managed-only``) profile with nothing selected there is no
+    fallback login: the answer is an empty ``unavailable`` and no system probe runs.
+    """
+    _require_account_owner(request)
+    profile = _profile()
+    store = get_store()
+    account, revision = store.active()
+    managed_only = store.managed_only
+    if account is None and managed_only:
+        return {
+            'status': 'unavailable',
+            'groups': [],
+            'active_id': None,
+            'account_id': None,
+            'account': None,
+            'label': UNSELECTED_LABEL,
+            'system': False,
+            'managed_only': True,
+            'revision': revision,
+            'root': str(store.root),
+        }
+    key = _key(profile, account)
+    with _state_lock:
+        mem_entry = _cache.get(key)
+    disk_snap = None
+    if mem_entry is None or _now() >= mem_entry[0]:
+        disk_snap = _read_disk_snapshot(profile, key[1])
+    if account is None:
+        pending = _start_probe(profile, None)
+        wait_s = 0.0 if (disk_snap is not None and not pending.done()) else SYSTEM_WAIT_S
+        payload = dict(_system_result(pending, wait_s))
+        if payload.get('status') == 'pending' and disk_snap is not None:
+            payload = dict(disk_snap)
+        email = payload.pop('email', None)
+        payload.pop('version', None)
+    else:
+        pending = _start_probe(profile, account)
+        if disk_snap is not None and not pending.done():
+            payload, email = dict(disk_snap), None
+        else:
+            try:
+                payload, email = dict(pending.result(timeout=ACCOUNTS_WAIT_S)), None
+            except FutureTimeout:
+                payload, email = {'status': 'pending', 'groups': []}, None
+    account_info = _account(store, account, system_email=email)
+    usage_bundle = _accounts_usage_bundle(profile, store)
+    aid = account or 'system'
+    try:
+        tiers = _load("subagent_watch", _PLUGIN_DIR).get_account_tiers(profile)
+    except Exception:
+        tiers = {}
+    try:
+        account_count = len(_owner_rows(store)) + (0 if managed_only else 1)
+    except Exception:
+        account_count = 1
+    tier_val = tiers.get(aid, '')
+    if isinstance(account_info, dict):
+        account_info = dict(account_info, tier=tier_val)
+    payload.update({
+        'active_id': aid,
+        'account_id': aid,
+        'account': account_info,
+        'label': account_info['label'],
+        'tier': tier_val,
+        'account_count': account_count,
+        'system': account is None,
+        'managed_only': managed_only,
+        'revision': revision,
+        'root': str(store.root),
+        'usage': usage_bundle['by_account'].get(aid) or _empty_account_usage(usage_bundle),
+        'pricing': usage_bundle.get('pricing'),
+    })
+    return payload
+
+
+@router.get('/accounts', dependencies=[Depends(_private_response)])
+def accounts(request: Request = None):
+    """Roster with per-account quota status/version rows; login availability for the UI.
+
+    Nothing here switches the route. Missing rows are started in the background and reported
+    as ``pending`` after :data:`ACCOUNTS_WAIT_S`, so the list stays responsive as it grows.
+    """
+    _require_account_owner(request)
+    profile = _profile()
+    store = get_store()
+    if LOGIN_ROUTES:
+        try:
+            _load("login", _PLUGIN_DIR).settle_completed(store)
+        except Exception:
+            pass
+    try:
+        active, revision = store.active()
+        registered = _owner_rows(store)
+        managed_only = store.managed_only
+    except Exception:
+        raise HTTPException(status_code=503, detail="account store unavailable") from None
+    try:
+        available, note = (_load("login", _PLUGIN_DIR).status_support(store) if LOGIN_ROUTES
+                           else (False, "登录接口未就绪"))
+    except Exception:
+        available, note = False, ''
+
+    usage_bundle = _accounts_usage_bundle(profile, store)
+    by_account = usage_bundle.get('by_account') or {}
+
+    started = _now()
+    system = None if managed_only else _start_probe(profile, None)
+    deadline = started + ACCOUNTS_WAIT_S
+    rows = []
+    for account in registered:
+        account_id = account['id']
+        key = _key(profile, account_id)
+        with _state_lock:
+            entry = _cache.get(key)
+        if entry is not None and _now() < entry[0]:
+            _, version, data = entry
+        elif entry is not None:
+            _start_probe(profile, account_id)
+            version, data = entry[1], dict(entry[2], status='stale')
+        else:
+            disk_snap = _read_disk_snapshot(profile, account_id)
+            pending = _start_probe(profile, account_id)
+            if disk_snap is not None and not pending.done():
+                version, data = 0, dict(disk_snap, status='stale')
+            else:
+                try:
+                    pending.result(timeout=max(0.0, deadline - _now()))
+                except FutureTimeout:
+                    pass
+                with _state_lock:
+                    entry = _cache.get(key)
+                if entry is None:
+                    version, data = (0, dict(disk_snap, status='stale')) if disk_snap is not None else (0, {'status': 'pending', 'groups': []})
+                else:
+                    _, version, data = entry
+        rows.append({
+            'id': account_id,
+            'label': account['label'],
+            'email': _email(account.get('identity')),
+            'system': False,
+            'active': account_id == active,
+            'status': data.get('status', 'unavailable'),
+            'version': version,
+            'checked_at': data.get('checked_at'),
+            'groups': data.get('groups', []),
+            'usage': by_account.get(account_id) or _empty_account_usage(usage_bundle),
+        })
+    if system is not None:
+        sys_disk = _read_disk_snapshot(profile, 'system')
+        if sys_disk is not None and not system.done():
+            data = dict(sys_disk, status='stale', version=0)
+        else:
+            data = _system_result(system, deadline - _now())
+            if data.get('status') == 'pending' and sys_disk is not None:
+                data = dict(sys_disk, status='stale', version=0)
+        rows.insert(0, {
+            **_account(store, None, system_email=data.get('email')),
+            'email': data.get('email'),
+            'system': True,
+            'active': active is None,
+            'status': data.get('status', 'unavailable'),
+            'version': data.get('version', 0),
+            'checked_at': data.get('checked_at'),
+            'groups': data.get('groups', []),
+            'usage': by_account.get('system') or _empty_account_usage(usage_bundle),
+        })
+    try:
+        sw_mod = _load("subagent_watch", _PLUGIN_DIR)
+        subagent_mode = sw_mod.get_subagent_mode(profile)
+        account_tiers = sw_mod.get_account_tiers(profile)
+    except Exception:
+        subagent_mode = 'acp'
+        account_tiers = {}
+    for row in rows:
+        row['tier'] = account_tiers.get(row.get('id') or '', '')
+    return {
+        'status': 'ok',
+        'revision': revision,
+        'active_id': active or (None if managed_only else 'system'),
+        'accounts': rows,
+        'managed_only': managed_only,
+        'login_available': bool(available),
+        'login_note': note,
+        'root': str(store.root),
+        'pricing': usage_bundle.get('pricing'),
+        'subagent_mode': subagent_mode,
+        'account_tiers': account_tiers,
+    }
+
+
+def _session_context_row(profile: str, session_id: str) -> tuple[str, dict, dict, bool, bool]:
+    """``(model, agy_state, agy_usage, row_exists, readable)`` for ONE session row of this profile."""
+    db = Path(profile) / "state.db"
+    if not db.is_file():
+        return "", {}, {}, False, False
+    try:
+        conn = sqlite3.connect(f"{db.resolve().as_uri()}?mode=ro", uri=True, timeout=2.0)
+        try:
+            row = conn.execute("SELECT model, model_config FROM sessions WHERE id = ?", (session_id,)).fetchone()
+        finally:
+            conn.close()
+    except (sqlite3.Error, OSError):
+        return "", {}, {}, False, False
+    if row is None:
+        return "", {}, {}, False, True
+    model = str(row[0] or "")
+    raw_config = row[1]
+    if raw_config is None or (isinstance(raw_config, str) and not raw_config.strip()):
+        return model, {}, {}, True, True
+    try:
+        config = json.loads(raw_config) if isinstance(raw_config, (str, bytes, bytearray)) else raw_config
+    except (TypeError, ValueError):
+        return model, {}, {}, True, False
+    if not isinstance(config, dict):
+        return model, {}, {}, True, False
+    state = config.get("agy_acp_session")
+    usage = config.get("agy_acp_usage")
+    if (state is not None and not isinstance(state, dict)) or (usage is not None and not isinstance(usage, dict)):
+        return model, {}, {}, True, False
+    return (
+        model,
+        dict(state) if isinstance(state, dict) else {},
+        dict(usage) if isinstance(usage, dict) else {},
+        True,
+        True,
+    )
+
+
+@router.get('/context', dependencies=[Depends(_private_response)])
+def session_context(request: Request = None, session_id: str = ''):
+    """Context occupancy + 4-category breakdown for a stored AGY conversation (read-only; no Hermes.app rebuild needed)."""
+    require_session_principal(request)
+    sid = (session_id or '').strip()
+    if not SESSION_ID_RE.fullmatch(sid):
+        raise HTTPException(status_code=400, detail="session_id must be a stored session id")
+    profile = _profile()
+    model, state, usage, exists, readable = _session_context_row(profile, sid)
+    if not readable:
+        return {'status': 'unavailable', 'known': False, 'exists': exists, 'session_id': sid, 'categories': []}
+    agy_sid = state.get('session_id') if state.get('provider') == 'agy-acp' else None
+    account = _state_account(state)
+    managed_home = None
+    if account and account != 'system':
+        try:
+            managed_home = get_store(profile).account_home(account)
+        except Exception:
+            managed_home = None
+    native_usage = _load("native_usage", _PLUGIN_DIR)
+    breakdown = native_usage.build_agy_context_breakdown(
+        agy_sid,
+        used=usage.get('used'),
+        size=usage.get('size'),
+        model=model,
+        managed_home=managed_home,
+    )
+    return {
+        'status': 'ok',
+        'known': True,
+        'exists': exists,
+        'session_id': sid,
+        'bound': bool(agy_sid),
+        **breakdown,
+    }
+
+
+@router.get('/accounts/session')
+def session_account(request: Request = None, session_id: str = ''):
+    """Which account the named conversation is bound to. Read-only; never switches.
+
+    ``bound`` answers whether a later turn of THIS session can actually honour an account
+    (persisted agy handle + recorded account). ``known`` says whether the row could be read at
+    all, so a caller can distinguish "no agy session yet" from "could not look". The label is
+    only resolved in this profile's roster; a removed account answers ``missing`` and no label,
+    never a stale replacement.
+    """
+    require_session_principal(request)
+    sid = (session_id or '').strip()
+    if not SESSION_ID_RE.fullmatch(sid):
+        raise HTTPException(status_code=400, detail="session_id must be a stored session id")
+    profile = _profile()
+    state, exists, readable = _session_state(profile, sid)
+    payload = {
+        'status': 'ok' if readable else 'unavailable',
+        'known': readable,
+        'session_id': sid,
+        'exists': exists,
+        'bound': False,
+        'account_id': None,
+        'label': None,
+        'missing': False,
+    }
+    if not readable:
+        return payload
+    account = _state_account(state)
+    if account is None:
+        return payload
+    store = get_store(profile)
+    payload.update({'bound': True, 'account_id': account})
+    payload['label'] = SYSTEM_LABEL if account == 'system' else store.label(account)
+    payload['missing'] = account != 'system' and payload['label'] is None
+    agy_sid = state.get('session_id') if isinstance(state, dict) else None
+    if agy_sid:
+        managed_home = None
+        if account != 'system':
+            try:
+                managed_home = store.account_home(account)
+            except Exception:
+                managed_home = None
+        try:
+            heat = _load("account_usage", _PLUGIN_DIR).session_cache_heat(str(agy_sid), managed_home)
+            if heat:
+                payload['cache_heat'] = heat
+        except Exception:
+            pass
+    return payload
+
+
+@router.get('/catalog')
+def catalog(request: Request, session_id: str | None = None, refresh: bool = False):
+    """Scoped model catalog for the active route or a verified stored conversation.
+
+    Returns ``{models: [{id, label}], scope, note}``. Reads at most once per cache TTL for each
+    ``binary:account:home`` key, gets ``(account, home)`` in one ``_route`` / ``route_for_turn``
+    call, and never falls back to the default account when the binding is missing or unreadable.
+    """
+    require_session_principal(request)
+    profile = _profile()
+    catalog_mod = _load("catalog", _PLUGIN_DIR)
+    if session_id is not None and session_id != "":
+        sid = session_id.strip()
+        if not SESSION_ID_RE.fullmatch(sid):
+            raise HTTPException(status_code=400, detail="session_id must be a stored session id")
+        state, exists, readable = _session_state(profile, sid)
+        if not readable or not exists:
+            catalog_state = catalog_mod.UNKNOWN_STATE
+        elif state.get("provider") and state.get("provider") != "agy-acp":
+            catalog_state = catalog_mod.UNKNOWN_STATE
+        else:
+            catalog_state = state
+    else:
+        catalog_state = None
+    ids, info = catalog_mod.scoped_listing(catalog_state, force_refresh=bool(refresh))
+    names = info.get("model_names") if isinstance(info.get("model_names"), dict) else {}
+    models = [{"id": mid, "label": names.get(mid) or mid} for mid in (ids or ())]
+    return {
+        "models": models,
+        "scope": info.get("scope", "unknown"),
+        "note": info.get("note", catalog_mod.UNKNOWN_NOTE),
+    }
+
+
+@router.post('/accounts/select', dependencies=[Depends(_private_response)])
+def select(request: Request = None, payload: dict = Body(...)):
+    """Confirmed switch of the default route, as a CAS on ``expected_revision``.
+
+    Strict body: ``{"account_id": "<32 hex>" | "system" | null, "expected_revision": int,
+    "confirmed": true}``. ``confirmed`` must be the boolean ``true`` — an unconfirmed request
+    is not a switch. A lost revision is 409 with the current value; unknown ids are 404.
+    """
+    _require_account_owner(request, payload)
+    if not isinstance(payload, dict):
+        raise HTTPException(status_code=400, detail="body must be an object")
+    store_mod = account_store()
+    try:
+        account_id = store_mod.canon(payload.get('account_id'))
+    except store_mod.InvalidAccountId as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from None
+    if account_id is not None and not store_mod.ID_RE.fullmatch(account_id):
+        raise HTTPException(status_code=400, detail="account_id must be 32 lowercase hex or 'system'")
+    if payload.get('confirmed') is not True:
+        raise HTTPException(status_code=400, detail="confirmed must be true")
+    expected = payload.get('expected_revision')
+    if isinstance(expected, bool) or not isinstance(expected, int) or expected < 0:
+        raise HTTPException(status_code=400, detail="expected_revision must be a non-negative int")
+
+    store = get_store()
+    if store.managed_only and account_id is None:
+        raise HTTPException(status_code=400, detail="system route is unavailable in this managed-only profile")
+    try:
+        revision = store.select(account_id, expected)
+    except store_mod.UnknownAccount:
+        raise HTTPException(status_code=404, detail="unknown account") from None
+    except store_mod.StaleRevision:
+        current, current_revision = store.active()
+        raise HTTPException(status_code=409, detail={
+            'error': 'stale_revision',
+            'active_id': current or (None if store.managed_only else 'system'),
+            'revision': current_revision}) from None
+    except (store_mod.InsecureState, ValueError, OSError) as exc:
+        raise HTTPException(status_code=503, detail=str(exc)) from None
+    # Report the decision from this CAS, not a later window's selection.
+    account = account_id
+    changed = revision != expected
+    if changed:
+        _invalidate_catalog()
+    return {
+        'status': 'ok',
+        'changed': changed,
+        'active_id': account or 'system',
+        'account_id': account or 'system',
+        'account': _account(store, account),
+        'revision': revision,
+    }
+
+
+@router.post('/settings', dependencies=[Depends(_private_response)])
+def update_settings(request: Request = None, payload: dict = Body(default={})):
+    """Update lightweight plugin preferences (``subagent_mode``, ``account_tier``)."""
+    _require_account_owner(request, payload)
+    if not isinstance(payload, dict):
+        raise HTTPException(status_code=400, detail="body must be an object")
+    profile = _profile()
+    sw = _load("subagent_watch", _PLUGIN_DIR)
+    mode = payload.get('subagent_mode')
+    if mode is not None:
+        try:
+            saved = sw.set_subagent_mode(profile, str(mode))
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from None
+    else:
+        saved = sw.get_subagent_mode(profile)
+    tier_patch = payload.get('account_tier')
+    if isinstance(tier_patch, dict):
+        try:
+            tiers = sw.set_account_tier(
+                profile,
+                str(tier_patch.get('account_id') or ''),
+                str(tier_patch.get('tier') or ''),
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from None
+    else:
+        tiers = sw.get_account_tiers(profile)
+    return {'status': 'ok', 'subagent_mode': saved, 'account_tiers': tiers}
+
+
+@router.post('/accounts/refresh')
+def refresh(request: Request = None, payload: dict = Body(default={})):
+    """Invalidate the cache of one account (or all of them) so the next read re-probes."""
+    _require_account_owner(request, payload)
+    account_id = (payload.get('account_id') or None) if isinstance(payload, dict) else None
+    profile = _profile()
+    with _state_lock:
+        for key in [k for k in _cache if k[0] == profile and (account_id is None or k[1] == account_id)]:
+            _cache.pop(key, None)
+    try:
+        mod = _load("account_usage", _PLUGIN_DIR)
+        threading.Thread(
+            target=mod.refresh_pricing,
+            args=(profile,),
+            kwargs={'include_fx': True},
+            daemon=True,
+            name='agy-pricing-refresh',
+        ).start()
+    except Exception:
+        pass
+    return {'status': 'ok', 'cleared': account_id or 'all'}
+
+
+def _install_login_routes() -> bool:
+    """Attach the parent's login router here; a plugin without it still serves quota."""
+    try:
+        pkg = _plugin_package()
+        self_mod = sys.modules.get(__name__) or types.SimpleNamespace(require_principal=require_principal)
+        sys.modules[f"{_PKG}.plugin_api"] = self_mod  # type: ignore[assignment]
+        setattr(pkg, "plugin_api", self_mod)
+        install = getattr(_load("login_routes", _HERE), "install_login_routes", None)
+        if install is None:
+            return False
+        install(router, get_store)
+        return True
+    except Exception:  # pragma: no cover - absent/broken login driver must not break quota
+        return False
+
+
+LOGIN_ROUTES = _install_login_routes()
+
+try:
+    _load("host_shim", _PLUGIN_DIR).install_session_delete_hooks()
+except Exception:
+    pass

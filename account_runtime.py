@@ -1,0 +1,142 @@
+"""Execute Google's own CLI in a separate identity context for each managed account.
+
+A different HOME alone does not isolate a macOS login: the login keychain can still be
+shared. Managed invocations therefore use an additional default-deny OS sandbox (also
+for --login, models and /usage). The legacy system route stays unchanged. No token is
+imported, parsed, copied, returned to a UI or written by this module.
+"""
+from __future__ import annotations
+
+import json
+import os
+from pathlib import Path
+import re
+import signal
+import stat
+import subprocess
+import sys
+
+SANDBOX = '/usr/bin/sandbox-exec'
+ID = re.compile(r'[0-9a-f]{32}\Z')
+
+
+def supported():
+    return sys.platform == 'darwin' and os.access(SANDBOX, os.X_OK) and os.access(Path.home()/'.gemini/bin/agy', os.X_OK)
+
+
+def _private_directory(path):
+    info = path.lstat()
+    if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o077:
+        raise ValueError('AGY account directory is not private')
+
+
+def _overlaps(a, b):
+    return a == b or a in b.parents or b in a.parents
+
+
+def command(home, argv, *, workspace=None):
+    """Build a confined process invocation. Never retry without the OS boundary."""
+    if not supported():
+        raise RuntimeError('Managed AGY accounts require macOS process isolation and the official CLI')
+    home = Path(home)
+    if not home.is_absolute() or not ID.fullmatch(home.name) or home.parent.name != 'homes' or home.is_symlink() or home.parent.is_symlink():
+        raise ValueError('Invalid managed account home')
+    _private_directory(home)
+    home = home.resolve(strict=True)
+    tmp = home / '.runtime-tmp'; tmp.mkdir(mode=0o700,exist_ok=True); _private_directory(tmp)
+    exe = (Path.home()/'.gemini/bin/agy').resolve(strict=True)
+    roots = [home]
+    if workspace is not None:
+        import pwd
+        work = Path(workspace).resolve(strict=True)
+        for userhome in {Path.home().resolve(), Path(pwd.getpwuid(os.getuid()).pw_dir).resolve()}:
+            private = [home.parent.parent, userhome/'.gemini', userhome/'.hermes', userhome/'Library',
+                       userhome/'.ssh', userhome/'.config', userhome/'.aws', Path('/Library/Keychains')]
+            if not work.is_dir() or any(_overlaps(work, p) for p in private):
+                raise ValueError('Choose a project folder separate from AGY credentials and Hermes profiles')
+        roots.append(work)
+    # Use -D parameters rather than interpolating user paths in the sandbox language. No
+    # Keychain/LaunchServices Mach lookups or filesystem user-home grants. Google OAuth
+    # happens in the browser the human opens; only the official CLI sees their input.
+    areas = ' '.join('(subpath (param "ROOT%d"))' % i for i in range(len(roots)))
+    profile = '''(version 1)
+(deny default)
+(allow mach-bootstrap syscall* process-exec process-fork sysctl-read signal)
+(allow file-read-metadata file-test-existence)
+(allow file-read-data (literal "/") (literal "/private/var/db/DarwinDirectory/local/recordStore.data"))
+(allow file-read* file-map-executable (subpath "/System") (subpath "/usr/lib") (subpath "/usr/share") (subpath "/usr/bin") (subpath "/bin") (subpath "/sbin") (subpath "/Library/Apple") (literal (param "EXE")) %s)
+(allow file-read* (subpath "/private/etc") (subpath "/dev") (subpath "/opt/homebrew/opt/ca-certificates") (subpath "/private/var/db/timezone"))
+(allow file-write* (literal "/dev/null") (literal "/dev/tty") %s)
+(allow network-outbound (literal "/private/var/run/mDNSResponder") (remote ip "*:*") (local ip "localhost:*"))
+(allow mach-lookup (global-name "com.apple.SystemConfiguration.DNSConfiguration"))
+(allow network-inbound (local ip "localhost:*"))
+(allow network-bind (local ip "localhost:*"))
+(allow mach-lookup (global-name "com.apple.trustd.agent") (global-name "com.apple.system.opendirectoryd.libinfo") (global-name "com.apple.SystemConfiguration.configd") (global-name "com.apple.dnssd.service") (global-name "com.apple.bsd.dirhelper"))
+''' % (areas, areas)
+    args = [SANDBOX, '-D', 'EXE='+str(exe)]
+    for i, path in enumerate(roots):
+        args.extend(['-D', 'ROOT%d=%s' % (i,path)])
+    env = {
+        k: os.environ[k]
+        for k in ('USER', 'LOGNAME', 'LANG', 'LC_ALL', 'LC_CTYPE', 'HTTPS_PROXY', 'HTTP_PROXY', 'ALL_PROXY', 'NO_PROXY')
+        if k in os.environ
+    }
+    loc_blob = f"{env.get('LC_ALL', '')} {env.get('LC_CTYPE', '')} {env.get('LANG', '')}".upper()
+    if 'UTF-8' not in loc_blob and 'UTF8' not in loc_blob:
+        env.setdefault('LANG', 'en_US.UTF-8')
+        env.setdefault('LC_CTYPE', 'UTF-8')
+    env.update(HOME=str(home), CFFIXED_USER_HOME=str(home), TMPDIR=str(tmp), PATH='/usr/bin:/bin:/usr/sbin:/sbin')
+    return [*args, '-p', profile, str(exe), *argv], env
+
+
+def session_route(state, store):
+    # Historical handles without an owner were created by the system login. Never move
+    # one of those (or a named account's conversation) when the user changes the default.
+    account = (state.get('account_id', 'system') if state.get('session_id') else store.active()[0]) or 'system'
+    if account == 'system':
+        return account, None
+    if not isinstance(account,str) or not ID.fullmatch(account):
+        raise ValueError('Invalid stored AGY account identity')
+    return account, store.account_home(account)
+
+
+def route_for_turn(state):
+    from .account_store import get_store
+    store = get_store()
+    route = session_route(state, store)
+    if route[0] == 'system' and store.managed_only:
+        raise ValueError('Select a signed-in AGY account first')
+    return route
+
+
+def _read(home, args, timeout):
+    cmd, env = command(home, args)
+    p = subprocess.Popen(cmd, env=env, cwd=home, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                         stderr=subprocess.DEVNULL, close_fds=True, start_new_session=True)
+    try:
+        raw, _ = p.communicate(timeout=timeout)
+    except subprocess.TimeoutExpired:
+        try:
+            os.killpg(p.pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+        p.communicate(); raise ValueError('Account read timed out') from None
+    if p.returncode or len(raw) > 1_000_000:
+        raise ValueError('Account data unavailable')
+    return raw
+
+
+def quota_payload(home):
+    payload = json.loads(_read(home, ['-p','/usage','--output-format','json'],15))
+    if not isinstance(payload,dict) or payload.get('status') != 'SUCCESS' or type(payload.get('num_turns')) is not int or payload['num_turns'] != 0 or (payload.get('command') or {}).get('name') != 'usage':
+        raise ValueError('No authenticated zero-turn quota receipt')
+    return payload
+
+
+def read_quota(account_id, store):
+    from .quota_windows import windows
+    return windows(quota_payload(store.account_home(account_id)))
+
+
+def model_listing(home):
+    return _read(home, ['models'],8).decode('utf-8')

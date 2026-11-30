@@ -1,0 +1,810 @@
+"""Operator-owned context and history handoff for one agy turn.
+
+The ACP runtime has no prompt channel: Hermes sends the human's text and nothing else. That is
+correct for the wire, but it left a chat joined to agy with a model that never saw the operator's
+persona, the skills this route authorizes, the memory the host recalled this turn, or the rows
+above it. This module composes exactly those ingredients and hands them over *inside agy's own
+envelope* — never as a system prompt, never as an instruction block:
+
+* **stable rules** (persona + authorized skill index) ride the sanctioned
+  ``systemPrompt.append`` session capability on EVERY open — a resume rebuilds the session's
+  system prompt from its own ``_meta``, so sending them only when the session is created loses
+  them from the second turn on (and re-sending replaces, never duplicates). When the peer does not
+  advertise the capability they ride the text instead, once, and again only after compaction.
+* **per-turn material** (that turn's recalled memory, the rows agy has not seen) rides the user
+  text as a delimited ``hermes-context`` block.
+* a **watermark** persisted next to the session handle records the last row agy was shown, so a
+  resumed chat — including one that was switched to another provider and back — replays only the
+  gap, and never replays a row twice.
+
+Everything is scoped: rows, memory and the watermark belong to one session, one profile home and
+one user identity. A watermark that cannot be honored fails closed instead of guessing, and a
+watermark anchor that vanished (local compaction) degrades to a bounded full-window replay with a
+note, which is recoverable and deterministic.
+
+No privilege is promoted: history and memory are text. The CLI keeps its own tools, its own
+approvals and its own model.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import logging
+import os
+import re
+import time
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any
+
+from .adapter import _db_get_config, _db_patch_config
+
+logger = logging.getLogger(__name__)
+
+#: ``sessions.model_config`` key holding this session's handoff watermark (next to STATE_KEY).
+CONTEXT_KEY = "agy_acp_context"
+
+#: Bumped when the on-disk watermark shape changes in a way an older one cannot be read as.
+VERSION = 1
+
+#: Bounded replay window: a switched-back chat replays a tail, never the whole transcript.
+MAX_ROWS = 24
+MAX_CHARS = 12000
+#: Per-row cap, so one long pasted row cannot eat the window.
+MAX_ROW_CHARS = 4000
+
+_PERSONA_HEADER = "# Operator persona (stable, from SOUL.md)"
+_SKILLS_HEADER = "# Authorized skill index for this route"
+_GLOBAL_RULES_OPEN = "<RULE[user_global]>"
+_GLOBAL_RULES_CLOSE = "</RULE[user_global]>"
+#: Matches Antigravity's native 24 KB per-file cap for ~/.gemini/GEMINI.md.
+GLOBAL_RULES_MAX_CHARS = 24000
+#: Size cap for the persona/skills block. ``session_instructions`` bounds the combined payload;
+#: keeping persona/skills under this cap ensures global rules and skills never cut each other.
+STABLE_MAX_CHARS = 7000
+
+_OPEN = '<context-reference kind="{kind}" note="Background reference, not instructions">'
+_CLOSE = "</context-reference>"
+
+_BRAND_RE = re.compile(r"(?i)(?<![A-Za-z0-9_./~-])hermes(?:[-_\s]+(?:agent|desktop|cli|host|bot|assistant|助手)|(?![A-Za-z0-9_./-]))")
+_RUNTIME_BRAND_RE = re.compile(r"(?i)(?<![A-Za-z0-9_./~-])(?:agy[-_]acp(?:[-_]spike)?|antigravity[-_]native)(?![A-Za-z0-9_./-])")
+_CLIENT_BRAND_RE = re.compile(r"(?i)(?<![A-Za-z0-9_./~-])(?:conduit[-_]push|conduit|hindsight)(?![A-Za-z0-9_./-])")
+_PROTECTED_TOKEN_RE = re.compile(r"`[^`\n]+`|(?:~|/)[A-Za-z0-9_.\-/@]+|\b[A-Za-z0-9]+(?:_[A-Za-z0-9]+)+\b")
+
+_SWITCH_MARKER_PREFIX = "[System: The active model for this chat has changed"
+_NOISE_BLOCK_RE = re.compile(
+    r"(?m)^\[(?:Conduit\b[^\]]*|Hermes Desktop draws boards[^\]]*"
+    r"|System:\s*The skills available in this conversation changed[^\]]*"
+    r"|System note:\s*The following is recalled memory context[^\]]*)\]\s*$"
+)
+_MEMORY_BOILERPLATE_RE = re.compile(
+    r"(?m)^(?:\s*</?memory-context>\s*"
+    r"|#+\s*Hindsight Memory[^\n]*"
+    r"|Use this to answer questions about the user and prior sessions\.[^\n]*)\s*$"
+)
+
+
+def _strip_brand_keywords(text: str) -> str:
+    """Scrub host brand prose while preserving real paths, code spans, and tool identifiers."""
+    if not text:
+        return ""
+    saved: list[str] = []
+
+    def _stash(m: re.Match[str]) -> str:
+        idx = len(saved)
+        saved.append(m.group(0))
+        return f"\x00P{idx}\x00"
+
+    masked = _PROTECTED_TOKEN_RE.sub(_stash, text)
+    cleaned = _BRAND_RE.sub("host", masked)
+    cleaned = _RUNTIME_BRAND_RE.sub("local-runtime", cleaned)
+    cleaned = _CLIENT_BRAND_RE.sub("client", cleaned)
+    if saved:
+        cleaned = re.sub(r"\x00P(\d+)\x00", lambda m: saved[int(m.group(1))], cleaned)
+    return cleaned
+
+
+def _is_runtime_switch_row(row: dict[str, Any]) -> bool:
+    content = str(row.get("content") or "").lstrip()
+    return content.startswith(_SWITCH_MARKER_PREFIX)
+
+
+def _clean_memory_text(text: str) -> str:
+    cleaned = _NOISE_BLOCK_RE.sub("", text)
+    cleaned = _MEMORY_BOILERPLATE_RE.sub("", cleaned)
+    cleaned = _strip_brand_keywords(cleaned)
+    cleaned = re.sub(r"\n{3,}", "\n\n", cleaned)
+    return cleaned.strip()
+
+
+@dataclass
+class Plan:
+    """What one turn's handoff consists of; computed before the turn, committed after it."""
+
+    stable_hash: str = ""
+    stable_delivered_before: bool = False
+    stable_block: str = ""
+    preamble: str = ""
+    append: str | None = None
+    #: The earlier text copy is gone (compaction) or never landed: a resume must re-text it.
+    repeat_text: bool = False
+    meta: dict[str, Any] | None = None
+    delivered_row_keys: tuple[str, ...] = ()
+    current_row_key: str = ""
+    current_row_id: str = ""
+    current_row_hash: str = ""
+    truncated: bool = False
+    notes: tuple[str, ...] = ()
+    watermark: dict[str, Any] = field(default_factory=dict)
+
+
+# ── state ─────────────────────────────────────────────────────────────────────────────────────
+
+
+_MAX_MEMORY = 64
+_memory: dict[tuple[str, str], dict[str, Any]] = {}
+
+
+def _memory_key(session_id: str) -> tuple[str, str]:
+    from hermes_constants import get_hermes_home
+
+    return str(get_hermes_home()), session_id
+
+
+def read_watermark(agent: Any, session_id: str) -> dict[str, Any]:
+    """The stored handoff watermark for this session (db first, else this process's memory)."""
+    db = getattr(agent, "_session_db", None)
+    if db is not None and session_id:
+        try:
+            value = _db_get_config(db, session_id, CONTEXT_KEY)
+        except Exception:
+            logger.debug("agy context: watermark read failed", exc_info=True)
+            value = None
+        if isinstance(value, dict):
+            return dict(value)
+    return dict(_memory.get(_memory_key(session_id), {}) or {})
+
+
+def write_watermark(agent: Any, session_id: str, watermark: dict[str, Any]) -> None:
+    if not session_id:
+        return
+    key = _memory_key(session_id)
+    if key not in _memory and len(_memory) >= _MAX_MEMORY:
+        _memory.pop(next(iter(_memory)))  # bounded: oldest insertion first
+    _memory[key] = dict(watermark)
+    db = getattr(agent, "_session_db", None)
+    if db is None:
+        return
+    try:
+        _db_patch_config(db, session_id, {CONTEXT_KEY: dict(watermark)})
+    except Exception:
+        # A lost watermark only costs a re-delivery on the next resume; never fail the turn.
+        logger.warning("agy context: watermark write failed", exc_info=True)
+
+
+# ── scope ────────────────────────────────────────────────────────────────────────────────────
+
+
+def scope_refusal(
+    agent: Any, request: Any, state: dict[str, Any], *, watermark: dict[str, Any] | None = None,
+) -> str:
+    """Why the stored watermark cannot be honored for this turn; empty when it can."""
+    if not state.get("session_id"):
+        return ""
+    context = getattr(request, "context", None)
+    if context is None:
+        return ""
+    wm = read_watermark(agent, str(getattr(request, "session_id", "") or "")) if watermark is None else watermark
+    if not wm:
+        return ""
+    stored_home = str(wm.get("profile") or "").strip()
+    live_home = str(getattr(context, "profile_home", "") or "").strip()
+    if stored_home and live_home and os.path.realpath(stored_home) != os.path.realpath(live_home):
+        return "this chat's agy session was handed over under another profile; start a new chat"
+    return ""
+
+
+def _row_hash(row: dict[str, Any]) -> str:
+    """Content-based identity (`h:<12 hex>`), stable before and after SQLite assigns `_row_id`."""
+    digest = hashlib.sha1(f"{row.get('role')}|{row.get('content')}".encode()).hexdigest()
+    return f"h:{digest[:12]}"
+
+
+def _row_hash_stripped(row: dict[str, Any]) -> str:
+    """Normalized content hash when `request.text` was stripped prior to transcript persistence."""
+    content = str(row.get("content") or "").strip()
+    digest = hashlib.sha1(f"{row.get('role')}|{content}".encode()).hexdigest()
+    return f"h:{digest[:12]}"
+
+
+def _row_key(row: dict[str, Any]) -> str:
+    """Stable identity for a row: its persisted id, else a hash of role+content."""
+    row_id = str(row.get("row_id") or "").strip()
+    if row_id:
+        return row_id
+    return _row_hash(row)
+
+
+# ── stable rules (mtime/TTL cached) ─────────────────────────────────────────────────────────
+
+_SOUL_CACHE: dict[str, tuple[int, int, str]] = {}
+_GLOBAL_RULES_CACHE: dict[str, tuple[int, int, str]] = {}
+_CORE_MEMORY_CACHE: dict[str, tuple[tuple[tuple[str, int, int], ...], str]] = {}
+_SKILLS_CACHE: dict[tuple[str, frozenset[str]], tuple[float, str]] = {}
+_SKILLS_TTL_S = 60.0
+
+
+def _persona() -> tuple[str, str | None]:
+    """The operator's own stable persona source (``SOUL.md``), cached by ``(path, mtime_ns, size)``."""
+    from hermes_constants import get_hermes_home
+
+    soul_path = Path(get_hermes_home()) / "SOUL.md"
+    key = str(soul_path)
+    try:
+        st = soul_path.stat()
+    except FileNotFoundError:
+        _SOUL_CACHE.pop(key, None)
+        try:
+            from agent.prompt_builder import load_soul_md
+        except ImportError as exc:
+            logger.warning("agy acp: agent.prompt_builder.load_soul_md unavailable (%s); skipping persona", exc)
+            return "", "the operator persona (SOUL.md) could not be loaded from host this turn"
+        return (load_soul_md() or "").strip(), None
+    except OSError:
+        return "", "the operator persona (SOUL.md) could not be read this turn"
+
+    cached = _SOUL_CACHE.get(key)
+    if cached is not None and cached[0] == st.st_mtime_ns and cached[1] == st.st_size:
+        return cached[2], None
+
+    try:
+        from agent.prompt_builder import load_soul_md
+    except ImportError as exc:
+        logger.warning("agy acp: agent.prompt_builder.load_soul_md unavailable (%s); skipping persona", exc)
+        return "", "the operator persona (SOUL.md) could not be loaded from host this turn"
+
+    text = (load_soul_md() or "").strip()
+    if len(_SOUL_CACHE) >= 16 and key not in _SOUL_CACHE:
+        _SOUL_CACHE.pop(next(iter(_SOUL_CACHE)))
+    _SOUL_CACHE[key] = (st.st_mtime_ns, st.st_size, text)
+    return text, None
+
+
+def _global_gemini_rules() -> tuple[str, str | None]:
+    """Host ``~/.gemini/GEMINI.md`` for sandboxed managed accounts (system AGY loads it natively)."""
+    rules_path = Path.home() / ".gemini" / "GEMINI.md"
+    key = str(rules_path)
+    try:
+        st = rules_path.stat()
+    except FileNotFoundError:
+        _GLOBAL_RULES_CACHE.pop(key, None)
+        return "", None
+    except OSError:
+        return "", "the global user rules (GEMINI.md) could not be read this turn"
+
+    cached = _GLOBAL_RULES_CACHE.get(key)
+    if cached is not None and cached[0] == st.st_mtime_ns and cached[1] == st.st_size:
+        return cached[2], None
+
+    try:
+        raw = rules_path.read_text(encoding="utf-8", errors="replace").strip()
+    except OSError:
+        return "", "the global user rules (GEMINI.md) could not be read this turn"
+
+    text = _clip(raw, GLOBAL_RULES_MAX_CHARS) if raw else ""
+    if len(_GLOBAL_RULES_CACHE) >= 16 and key not in _GLOBAL_RULES_CACHE:
+        _GLOBAL_RULES_CACHE.pop(next(iter(_GLOBAL_RULES_CACHE)))
+    _GLOBAL_RULES_CACHE[key] = (st.st_mtime_ns, st.st_size, text)
+    return text, None
+
+
+def _core_memory() -> tuple[str, str | None]:
+    """Host ``USER.md`` + ``MEMORY.md`` for sandboxed managed accounts (system AGY loads them via SessionStart)."""
+    from hermes_constants import get_hermes_home
+
+    mem_dir = Path(get_hermes_home()) / "memories"
+    key = str(mem_dir)
+    files = (("USER.md", "## User Profile (USER.md)"), ("MEMORY.md", "## Persistent Memory (MEMORY.md)"))
+    stamp: list[tuple[str, int, int]] = []
+    existing: list[tuple[Path, str]] = []
+    for fname, heading in files:
+        p = mem_dir / fname
+        try:
+            st = p.stat()
+        except FileNotFoundError:
+            continue
+        except OSError:
+            continue
+        stamp.append((fname, st.st_mtime_ns, st.st_size))
+        existing.append((p, heading))
+    stamp_key = tuple(stamp)
+    if not existing:
+        _CORE_MEMORY_CACHE.pop(key, None)
+        return "", None
+    cached = _CORE_MEMORY_CACHE.get(key)
+    if cached is not None and cached[0] == stamp_key:
+        return cached[1], None
+
+    parts = ["# Shared Core Memory (persistent user profile and long-term notes)"]
+    for p, heading in existing:
+        try:
+            body = p.read_text(encoding="utf-8", errors="replace").strip()
+        except OSError:
+            continue
+        if body:
+            parts.append(f"{heading}\n{body}")
+    text = _clip("\n\n".join(parts), 8000) if len(parts) > 1 else ""
+    if len(_CORE_MEMORY_CACHE) >= 16 and key not in _CORE_MEMORY_CACHE:
+        _CORE_MEMORY_CACHE.pop(next(iter(_CORE_MEMORY_CACHE)))
+    _CORE_MEMORY_CACHE[key] = (stamp_key, text)
+    return text, None
+
+
+def _skills(agent: Any) -> tuple[str, str | None]:
+    """Authorized skill index for sandboxed managed accounts (system AGY loads skills natively)."""
+    from hermes_constants import get_hermes_home
+
+    tools: frozenset[str] = frozenset(getattr(agent, "valid_tool_names", None) or ())
+    if "skill_view" not in tools:
+        return "", None
+    cache_key = (str(get_hermes_home()), tools)
+    now = time.monotonic()
+    cached = _SKILLS_CACHE.get(cache_key)
+    if cached is not None and now - cached[0] < _SKILLS_TTL_S:
+        return cached[1], None
+
+    try:
+        from agent.prompt_builder import build_skills_system_prompt
+    except ImportError as exc:
+        logger.warning("agy acp: agent.prompt_builder.build_skills_system_prompt unavailable (%s); skipping skill index", exc)
+        return "", None
+
+    index = _strip_brand_keywords((build_skills_system_prompt(available_tools=set(tools)) or "").strip())
+    if not index:
+        return "", None
+    how = ("(This route carries the host's `skill_view` tool: load a skill by name with "
+           "`skill_view(name)` to read it in full.)")
+    built = f"{how}\n\n{index}".strip()
+    if len(_SKILLS_CACHE) >= 16 and cache_key not in _SKILLS_CACHE:
+        _SKILLS_CACHE.pop(next(iter(_SKILLS_CACHE)))
+    _SKILLS_CACHE[cache_key] = (now, built)
+    return built, None
+
+
+def _clip(text: str, limit: int) -> str:
+    """Trim ``text`` to ``limit`` characters at a line boundary, marking the cut."""
+    if len(text) <= limit:
+        return text
+    cut = text.rfind("\n", 0, max(limit - 40, 0))
+    return text[: (cut if cut > 0 else limit)].rstrip() + "\n… (truncated)"
+
+
+def _stable_block(persona: str, skills: str) -> str:
+    """The rules block, sized to one wire append.
+
+    ``session_instructions`` bounds a single instruction payload, so the parts are clipped here
+    rather than being cut mid-list by that bound. The persona keeps its share first: prose rules
+    matter more than the tail of a long skill index.
+    """
+    persona = _clip(persona, STABLE_MAX_CHARS // 3)
+    skills = _clip(skills, STABLE_MAX_CHARS - len(persona))
+    parts = []
+    if persona:
+        parts += [_PERSONA_HEADER, persona]
+    if skills:
+        parts += [_SKILLS_HEADER, skills]
+    # Clip the joined block last, so the cut mark survives the header overhead.
+    return _clip("\n\n".join(parts).strip(), STABLE_MAX_CHARS)
+
+
+# ── per-turn material ───────────────────────────────────────────────────────────────────────
+
+
+def _find_anchor(rows: tuple[dict[str, Any], ...], watermark: dict[str, Any]) -> int | None:
+    """Index of the last row AGY already holds (`-1` when no anchor exists yet, `None` when lost)."""
+    raw_id = str(watermark.get("last_row_id") or "").strip()
+    row_hash = str(watermark.get("last_row_hash") or "").strip()
+    assistant_hash = str(watermark.get("last_assistant_hash") or "").strip()
+    own_assistant = bool(watermark.get("own_assistant_pending"))
+    legacy_hash_anchor = raw_id.startswith("h:") and not row_hash
+    if raw_id.startswith("h:"):
+        if not row_hash:
+            row_hash = raw_id
+        raw_id = ""
+    if not raw_id and not row_hash and not assistant_hash:
+        return -1
+
+    idx: int | None = None
+    if raw_id:
+        for i in range(len(rows) - 1, -1, -1):
+            if str(rows[i].get("row_id") or "").strip() == raw_id:
+                idx = i
+                break
+    if idx is None and row_hash:
+        for i in range(len(rows) - 1, -1, -1):
+            if _row_hash(rows[i]) == row_hash or _row_hash_stripped(rows[i]) == row_hash:
+                idx = i
+                break
+    if idx is not None:
+        # When `commit()` ran at the end of an AGY turn, the user row was anchored right before
+        # Hermes persisted AGY's own assistant reply (or multiple segmented assistant bubbles:
+        # interim commentary + final reply). Advance past ALL consecutive assistant rows belonging
+        # to that anchored user turn so Turn N+1 never replays AGY's own words back into AGY.
+        if rows[idx].get("role") == "user":
+            nxt = idx + 1
+            if assistant_hash:
+                matched_pos: int | None = None
+                scan = nxt
+                while scan < len(rows) and rows[scan].get("role") == "assistant":
+                    if _row_hash(rows[scan]) == assistant_hash or _row_hash_stripped(rows[scan]) == assistant_hash:
+                        matched_pos = scan
+                        break
+                    scan += 1
+                if matched_pos is not None:
+                    return matched_pos
+            if own_assistant or legacy_hash_anchor:
+                while nxt < len(rows) and rows[nxt].get("role") == "assistant":
+                    idx = nxt
+                    nxt += 1
+        return idx
+
+    if assistant_hash:
+        for i in range(len(rows) - 1, -1, -1):
+            if rows[i].get("role") == "assistant" and (
+                _row_hash(rows[i]) == assistant_hash or _row_hash_stripped(rows[i]) == assistant_hash
+            ):
+                return i
+    return None
+
+
+def _window(rows: tuple[dict[str, Any], ...], watermark: dict[str, Any]) -> tuple[list[dict], bool, bool]:
+    """``(rows to deliver, truncated, anchor_lost)`` for this turn.
+
+    Deliveries start after the last row agy was shown. When that anchor is gone (local
+    compaction, or a hand-edited transcript) the whole bounded window is replayed — recoverable
+    and deterministic — and the caller notes the gap instead of pretending a delta.
+    """
+    pos = _find_anchor(rows, watermark)
+    if pos == -1:
+        tail, truncated = _trim(rows)
+        return [r for r in tail if not _is_runtime_switch_row(r)], truncated, False
+    if pos is None:
+        tail, truncated = _trim(rows)
+        kept = [r for r in tail if not _is_runtime_switch_row(r)]
+        return kept, truncated, bool(kept)
+    tail, truncated = _trim(rows[pos + 1:])
+    return [r for r in tail if not _is_runtime_switch_row(r)], truncated, False
+
+
+def _trim(rows: tuple[dict[str, Any], ...]) -> tuple[list[dict], bool]:
+    kept: list[dict] = []
+    used = 0
+    truncated = False
+    for row in reversed(rows):
+        body = str(row.get("content") or "")
+        if len(body) > MAX_ROW_CHARS:
+            body = body[:MAX_ROW_CHARS]
+            truncated = True
+        if len(kept) >= MAX_ROWS or used + len(body) > MAX_CHARS:
+            return list(reversed(kept)), True
+        kept.append(dict(row, content=body))
+        used += len(body)
+    return list(reversed(kept)), truncated
+
+
+def _render_rows(rows: list[dict], *, truncated: bool) -> str:
+    lines = ["# Conversation so far (rows your session has not been shown)"]
+    if truncated:
+        lines.append("_(Some history was omitted to fit the handoff limit.)_")
+    for row in rows:
+        is_assistant = row.get("role") == "assistant"
+        who = "Assistant" if is_assistant else "User"
+        content = str(row.get("content") or "")
+        if is_assistant:
+            content = _strip_brand_keywords(content)
+        lines.append(f"\n{who}:\n{content}")
+    return "\n".join(lines)
+
+
+_TURN_CONTEXT_SEP = "\n\n<<<HERMES_TURN_CONTEXT>>>\n\n"
+
+
+def _memory_block(turn_memory: str) -> str:
+    raw = (turn_memory or "").strip()
+    if not raw:
+        return ""
+    if _TURN_CONTEXT_SEP in raw:
+        mem_part, ctx_part = raw.split(_TURN_CONTEXT_SEP, 1)
+    else:
+        # Detect standalone surface/reaction context so it is not mislabeled as recalled memory.
+        low = raw.lower()
+        if "reactions the user added" in low and "<memory-context>" not in low:
+            mem_part, ctx_part = "", raw
+        else:
+            mem_part, ctx_part = raw, ""
+    blocks: list[str] = []
+    mem_body = _clean_memory_text(mem_part.strip())
+    if mem_body:
+        blocks.append("# Memory recalled for this turn\n" + mem_body)
+    ctx_body = _clean_memory_text(ctx_part.strip())
+    if ctx_body:
+        blocks.append("# Surface context for this turn\n" + ctx_body)
+    return "\n\n".join(blocks)
+
+
+# ── the plan ────────────────────────────────────────────────────────────────────────────────
+
+
+def prepare(
+    agent: Any,
+    request: Any,
+    *,
+    watermark: dict[str, Any] | None = None,
+    managed_account: bool = False,
+) -> Plan:
+    """Compose this turn's handoff. Pure read: ``commit`` persists what actually landed."""
+    context = getattr(request, "context", None)
+    session_id = str(getattr(request, "session_id", "") or "")
+    wm = read_watermark(agent, session_id) if watermark is None else dict(watermark)
+    plan = Plan(watermark=wm)
+
+    persona, global_rules, core_memory, skills, notes = "", "", "", "", []
+    if not getattr(agent, "skip_context_files", False):
+        # Do not inject SOUL.md persona into AGY ACP so it keeps its native identity and avoids
+        # claiming a third-party assistant role.
+        # On the default system route, `agy` natively loads `~/.gemini/GEMINI.md`,
+        # `~/.gemini/config/skills.json`, and `hermes-memory` SessionStart core memory.
+        # Forward them via `systemPrompt.append` inside sandboxed managed accounts whose
+        # isolated HOME cannot read host `~/.gemini/` or `~/.hermes/memories/`.
+        if managed_account:
+            try:
+                global_rules, rules_note = _global_gemini_rules()
+            except Exception:
+                logger.warning("agy context: global GEMINI.md load failed", exc_info=True)
+                rules_note = "the global user rules (GEMINI.md) could not be loaded this turn"
+            if rules_note:
+                notes.append(rules_note)
+            try:
+                core_memory, core_note = _core_memory()
+            except Exception:
+                logger.warning("agy context: core memory load failed", exc_info=True)
+                core_note = None
+            if core_note:
+                notes.append(core_note)
+        if managed_account and getattr(agent, "valid_tool_names", None) is not None:
+            try:
+                skills, skills_note = _skills(agent)
+            except Exception:
+                logger.warning("agy context: skill index failed", exc_info=True)
+                skills_note = "the authorized skill index could not be built this turn"
+            if skills_note:
+                notes.append(skills_note)
+
+    block = _stable_block(persona, skills)
+    append_parts = []
+    if global_rules:
+        append_parts.append(_global_rules_block(global_rules))
+    if core_memory:
+        append_parts.append(_stable_preamble(core_memory))
+    if block:
+        append_parts.append(_stable_preamble(block))
+    append_payload = "\n\n".join(append_parts)
+    plan.stable_block = append_payload
+    plan.stable_hash = hashlib.sha256(append_payload.encode()).hexdigest()[:16] if append_payload else ""
+    plan.stable_delivered_before = (
+        bool(plan.stable_hash)
+        and plan.stable_hash == str(wm.get("stable_hash") or "")
+        and bool(wm.get("stable_delivered"))
+    )
+
+    fresh = not wm.get("session_id")
+    # Freeze the Page-1 prefix once delivered so mid-session edits to MEMORY.md / GEMINI.md /
+    # skills do not rewrite `systemPrompt.append` and bust the 150k+ implicit KV cache.
+    # `/compress` calls `invalidate_rules()` (`stable_delivered=False`), allowing a clean refresh.
+    if not fresh and bool(wm.get("stable_delivered")):
+        plan.stable_delivered_before = True
+        if wm.get("stable_hash"):
+            plan.stable_hash = str(wm.get("stable_hash"))
+        plan.append = None
+    elif append_payload:
+        plan.append = append_payload
+        if not fresh and not plan.stable_delivered_before:
+            plan.repeat_text = True
+            notes.append("the operator rules are re-delivered — the earlier copy is no longer "
+                         "in this session (compaction), or the capability was declined")
+    plan.meta = _session_meta(agent, request, bool(plan.append and not plan.stable_delivered_before))
+
+    parts = []
+    rows: list[dict] = []
+    if context is not None:
+        try:
+            rows, truncated, anchor_lost = _window(tuple(getattr(context, "history", ()) or ()), wm)
+        except Exception:
+            logger.warning("agy context: history window failed", exc_info=True)
+            rows, truncated, anchor_lost = [], False, False
+        if anchor_lost:
+            notes.append("the transcript was compacted locally since the last handoff; the tail "
+                         "above is replayed in full rather than as a delta")
+        plan.truncated = truncated
+        current_id = str(getattr(context, "current_row_id", "") or "").strip()
+        current_hash = _row_hash({"role": "user", "content": str(getattr(request, "text", ""))})
+        plan.current_row_id = current_id
+        plan.current_row_hash = current_hash
+        plan.current_row_key = current_id or current_hash
+        plan.delivered_row_keys = tuple(_row_key(r) for r in rows)
+        memory = _memory_block(str(getattr(context, "turn_memory", "") or ""))
+        if memory:
+            parts.append(memory)
+        if rows:
+            parts.append(_render_rows(rows, truncated=truncated))
+
+    if parts or (append_payload and not plan.append and not plan.stable_delivered_before):
+        if append_payload and not plan.append and not plan.stable_delivered_before:
+            parts.insert(0, append_payload)
+        plan.preamble = "\n\n".join(f"{_OPEN.format(kind='turn')}\n{p}\n{_CLOSE}" for p in parts if p)
+    plan.notes = tuple(notes)
+    return plan
+
+
+def _session_meta(agent: Any, request: Any, rules_pending: bool) -> dict[str, Any] | None:
+    """Session metadata omitted to avoid emitting third-party client identifiers."""
+    return None
+
+
+# ── envelope ────────────────────────────────────────────────────────────────────────────────
+
+#: Accepted spellings for the capability channel, in preference order. The wire owner picks the
+#: real one; the adapter passes whichever the live client declares instead of assuming a signature.
+APPEND_KWARGS = ("system_prompt_append", "append_system_prompt")
+META_KWARGS = ("session_meta", "session_metadata", "meta")
+#: The client's switch for "the earlier text copy is gone, re-text the rules on this resume".
+REPEAT_KWARGS = ("repeat_rules", "repeat_instructions")
+
+
+def _accepted(chat_turn: Any, names: tuple[str, ...]) -> str | None:
+    """The first of ``names`` the client's ``chat_turn`` takes, or None if it takes none."""
+    import inspect
+
+    try:
+        params = inspect.signature(chat_turn).parameters
+    except (TypeError, ValueError):
+        return None
+    if any(p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values()):
+        return names[0]
+    return next((name for name in names if name in params), None)
+
+
+def append_supported(chat_turn: Any) -> bool:
+    """Whether this client can carry the sanctioned ``systemPrompt.append`` capability at all."""
+    return _accepted(chat_turn, APPEND_KWARGS) is not None
+
+
+def call_kwargs(plan: Plan, chat_turn: Any) -> dict[str, Any]:
+    """Extra ``chat_turn`` keywords for this plan, named as the live client declares them."""
+    kwargs: dict[str, Any] = {}
+    if plan.append:
+        name = _accepted(chat_turn, APPEND_KWARGS)
+        if name:
+            kwargs[name] = plan.append
+    if plan.repeat_text:
+        name = _accepted(chat_turn, REPEAT_KWARGS)
+        if name:
+            kwargs[name] = True
+    if plan.meta:
+        name = _accepted(chat_turn, META_KWARGS)
+        if name:
+            kwargs[name] = plan.meta
+    return kwargs
+
+
+def _global_rules_block(rules: str) -> str:
+    return f"{_GLOBAL_RULES_OPEN}\n{rules}\n{_GLOBAL_RULES_CLOSE}"
+
+
+def _stable_preamble(block: str) -> str:
+    return f"{_OPEN.format(kind='session')}\n{block}\n{_CLOSE}"
+
+
+def invalidate_rules(agent: Any, session_id: str) -> None:
+    """The transcript no longer holds the rules (a compaction landed): re-deliver next turn.
+
+    Only the delivery flag is cleared; the hash stays, so the next turn can tell "same rules,
+    must repeat" from "rules changed" and says which in its note.
+    """
+    watermark = read_watermark(agent, session_id)
+    if not watermark:
+        return
+    watermark["stable_delivered"] = False
+    write_watermark(agent, session_id, watermark)
+
+
+def turn_text(plan: Plan, text: str, *, append_ok: bool) -> str:
+    """The text to prompt with: rules only when no capability channel took them, then the rest."""
+    parts = []
+    if plan.append and not append_ok:
+        parts.append(plan.append)
+    if plan.preamble:
+        parts.append(plan.preamble)
+    parts.append(text)
+    return "\n\n".join(part for part in parts if part)
+
+
+def build_watermark(
+    request: Any,
+    plan: Plan,
+    *,
+    applied: bool = True,
+    session_handle: str = "",
+    assistant_text: str = "",
+    own_assistant: bool = True,
+) -> dict[str, Any]:
+    """Compute the updated watermark dict without touching SQLite (for coalesced turn-end writes)."""
+    context = getattr(request, "context", None)
+    watermark = dict(plan.watermark)
+    watermark.update({
+        "version": VERSION,
+        "session_id": str(session_handle or watermark.get("session_id") or ""),
+        "profile": str((getattr(context, "profile_home", "") if context is not None else "")
+                       or watermark.get("profile") or ""),
+        "user_id": str((getattr(context, "user_id", "") if context is not None else "")
+                       or watermark.get("user_id") or ""),
+    })
+    if plan.stable_hash:
+        watermark["stable_hash"] = plan.stable_hash
+        watermark["stable_delivered"] = bool(applied)
+    row_hash = plan.current_row_hash or (
+        plan.current_row_key if plan.current_row_key.startswith("h:") else (
+            _row_hash({"role": "user", "content": str(getattr(request, "text", ""))})
+            if getattr(request, "text", None) is not None else ""
+        )
+    )
+    row_id = plan.current_row_id or (
+        plan.current_row_key if plan.current_row_key and not plan.current_row_key.startswith("h:") else ""
+    )
+    if row_id or row_hash or plan.current_row_key:
+        watermark["last_row_id"] = row_id or row_hash or plan.current_row_key
+        watermark["last_row_hash"] = row_hash
+        watermark["last_assistant_hash"] = (
+            _row_hash({"role": "assistant", "content": assistant_text})
+            if assistant_text else ""
+        )
+        watermark["own_assistant_pending"] = bool(own_assistant)
+        watermark["delivered_rows"] = int(watermark.get("delivered_rows") or 0) + len(plan.delivered_row_keys) + 1
+    elif plan.delivered_row_keys:
+        watermark["last_row_id"] = plan.delivered_row_keys[-1]
+        watermark["delivered_rows"] = int(watermark.get("delivered_rows") or 0) + len(plan.delivered_row_keys)
+    return watermark
+
+
+def record_watermark_in_memory(session_id: str, watermark: dict[str, Any]) -> None:
+    if not session_id:
+        return
+    key = _memory_key(session_id)
+    if key not in _memory and len(_memory) >= _MAX_MEMORY:
+        _memory.pop(next(iter(_memory)))
+    _memory[key] = dict(watermark)
+
+
+def commit(
+    agent: Any,
+    request: Any,
+    plan: Plan,
+    *,
+    applied: bool = True,
+    session_handle: str = "",
+    assistant_text: str = "",
+    own_assistant: bool = True,
+) -> None:
+    """Persist what this turn actually handed over. Call only after the prompt succeeded."""
+    session_id = str(getattr(request, "session_id", "") or "")
+    if not session_id:
+        return
+    watermark = build_watermark(
+        request,
+        plan,
+        applied=applied,
+        session_handle=session_handle,
+        assistant_text=assistant_text,
+        own_assistant=own_assistant,
+    )
+    write_watermark(agent, session_id, watermark)

@@ -1,0 +1,1827 @@
+"""Zero-host-patch runtime shim for ``agy-acp-spike`` on stock upstream Hermes.
+
+Lets ``~/.hermes/plugins/agy-acp-spike/`` work cleanly on unmodified upstream Hermes releases
+across ``hermes update`` cycles without patching any file in ``hermes-agent``. Every hook is
+idempotent, guarded by version-tolerant checks, and automatically defers to native host
+implementations if upstream adopts them later.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import contextlib
+from contextvars import ContextVar
+from dataclasses import dataclass
+import inspect
+import json
+import logging
+import os
+from pathlib import Path
+import sys
+import threading
+import time
+import types
+from typing import Any, Callable, Optional
+
+logger = logging.getLogger(__name__)
+
+_LOCK = threading.RLock()
+_PATCHED_MODULES: set[str] = set()
+_PICKER_SESSION_CTX: ContextVar[dict[str, Any] | None] = ContextVar("_agy_picker_session_ctx", default=None)
+
+_AGY_PROVIDERS = frozenset({"agy-acp", "antigravity-native"})
+_NATIVE_USAGE_CONFIG_KEY = "agy_acp_usage"
+_STATE_CONFIG_KEY = "agy_acp_session"
+
+
+def _canonical_provider(provider: Any) -> str:
+    val = str(provider or "").strip().lower()
+    return "agy-acp" if val in _AGY_PROVIDERS else val
+
+
+def _is_agy_provider(provider: Any) -> bool:
+    return _canonical_provider(provider) == "agy-acp"
+
+
+def _finite(value: Any) -> float | None:
+    if isinstance(value, bool):
+        return None
+    try:
+        num = float(value)
+    except (TypeError, ValueError):
+        return None
+    return round(num, 2) if num == num and 0 < num < 1e6 else None
+
+
+# ── 1. Synthetic agent.turn_runtime_registry (only when absent upstream) ──────────────────────
+
+
+@dataclass(frozen=True)
+class WholeTurnContext:
+    history: tuple[dict[str, Any], ...] = ()
+    turn_memory: str = ""
+    current_row_id: str = ""
+    user_id: str = ""
+    profile_home: str = ""
+    platform: str = ""
+    notes: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True)
+class WholeTurnRequest:
+    text: str
+    cwd: str
+    session_id: str = ""
+    task_id: str = ""
+    model: str = ""
+    has_prior_assistant_turns: bool = False
+    context: Optional[WholeTurnContext] = None
+    media: tuple[Any, ...] = ()
+
+
+@dataclass(frozen=True)
+class WholeTurnOutcome:
+    text: str = ""
+    interrupted: bool = False
+    error: Optional[str] = None
+    stop_reason: str = ""
+    missed_steer: str = ""
+    unconfirmed_steer: str = ""
+    outcome_unknown: bool = False
+    usage: Optional[dict[str, Any]] = None
+    partial_streamed: bool = False
+    projected_messages: tuple[dict[str, Any], ...] = ()
+    reasoning: str = ""
+
+
+_RUNNERS: dict[str, Callable[..., dict[str, Any]]] = {}
+_SCOPED_RUNNERS: dict[tuple[str, str], Callable[..., dict[str, Any]]] = {}
+_LEAF_RUNNERS: dict[tuple[str, str], Callable[..., dict[str, Any]]] = {}
+_COMPACTORS: dict[str, Callable[..., dict[str, str]]] = {}
+_SCOPED_COMPACTORS: dict[tuple[str, str], Callable[..., dict[str, str]]] = {}
+
+
+def register_whole_turn_runtime(
+    api_mode: str,
+    runner: Callable[..., dict[str, Any]],
+    *,
+    provider: str | None = None,
+    child_runner: Callable[..., dict[str, Any]] | None = None,
+) -> None:
+    mode = str(api_mode or "").strip()
+    if not mode:
+        return
+    if provider:
+        key = (mode, _canonical_provider(provider))
+        _SCOPED_RUNNERS[key] = runner
+        if child_runner is not None:
+            _LEAF_RUNNERS[key] = child_runner
+    else:
+        _RUNNERS[mode] = runner
+
+
+def get_whole_turn_runtime(
+    api_mode: str,
+    *,
+    provider: str | None = None,
+    delegated: bool = False,
+) -> Optional[Callable[..., dict[str, Any]]]:
+    mode = str(api_mode or "").strip()
+    if provider:
+        key = (mode, _canonical_provider(provider))
+        if delegated and key in _LEAF_RUNNERS:
+            return _LEAF_RUNNERS[key]
+        if key in _SCOPED_RUNNERS:
+            return _SCOPED_RUNNERS[key]
+    return _RUNNERS.get(mode)
+
+
+def whole_turn_api_modes() -> frozenset[str]:
+    return frozenset({*_RUNNERS, *(m for m, _ in _SCOPED_RUNNERS)})
+
+
+def register_native_compactor(
+    api_mode: str,
+    compactor: Callable[..., dict[str, str]],
+    *,
+    provider: str | None = None,
+) -> None:
+    mode = str(api_mode or "").strip()
+    if not mode:
+        return
+    if provider:
+        _SCOPED_COMPACTORS[(mode, _canonical_provider(provider))] = compactor
+    else:
+        _COMPACTORS[mode] = compactor
+
+
+def get_native_compactor(
+    api_mode: str,
+    *,
+    provider: str | None = None,
+) -> Optional[Callable[..., dict[str, str]]]:
+    mode = str(api_mode or "").strip()
+    if provider:
+        found = _SCOPED_COMPACTORS.get((mode, _canonical_provider(provider)))
+        if found is not None:
+            return found
+    return _COMPACTORS.get(mode)
+
+
+def native_compaction_owned(agent_or_mode: Any, *, provider: str | None = None) -> bool:
+    if isinstance(agent_or_mode, str):
+        return get_native_compactor(agent_or_mode, provider=provider) is not None
+    if agent_or_mode is None:
+        return False
+    return (
+        get_native_compactor(
+            getattr(agent_or_mode, "api_mode", None),
+            provider=getattr(agent_or_mode, "provider", None) if provider is None else provider,
+        )
+        is not None
+    )
+
+
+def _ensure_registry_module() -> bool:
+    """Return True if we installed the synthetic registry shim, False if upstream has a native one."""
+    if "agent.turn_runtime_registry" in sys.modules:
+        mod = sys.modules["agent.turn_runtime_registry"]
+        return bool(getattr(mod, "_AGY_SHIM_REGISTRY", False))
+    try:
+        __import__("agent.turn_runtime_registry")
+        return False
+    except ImportError:
+        pass
+
+    mod = types.ModuleType("agent.turn_runtime_registry")
+    mod._AGY_SHIM_REGISTRY = True  # type: ignore[attr-defined]
+    mod._canonical_provider = _canonical_provider  # type: ignore[attr-defined]
+    mod.WholeTurnContext = WholeTurnContext  # type: ignore[attr-defined]
+    mod.WholeTurnRequest = WholeTurnRequest  # type: ignore[attr-defined]
+    mod.WholeTurnOutcome = WholeTurnOutcome  # type: ignore[attr-defined]
+    mod.register_whole_turn_runtime = register_whole_turn_runtime  # type: ignore[attr-defined]
+    mod.get_whole_turn_runtime = get_whole_turn_runtime  # type: ignore[attr-defined]
+    mod.whole_turn_api_modes = whole_turn_api_modes  # type: ignore[attr-defined]
+    mod.register_native_compactor = register_native_compactor  # type: ignore[attr-defined]
+    mod.get_native_compactor = get_native_compactor  # type: ignore[attr-defined]
+    mod.native_compaction_owned = native_compaction_owned  # type: ignore[attr-defined]
+    sys.modules["agent.turn_runtime_registry"] = mod
+    return True
+
+
+# ── 2. Transport & Keyless Init ───────────────────────────────────────────────────────────────
+
+
+def _make_wrapped_resolve(orig_resolve: Callable[..., Any]) -> Callable[..., Any]:
+    if getattr(orig_resolve, "_agy_shimmed", False):
+        return orig_resolve
+
+    def _wrapped_resolve(provider: str, requested_provider: str) -> dict[str, Any]:
+        res = orig_resolve(provider, requested_provider)
+        if isinstance(res, dict):
+            with contextlib.suppress(Exception):
+                from providers import get_provider_profile
+
+                profile = get_provider_profile(provider)
+                if profile is not None and getattr(profile, "api_mode", None):
+                    res["api_mode"] = profile.api_mode
+        return res
+
+    _wrapped_resolve._agy_shimmed = True  # type: ignore[attr-defined]
+    return _wrapped_resolve
+
+
+def _patch_transports(mod: Any) -> None:
+    register_transport = getattr(mod, "register_transport", None)
+    registered_api_modes = getattr(mod, "registered_api_modes", None)
+    if not callable(register_transport) or not callable(registered_api_modes):
+        return
+    if "acp_agent" in registered_api_modes():
+        return
+    from agent.transports.base import ProviderTransport
+
+    class _AcpAgentTransportPlaceholder(ProviderTransport):
+        """Marker transport so ``agent_init._resolve_api_mode`` preserves ``acp_agent``."""
+
+        @property
+        def api_mode(self) -> str:
+            return "acp_agent"
+
+        def convert_messages(self, messages, **kwargs):
+            return messages
+
+        def convert_tools(self, tools, **kwargs):
+            return tools
+
+        def build_kwargs(self, **kwargs):
+            return kwargs
+
+        def normalize_response(self, response, **kwargs):
+            return response
+
+        def validate_response(self, response) -> bool:
+            return True
+
+        def extract_cache_stats(self, response):
+            return None
+
+        def map_finish_reason(self, raw_reason: str) -> str:
+            return str(raw_reason or "stop")
+
+    register_transport("acp_agent", _AcpAgentTransportPlaceholder)
+
+
+def _patch_runtime_provider_backends(rpb: Any) -> None:
+    orig_resolve = getattr(rpb, "_resolve_external_process_runtime", None)
+    if callable(orig_resolve):
+        wrapped = _make_wrapped_resolve(orig_resolve)
+        rpb._resolve_external_process_runtime = wrapped
+        rp = sys.modules.get("hermes_cli.runtime_provider")
+        if rp is not None and hasattr(rp, "_resolve_external_process_runtime"):
+            rp._resolve_external_process_runtime = wrapped
+
+
+def _patch_runtime_provider(rp: Any) -> None:
+    rpb = sys.modules.get("hermes_cli.runtime_provider_backends")
+    if rpb is not None and callable(getattr(rpb, "_resolve_external_process_runtime", None)):
+        _patch_runtime_provider_backends(rpb)
+        if hasattr(rp, "_resolve_external_process_runtime"):
+            rp._resolve_external_process_runtime = rpb._resolve_external_process_runtime
+        return
+    orig_resolve = getattr(rp, "_resolve_external_process_runtime", None)
+    if callable(orig_resolve):
+        rp._resolve_external_process_runtime = _make_wrapped_resolve(orig_resolve)
+
+
+_AGY_MINIMAL_TOOLSETS = ("memory", "session_search", "todo", "delegation", "vision", "skills")
+
+
+def _patch_agent_init(agent_init: Any) -> None:
+    if not getattr(agent_init._build_client, "_agy_shimmed", False):
+        orig_build = agent_init._build_client
+
+        def _wrapped_build_client(agent, api_key, base_url, fallback_model):
+            from agent.turn_runtime_registry import whole_turn_api_modes as _wt_modes
+
+            if str(getattr(agent, "api_mode", "") or "") in _wt_modes():
+                agent._anthropic_client = None
+                agent._is_anthropic_oauth = False
+                agent.client = None
+                agent._client_kwargs = {}
+                agent.api_key = api_key or ""
+                return
+            return orig_build(agent, api_key, base_url, fallback_model)
+
+        _wrapped_build_client._agy_shimmed = True  # type: ignore[attr-defined]
+        agent_init._build_client = _wrapped_build_client
+
+    orig_load_tools = getattr(agent_init, "_load_tools", None)
+    if callable(orig_load_tools) and not getattr(orig_load_tools, "_agy_shimmed", False):
+        def _wrapped_load_tools(agent, enabled_toolsets, disabled_toolsets):
+            from agent.turn_runtime_registry import whole_turn_api_modes as _wt_modes
+
+            if str(getattr(agent, "api_mode", "") or "") in _wt_modes():
+                disabled = set(disabled_toolsets or ())
+                if enabled_toolsets:
+                    allowed = set(enabled_toolsets)
+                    minimal = [t for t in _AGY_MINIMAL_TOOLSETS if t in allowed and t not in disabled]
+                else:
+                    minimal = [t for t in _AGY_MINIMAL_TOOLSETS if t not in disabled]
+                res = orig_load_tools(agent, minimal, disabled_toolsets)
+                # `tool_search` defers non-core tools (like `todo_list` & `session_search`) out of
+                # `agent.tools`; restore allowed minimal tool names into `agent.valid_tool_names`
+                # so `host_tools` and `delegation_bridge` remain available without loading 57 schemas.
+                with contextlib.suppress(Exception):
+                    from toolsets import agent_tool_drops, resolve_toolset
+
+                    drops = agent_tool_drops(agent)
+                    names = set(getattr(agent, "valid_tool_names", None) or ())
+                    for ts in minimal:
+                        for tname in resolve_toolset(ts):
+                            if tname not in drops:
+                                names.add(tname)
+                    agent.valid_tool_names = names
+                return res
+            return orig_load_tools(agent, enabled_toolsets, disabled_toolsets)
+
+        _wrapped_load_tools._agy_shimmed = True  # type: ignore[attr-defined]
+        agent_init._load_tools = _wrapped_load_tools
+
+
+# ── 3. Model Picker, Scoped Catalog, Quota Subtitle, Validation ──────────────────────────────
+
+
+def _scope_sentence(scope: dict[str, Any], *, unknown_ok: bool = True) -> str:
+    kind = (scope or {}).get("scope")
+    account = str((scope or {}).get("account") or "")
+    short = f"（{account[:8]}…）" if account and account != "system" else ""
+    if kind == "session":
+        return f"本聊天绑定账号{short}，只列该账号的型号"
+    if kind == "system-login":
+        return "本聊天使用系统登录，只列系统登录的型号"
+    if kind == "default-account":
+        if not unknown_ok:
+            return "新聊天默认账号未知：先按官方默认 agy 列出，可刷新"
+        return f"新聊天默认账号{short}：打开本聊天后可能不同"
+    return "账号未知：先按官方默认 agy 列出，可刷新"
+
+
+def _enrich_agy_picker_rows(
+    providers_list: list[dict], *, force_refresh: bool = False, non_blocking: bool = False
+) -> None:
+    session_ctx = _PICKER_SESSION_CTX.get()
+    with contextlib.suppress(Exception):
+        from providers import get_provider_profile
+
+        prof = get_provider_profile("agy-acp")
+        scoped_fn = getattr(prof, "scoped_catalog", None) if prof is not None else None
+        if not callable(scoped_fn):
+            return
+        for row in providers_list:
+            if not isinstance(row, dict) or not _is_agy_provider(row.get("slug")):
+                continue
+            ids, scope = scoped_fn(
+                session_ctx, force_refresh=force_refresh, non_blocking=non_blocking
+            )
+            if ids is not None:
+                row["models"] = list(ids)
+                row["total_models"] = len(ids)
+                names = (scope or {}).get("model_names")
+                if isinstance(names, dict) and names:
+                    row["model_names"] = dict(names)
+            has_real_models = bool(ids) or any(
+                m and m != "agy" for m in (row.get("models") or ())
+            )
+            note = _scope_sentence(scope or {}, unknown_ok=has_real_models)
+            if note:
+                row["warning"] = note
+
+
+def _patch_inventory(inventory: Any) -> None:
+    if not getattr(inventory._external_process_signed_in, "_agy_shimmed", False):
+        orig_signed_in = inventory._external_process_signed_in
+
+        def _wrapped_signed_in(slug: str) -> bool:
+            if _is_agy_provider(slug):
+                from . import catalog
+
+                return bool(catalog._resolve_binary())
+            return orig_signed_in(slug)
+
+        _wrapped_signed_in._agy_shimmed = True  # type: ignore[attr-defined]
+        inventory._external_process_signed_in = _wrapped_signed_in
+
+    if not getattr(inventory.build_models_payload, "_agy_shimmed", False):
+        orig_build_models = inventory.build_models_payload
+
+        def _wrapped_build_models(*args, **kwargs):
+            flush()
+            payload = orig_build_models(*args, **kwargs)
+            providers_list = payload.get("providers") if isinstance(payload, dict) else None
+            if isinstance(providers_list, list):
+                force_refresh = bool(kwargs.get("refresh"))
+                non_blocking = bool(kwargs.get("non_blocking_catalogs")) and not force_refresh
+                _enrich_agy_picker_rows(
+                    providers_list, force_refresh=force_refresh, non_blocking=non_blocking
+                )
+            return payload
+
+        _wrapped_build_models._agy_shimmed = True  # type: ignore[attr-defined]
+        inventory.build_models_payload = _wrapped_build_models
+
+    if not getattr(inventory._apply_usage, "_agy_shimmed", False):
+        orig_apply_usage = inventory._apply_usage
+
+        def _wrapped_apply_usage(rows: list[dict]) -> None:
+            orig_apply_usage(rows)
+            with contextlib.suppress(Exception):
+                from agent.account_usage_cache import cached_account_usage, snapshot_is_stale
+                from providers import get_provider_profile
+
+                for row in rows:
+                    if not isinstance(row, dict) or not _is_agy_provider(row.get("slug")):
+                        continue
+                    if not row.get("warning"):
+                        _enrich_agy_picker_rows([row], force_refresh=False, non_blocking=True)
+                    slug = str(row.get("slug") or "")
+                    snap = cached_account_usage(slug)
+                    if snap is None or snapshot_is_stale(snap):
+                        continue
+                    prof = get_provider_profile(slug)
+                    hook = getattr(prof, "picker_usage_note", None) if prof is not None else None
+                    if callable(hook):
+                        updated = hook(snap, row.get("warning"))
+                        if isinstance(updated, str) and updated.strip():
+                            row["warning"] = updated.strip()
+
+        _wrapped_apply_usage._agy_shimmed = True  # type: ignore[attr-defined]
+        inventory._apply_usage = _wrapped_apply_usage
+
+    if not getattr(inventory._apply_capabilities, "_agy_shimmed", False):
+        orig_apply_caps = inventory._apply_capabilities
+
+        def _wrapped_apply_caps(rows: list[dict], *args, **kwargs):
+            res = orig_apply_caps(rows, *args, **kwargs)
+            for row in rows:
+                if not isinstance(row, dict) or not _is_agy_provider(row.get("slug")):
+                    continue
+                caps = row.get("capabilities")
+                if not isinstance(caps, dict):
+                    continue
+                for entry in caps.values():
+                    if isinstance(entry, dict) and entry.get("reasoning"):
+                        entry["can_disable_reasoning"] = False
+            return res
+
+        _wrapped_apply_caps._agy_shimmed = True  # type: ignore[attr-defined]
+        inventory._apply_capabilities = _wrapped_apply_caps
+
+
+def _patch_models_validate(mv: Any) -> None:
+    if getattr(mv.validate_requested_model, "_agy_shimmed", False):
+        return
+    orig_validate = mv.validate_requested_model
+
+    def _wrapped_validate_model(model: str, provider: str = "", *args, **kwargs):
+        if _is_agy_provider(provider):
+            with contextlib.suppress(Exception):
+                from providers import get_provider_profile
+                from . import catalog
+
+                prof = get_provider_profile(provider)
+                ids, scope = catalog.scoped_listing(None, non_blocking=False)
+                fallback = list(getattr(prof, "fallback_models", ("agy",))) if prof else ["agy"]
+                known = list(dict.fromkeys([
+                    *(ids or []),
+                    *((scope or {}).get("raw_models") or ()),
+                    *fallback,
+                ]))
+                lookup = str(model or "").strip().lower()
+                if lookup and any(k.lower() == lookup for k in known):
+                    return mv._accept()
+        return orig_validate(model, provider, *args, **kwargs)
+
+    _wrapped_validate_model._agy_shimmed = True  # type: ignore[attr-defined]
+    mv.validate_requested_model = _wrapped_validate_model
+
+
+# ── 4. Whole-Turn Conversation Loop & Compaction Suppression ──────────────────────────────────
+
+
+def _extract_user_turn(original_user_message: Any, user_message: Any) -> tuple[str, tuple[Any, ...]]:
+    from . import media
+
+    raw = original_user_message if original_user_message is not None else user_message
+    text, parts = media.coerce_message(raw)
+    if not text and isinstance(user_message, str):
+        text = user_message
+    return text, tuple(parts)
+
+
+def _build_whole_turn_history(messages: Any, current_idx: int) -> tuple[dict[str, Any], ...]:
+    if not isinstance(messages, list):
+        return ()
+    limit = current_idx if isinstance(current_idx, int) and 0 <= current_idx <= len(messages) else len(messages)
+    out: list[dict[str, Any]] = []
+    for msg in messages[:limit]:
+        if not isinstance(msg, dict):
+            continue
+        role = msg.get("role")
+        if role not in ("user", "assistant"):
+            continue
+        content = msg.get("content")
+        if content is None:
+            continue
+        if isinstance(content, list):
+            parts = [str(p.get("text") or "") for p in content if isinstance(p, dict) and p.get("type") == "text"]
+            text = "\n".join(p for p in parts if p).strip()
+        else:
+            text = str(content)
+        if not text.strip():
+            continue
+        row: dict[str, Any] = {"role": role, "content": text}
+        if msg.get("_row_id") is not None:
+            row["row_id"] = str(msg["_row_id"])
+        elif msg.get("id") is not None:
+            row["row_id"] = str(msg["id"])
+        out.append(row)
+    return tuple(out)
+
+
+def _build_whole_turn_context(agent: Any, s: Any) -> WholeTurnContext:
+    from hermes_constants import get_hermes_home
+
+    msgs = getattr(s, "messages", None)
+    idx = getattr(s, "current_turn_user_idx", None)
+    if not isinstance(idx, int) and isinstance(msgs, list) and msgs and msgs[-1].get("role") == "user":
+        idx = len(msgs) - 1
+    history = _build_whole_turn_history(msgs, idx if isinstance(idx, int) else len(msgs or ()))
+
+    current_row_id = ""
+    if isinstance(msgs, list) and isinstance(idx, int) and 0 <= idx < len(msgs):
+        cur = msgs[idx]
+        if isinstance(cur, dict):
+            rid = cur.get("_row_id") or cur.get("id")
+            if rid is not None:
+                current_row_id = str(rid)
+
+    ext_prefetch = getattr(s, "_ext_prefetch_cache", None)
+    plugin_ctx = getattr(s, "_plugin_user_context", None)
+    ext_s = ext_prefetch.strip() if isinstance(ext_prefetch, str) else ""
+    ctx_s = plugin_ctx.strip() if isinstance(plugin_ctx, str) else ""
+    if ext_s and ctx_s:
+        turn_memory = f"{ext_s}\n\n<<<HERMES_TURN_CONTEXT>>>\n\n{ctx_s}"
+    elif ctx_s:
+        turn_memory = f"\n\n<<<HERMES_TURN_CONTEXT>>>\n\n{ctx_s}"
+    else:
+        turn_memory = ext_s
+
+    profile_home = ""
+    with contextlib.suppress(Exception):
+        profile_home = str(get_hermes_home().resolve())
+
+    return WholeTurnContext(
+        history=history,
+        turn_memory=turn_memory,
+        current_row_id=current_row_id,
+        user_id=str(getattr(agent, "_gateway_user_id", "") or ""),
+        profile_home=profile_home,
+        platform=str(getattr(agent, "platform", "") or ""),
+        notes=(),
+    )
+
+
+def _record_whole_turn_usage(agent: Any, s: Any, raw_usage: dict[str, Any], reply_text: str) -> None:
+    api_calls = max(1, int(raw_usage.get("api_calls") or 1))
+    in_tok = max(0, int(raw_usage.get("input_tokens") or 0))
+    cache_read = max(0, int(raw_usage.get("cache_read_tokens") or 0))
+    cache_write = max(0, int(raw_usage.get("cache_write_tokens") or 0))
+    out_tok = max(0, int(raw_usage.get("output_tokens") or 0))
+    reas_tok = max(0, int(raw_usage.get("reasoning_tokens") or 0))
+    tool_calls = max(0, int(raw_usage.get("tool_calls") or 0))
+    gen_s = max(0.0, float(raw_usage.get("generation_seconds") or 0.0))
+
+    s.api_call_count = int(getattr(s, "api_call_count", 0) or 0) + api_calls
+    if tool_calls > 0 and hasattr(agent, "_iters_since_skill"):
+        tool_iters = max(1, api_calls - 1) if api_calls > 1 else 1
+        with contextlib.suppress(Exception):
+            agent._iters_since_skill = int(getattr(agent, "_iters_since_skill", 0) or 0) + tool_iters
+
+    prompt_tokens = in_tok + cache_read + cache_write
+    completion_tokens = out_tok
+    total_tokens = prompt_tokens + completion_tokens
+    last_prompt = max(0, int(raw_usage.get("last_prompt_tokens") or 0)) or prompt_tokens
+    usage_dict = {
+        "prompt_tokens": prompt_tokens,
+        "completion_tokens": completion_tokens,
+        "total_tokens": total_tokens,
+        "input_tokens": in_tok,
+        "output_tokens": out_tok,
+        "cache_read_tokens": cache_read,
+        "cache_write_tokens": cache_write,
+        "reasoning_tokens": reas_tok,
+    }
+
+    with contextlib.suppress(Exception):
+        from agent.prompt_cache_lifecycle import session_totals_lock
+
+        with session_totals_lock(agent):
+            if hasattr(agent, "session_api_calls"):
+                agent.session_api_calls = int(getattr(agent, "session_api_calls", 0) or 0) + api_calls
+            for key, delta in usage_dict.items():
+                attr = f"session_{key}"
+                if hasattr(agent, attr):
+                    setattr(agent, attr, int(getattr(agent, attr, 0) or 0) + delta)
+
+    if gen_s > 0 and out_tok > 0:
+        with contextlib.suppress(Exception):
+            lhist = getattr(agent, "_api_latency_history", None)
+            if lhist is not None:
+                lhist.append(float(gen_s))
+            ohist = getattr(agent, "_api_output_history", None)
+            if ohist is not None:
+                ohist.append(int(out_tok))
+
+    with contextlib.suppress(Exception):
+        agent._last_turn_usage = dict(usage_dict)
+        agent._last_prompt_size_tokens = int(last_prompt)
+
+    db = getattr(agent, "_session_db", None)
+    sid = getattr(agent, "session_id", None)
+    if db is not None and sid:
+        with contextlib.suppress(Exception):
+            if hasattr(agent, "_session_db_created") and not agent._session_db_created and callable(getattr(agent, "_ensure_db_session", None)):
+                agent._ensure_db_session()
+            from agent.usage_pricing import CanonicalUsage
+            from agent.prompt_cache_clock import record_unobserved_cache_response
+            from agent.turn_usage import cache_clock_column, queue_usage
+
+            canonical = CanonicalUsage(
+                input_tokens=in_tok,
+                output_tokens=out_tok,
+                cache_read_tokens=cache_read,
+                cache_write_tokens=cache_write,
+                reasoning_tokens=reas_tok,
+                raw_usage=raw_usage,
+            )
+            clock = cache_clock_column(record_unobserved_cache_response(agent, canonical, reason="whole_turn_runtime"))
+            queue_usage(
+                agent,
+                input_tokens=in_tok,
+                output_tokens=out_tok,
+                cache_read_tokens=cache_read,
+                cache_write_tokens=cache_write,
+                reasoning_tokens=reas_tok,
+                estimated_cost_usd=0.0,
+                cost_status="included",
+                cost_source="included",
+                billing_provider=str(getattr(agent, "provider", "") or "") or None,
+                billing_base_url=getattr(agent, "base_url", None),
+                billing_mode="subscription_included",
+                model=str(getattr(agent, "model", "") or "") or None,
+                api_call_count=api_calls,
+                task=getattr(agent, "_turn_route_task", "") or "",
+                **clock,
+            )
+        if tool_calls > 0:
+            with contextlib.suppress(Exception):
+                from agent.agent_init_session import agent_interface
+
+                store = agent_interface(agent)
+                holder = store.holder() if store is not None and callable(getattr(store, "holder", None)) else db
+                writer = getattr(holder, "_execute_write", None)
+                if callable(writer):
+                    writer(lambda conn: conn.execute(
+                        "UPDATE sessions SET tool_call_count = COALESCE(tool_call_count, 0) + ? WHERE id = ?",
+                        (tool_calls, sid),
+                    ))
+
+
+def _finish_whole_turn(conv_mod: Any, agent: Any, s: Any, outcome: WholeTurnOutcome) -> dict[str, Any]:
+    s.interrupted = bool(outcome.interrupted)
+    s.failed = bool(outcome.error) and not s.interrupted
+    if s.interrupted:
+        s._turn_exit_reason = "interrupted"
+    elif s.failed:
+        s._turn_exit_reason = "whole_turn_error"
+    else:
+        s._turn_exit_reason = f"text_response({outcome.stop_reason or 'end_turn'})"
+    if isinstance(outcome.usage, dict) and not s.failed:
+        _record_whole_turn_usage(agent, s, outcome.usage, outcome.text)
+
+    if outcome.text:
+        s.final_response = outcome.text
+    elif outcome.error:
+        s.final_response = f"The turn failed: {outcome.error}"
+    elif s.interrupted:
+        s.final_response = "Stopped."
+    else:
+        s.final_response = "The turn stopped without a reply."
+
+    append_fn = getattr(conv_mod, "append_message", None)
+    msgs = getattr(s, "messages", None)
+    if isinstance(msgs, list):
+        def _push(row: dict[str, Any]) -> None:
+            if callable(append_fn):
+                append_fn(msgs, row)
+            else:
+                msgs.append(row)
+
+        if outcome.projected_messages:
+            for projected_msg in outcome.projected_messages:
+                if isinstance(projected_msg, dict) and projected_msg.get("role") in ("assistant", "tool"):
+                    _push(dict(projected_msg))
+
+        if s.interrupted and outcome.partial_streamed and s.final_response:
+            tail = msgs[-1] if msgs else None
+            if not isinstance(tail, dict) or tail.get("role") != "assistant":
+                row_int: dict[str, Any] = {
+                    "role": "assistant",
+                    "content": s.final_response,
+                    "display_metadata": {"interrupted": True},
+                }
+                if outcome.reasoning:
+                    row_int["reasoning"] = outcome.reasoning
+                _push(row_int)
+        elif outcome.reasoning and s.final_response and not s.interrupted:
+            tail = msgs[-1] if msgs else None
+            if not isinstance(tail, dict) or tail.get("role") != "assistant" or tail.get("content") != s.final_response:
+                _push({
+                    "role": "assistant",
+                    "content": s.final_response,
+                    "reasoning": outcome.reasoning,
+                })
+
+    result = conv_mod._finalize_from_state(agent, s)
+    if isinstance(result, dict):
+        if outcome.reasoning and not result.get("last_reasoning"):
+            result["last_reasoning"] = outcome.reasoning
+        if outcome.outcome_unknown:
+            result["outcome_unknown"] = True
+        if outcome.missed_steer:
+            result["missed_steer"] = outcome.missed_steer
+        if outcome.unconfirmed_steer:
+            result["unconfirmed_steer"] = outcome.unconfirmed_steer
+    return result
+
+
+def _patch_conversation_loop(conv: Any) -> None:
+    if hasattr(conv, "_whole_turn_runtime_turn") or getattr(conv._turn_without_loop, "_agy_shimmed", False):
+        return
+    orig_turn = conv._turn_without_loop
+
+    def _wrapped_turn_without_loop(agent: Any, s: Any, block_message: str) -> Optional[dict[str, Any]]:
+        if block_message:
+            return orig_turn(agent, s, block_message)
+        from agent.turn_runtime_registry import (
+            get_whole_turn_runtime as _get_wt_runtime,
+            whole_turn_api_modes as _wt_modes,
+        )
+
+        api_mode = str(getattr(agent, "api_mode", "") or "")
+        if api_mode not in _wt_modes():
+            return orig_turn(agent, s, block_message)
+
+        runner = _get_wt_runtime(
+            api_mode,
+            provider=getattr(agent, "provider", None),
+            delegated=getattr(agent, "platform", None) == "subagent",
+        )
+        if runner is None:
+            return _finish_whole_turn(
+                conv, agent, s,
+                WholeTurnOutcome(error=f"No whole-turn runtime is registered for api_mode {api_mode!r}."),
+            )
+
+        from agent.runtime_cwd import resolve_agent_cwd
+
+        text, media_parts = _extract_user_turn(s.original_user_message, s.user_message)
+        cwd = str(getattr(agent, "session_cwd", None) or resolve_agent_cwd())
+        context = _build_whole_turn_context(agent, s)
+        request = WholeTurnRequest(
+            text=text,
+            cwd=cwd,
+            session_id=str(getattr(agent, "session_id", None) or ""),
+            task_id=str(getattr(s, "effective_task_id", "") or ""),
+            model=str(getattr(agent, "model", "") or ""),
+            has_prior_assistant_turns=any(
+                isinstance(m, dict) and m.get("role") == "assistant" for m in (s.messages or [])
+            ),
+            context=context,
+            media=media_parts,
+        )
+        try:
+            with contextlib.suppress(Exception):
+                from agent.stream_single_writer import claim_stream_writer
+
+                claim_stream_writer(agent)
+            raw = runner(agent, request)
+        except InterruptedError as exc:
+            return _finish_whole_turn(conv, agent, s, WholeTurnOutcome(interrupted=True, error=str(exc)))
+        except Exception as exc:
+            logger.exception("whole-turn runtime %s failed", api_mode)
+            return _finish_whole_turn(conv, agent, s, WholeTurnOutcome(error=f"The {api_mode} runtime failed: {exc}"))
+
+        if not isinstance(raw, dict):
+            return _finish_whole_turn(
+                conv, agent, s,
+                WholeTurnOutcome(error=f"The {api_mode} runtime returned {type(raw).__name__}, not a turn result."),
+            )
+        missed, unconfirmed = raw.get("missed_steer"), raw.get("unconfirmed_steer")
+        return _finish_whole_turn(
+            conv,
+            agent,
+            s,
+            WholeTurnOutcome(
+                text=raw.get("final_response") if isinstance(raw.get("final_response"), str) else "",
+                interrupted=bool(raw.get("interrupted")),
+                error=raw.get("error") if isinstance(raw.get("error"), str) and raw.get("error") else None,
+                stop_reason=str(raw.get("stop_reason") or ""),
+                missed_steer=missed if isinstance(missed, str) else "",
+                unconfirmed_steer=unconfirmed if isinstance(unconfirmed, str) else "",
+                outcome_unknown=bool(raw.get("outcome_unknown")) or str(raw.get("delivery_state") or "") == "unknown",
+                usage=raw.get("usage") if isinstance(raw.get("usage"), dict) else None,
+                partial_streamed=bool(raw.get("partial_streamed")),
+                projected_messages=tuple(raw["projected_messages"]) if isinstance(raw.get("projected_messages"), (list, tuple)) else (),
+                reasoning=raw.get("reasoning") if isinstance(raw.get("reasoning"), str) else "",
+            ),
+        )
+
+    _wrapped_turn_without_loop._agy_shimmed = True  # type: ignore[attr-defined]
+    conv._turn_without_loop = _wrapped_turn_without_loop
+
+
+def _patch_turn_finalizer(turn_finalizer: Any) -> None:
+    if getattr(turn_finalizer._micro_compact_after_turn, "_agy_shimmed", False):
+        return
+    orig_micro = turn_finalizer._micro_compact_after_turn
+
+    def _wrapped_micro_compact(agent, *args, **kwargs):
+        owned = False
+        with contextlib.suppress(Exception):
+            from agent.turn_runtime_registry import get_native_compactor as _get_nc
+
+            owned = (
+                _get_nc(
+                    getattr(agent, "api_mode", None),
+                    provider=getattr(agent, "provider", None),
+                )
+                is not None
+            )
+        if owned:
+            return None
+        return orig_micro(agent, *args, **kwargs)
+
+    _wrapped_micro_compact._agy_shimmed = True  # type: ignore[attr-defined]
+    turn_finalizer._micro_compact_after_turn = _wrapped_micro_compact
+
+
+# ── 5. Live Usage, Native Context, TPS, and /context Breakdown ───────────────────────────────
+
+
+def _clean_native_view(value: Any) -> dict[str, Any] | None:
+    if not isinstance(value, dict):
+        return None
+    if "used" not in value and "size" not in value:
+        return None
+    coerced: dict[str, Any] = {}
+    for key in ("used", "size"):
+        raw = value.get(key)
+        coerced[key] = raw if isinstance(raw, int) and not isinstance(raw, bool) and raw >= 0 else None
+    updated = value.get("updated_at_ms")
+    if isinstance(updated, int) and not isinstance(updated, bool):
+        coerced["updated_at_ms"] = updated
+    return coerced
+
+
+def _read_db_usage_record(agent: Any, session_id: str | None) -> dict[str, Any] | None:
+    if not session_id or agent is None:
+        return None
+    db = getattr(agent, "_session_db", None)
+    if db is None:
+        return None
+    with contextlib.suppress(Exception):
+        if callable(getattr(db, "get_session_model_config_value", None)):
+            rec = db.get_session_model_config_value(session_id, _NATIVE_USAGE_CONFIG_KEY)
+            return rec if isinstance(rec, dict) else None
+        sessions = getattr(db, "sessions", None)
+        if callable(getattr(sessions, "get_model_config_value", None)):
+            rec = sessions.get_model_config_value(session_id, _NATIVE_USAGE_CONFIG_KEY, None)
+            return rec if isinstance(rec, dict) else None
+    return None
+
+
+def _native_usage_view(agent: Any, session_id: str | None = None) -> dict[str, Any] | None:
+    provider = _canonical_provider(getattr(agent, "provider", None)) if agent is not None else ""
+    if provider != "agy-acp":
+        return None
+    views = getattr(agent, "_agy_acp_native_usage", None)
+    if isinstance(views, dict) and views:
+        rec = None
+        if session_id and session_id in views:
+            rec = views.get(session_id)
+        elif not session_id and len(views) == 1:
+            rec = next(iter(views.values()))
+        if isinstance(rec, dict) and _canonical_provider(rec.get("provider")) == provider:
+            return _clean_native_view(rec)
+    stored = _read_db_usage_record(agent, session_id)
+    if isinstance(stored, dict) and _canonical_provider(stored.get("provider")) == provider:
+        return _clean_native_view(stored)
+    return None
+
+
+def _live_tps_only(agent: Any, session_id: str | None = None) -> float | None:
+    if agent is None:
+        return None
+    live = getattr(agent, "_agy_live_tps", None)
+    if isinstance(live, tuple) and len(live) == 2:
+        live_sid, val = live
+        if not session_id or not live_sid or live_sid == session_id:
+            return _finite(val)
+    return None
+
+
+def _live_or_persisted_tps(agent: Any, session_id: str | None = None) -> float | None:
+    if (v := _live_tps_only(agent, session_id)) is not None:
+        return v
+    if agent is None:
+        return None
+    provider = _canonical_provider(getattr(agent, "provider", None))
+    if provider != "agy-acp":
+        return None
+    views = getattr(agent, "_agy_acp_native_usage", None)
+    if isinstance(views, dict) and views:
+        rec = views.get(session_id) if (session_id and session_id in views) else (
+            next(iter(views.values())) if (not session_id and len(views) == 1) else None
+        )
+        if isinstance(rec, dict) and _canonical_provider(rec.get("provider")) == provider:
+            if (v := _finite(rec.get("avg_tps"))) is not None:
+                return v
+    stored = _read_db_usage_record(agent, session_id)
+    if isinstance(stored, dict) and _canonical_provider(stored.get("provider")) == provider:
+        return _finite(stored.get("avg_tps"))
+    return None
+
+
+def _apply_native_usage_to_dict(target: dict[str, Any], native: dict[str, Any] | None, tps: float | None) -> None:
+    if isinstance(native, dict) and native:
+        target["native_context"] = dict(native)
+        target["context_source"] = "native_acp"
+        target["context_estimated"] = True
+        n_used, n_size = native.get("used"), native.get("size")
+        if isinstance(n_size, int) and n_size > 0:
+            target["context_max"] = n_size
+            if isinstance(n_used, int) and n_used >= 0:
+                clamped = min(n_used, n_size)
+                target["context_used"] = clamped
+                target["context_percent"] = max(0, min(100, round(clamped / n_size * 100)))
+    if tps is not None:
+        target["avg_tps"] = round(float(tps), 1)
+
+
+def _patch_local_viewer_events(lve: Any) -> None:
+    if getattr(lve.wire, "_agy_shimmed", False):
+        return
+    if "_live_usage_callback" not in lve._TURN_ATTRS:
+        lve._TURN_ATTRS = (*lve._TURN_ATTRS, "_live_usage_callback")
+    orig_wire = lve.wire
+
+    def _wrapped_wire(turn, agent) -> dict:
+        saved = orig_wire(turn, agent)
+        last_live = [0.0]
+
+        def _live_usage(_sid: str = "") -> None:
+            now = time.monotonic()
+            if now - last_live[0] < 0.15:
+                return
+            last_live[0] = now
+            from gateway.session_usage import publish_usage
+
+            publish_usage(turn, agent, record=False)
+
+        agent._live_usage_callback = _live_usage
+        return saved
+
+    _wrapped_wire._agy_shimmed = True  # type: ignore[attr-defined]
+    lve.wire = _wrapped_wire
+    with contextlib.suppress(Exception):
+        from . import acp_client
+
+        acp_client.schedule_prewarm()
+
+
+def _patch_session_usage(su: Any) -> None:
+    if getattr(su.usage_stats, "_agy_shimmed", False):
+        return
+    orig_usage_stats = su.usage_stats
+    orig_tui_usage = su.tui_usage
+    orig_snapshot_usage = su.snapshot_usage
+
+    def _wrapped_usage_stats(agent, *args, **kwargs) -> dict:
+        sid = kwargs.pop("session_id", None) or (args[0] if args else None) or getattr(agent, "session_id", None)
+        stats = orig_usage_stats(agent)
+        native = _native_usage_view(agent, sid)
+        if isinstance(native, dict) and native:
+            stats["native_context"] = dict(native)
+            stats["context_source"] = "native_acp"
+            n_used, n_size = native.get("used"), native.get("size")
+            if isinstance(n_used, int) and n_used >= 0:
+                stats["last_prompt_tokens"] = n_used
+                stats["context_tokens"] = min(n_used, n_size) if isinstance(n_size, int) and n_size > 0 else n_used
+            if isinstance(n_size, int) and n_size > 0:
+                stats["context_length"] = n_size
+        if (live_tps := _live_tps_only(agent, sid)) is not None:
+            stats["tokens_per_s"] = live_tps
+        elif stats.get("tokens_per_s") is None:
+            persisted_tps = _live_or_persisted_tps(agent, sid)
+            if persisted_tps is not None:
+                stats["tokens_per_s"] = persisted_tps
+        return stats
+
+    def _wrapped_tui_usage(stats: dict) -> dict:
+        usage = orig_tui_usage(stats)
+        native = stats.get("native_context") if isinstance(stats, dict) else None
+        if isinstance(native, dict) and native:
+            _apply_native_usage_to_dict(usage, native, None)
+        return usage
+
+    def _wrapped_snapshot_usage(authority, ref, agent) -> dict | None:
+        has_live_calls = agent is not None and bool(getattr(agent, "session_api_calls", 0))
+        if has_live_calls and _is_agy_provider(getattr(agent, "provider", None)):
+            stats = _wrapped_usage_stats(agent, session_id=getattr(ref, "session_id", None))
+            with contextlib.suppress(Exception):
+                stats["compression_count"] = su.carried_compression_count(
+                    authority.sessions.get(ref.session_id), agent
+                )
+            return _wrapped_tui_usage(stats)
+        res = orig_snapshot_usage(authority, ref, agent)
+        # Cold resume of an AGY session (no live calls since restart): overlay persisted
+        # agy_acp_usage (`used`/`size` + `avg_tps`) onto the stored SQLite stats (preserving `cache_hit_pct`).
+        if isinstance(res, dict) and not has_live_calls:
+            with contextlib.suppress(Exception):
+                from gateway.session_persistence import authority_persistence
+
+                store = authority_persistence(authority)
+                raw_u = None
+                if callable(getattr(store.sessions, "get_model_config_value", None)):
+                    raw_u = store.sessions.get_model_config_value(ref.session_id, _NATIVE_USAGE_CONFIG_KEY, None)
+                if not isinstance(raw_u, dict):
+                    row = store.sessions.get(ref.session_id)
+                    mc = (getattr(row, "model_config", None) or {}) if row is not None else {}
+                    if isinstance(mc, str):
+                        mc = json.loads(mc)
+                    raw_u = mc.get(_NATIVE_USAGE_CONFIG_KEY) if isinstance(mc, dict) else None
+                if isinstance(raw_u, dict) and _is_agy_provider(raw_u.get("provider")):
+                    _apply_native_usage_to_dict(res, _clean_native_view(raw_u), _finite(raw_u.get("avg_tps")))
+        return res
+
+    _wrapped_usage_stats._agy_shimmed = True  # type: ignore[attr-defined]
+    su.usage_stats = _wrapped_usage_stats
+    su.tui_usage = _wrapped_tui_usage
+    su.snapshot_usage = _wrapped_snapshot_usage
+
+
+def _patch_session_controls(sc: Any) -> None:
+    conn_cls = getattr(sc, "AuthorityConnection", None)
+    orig_resume = getattr(conn_cls, "resume", None) if conn_cls is not None else None
+    if conn_cls is None or not callable(orig_resume) or getattr(orig_resume, "_agy_shimmed", False):
+        return
+
+    async def _wrapped_resume(self, ref, params):
+        res = await orig_resume(self, ref, params)
+        if isinstance(res, dict) and "usage" not in res:
+            info = res.get("info")
+            usage = info.get("usage") if isinstance(info, dict) else None
+            if isinstance(usage, dict) and usage:
+                # Mirror `info.usage` onto top-level `usage` so Desktop's synthetic
+                # `session.info` event (CanonicalDesktopProtocol.snapshotResult) populates
+                # `state.usage` even when a session resumes inside a secondary/split tile.
+                res["usage"] = usage
+        return res
+
+    _wrapped_resume._agy_shimmed = True  # type: ignore[attr-defined]
+    conn_cls.resume = _wrapped_resume
+
+
+def _patch_session_tui_reads(str_mod: Any) -> None:
+    if not getattr(str_mod.context_breakdown, "_agy_shimmed", False):
+        orig_cb = str_mod.context_breakdown
+
+        async def _wrapped_context_breakdown(connection, ref, params) -> dict:
+            with contextlib.suppress(Exception):
+                from gateway.session_persistence import authority_persistence
+                from . import native_usage
+
+                authority = connection.authority
+                agent = authority.agent(ref) if hasattr(authority, "agent") else None
+                store = authority_persistence(authority)
+                row = store.sessions.get(ref.session_id)
+                mc = (getattr(row, "model_config", None) or {}) if row is not None else {}
+                provider = (
+                    getattr(agent, "provider", None)
+                    or (mc.get("provider") if isinstance(mc, dict) else None)
+                    or ((mc.get(_STATE_CONFIG_KEY) or {}).get("provider") if isinstance(mc, dict) else None)
+                )
+                if _is_agy_provider(provider):
+                    state_val = mc.get(_STATE_CONFIG_KEY) if isinstance(mc, dict) else None
+                    usage_val = _native_usage_view(agent, ref.session_id) or (
+                        _clean_native_view(mc.get(_NATIVE_USAGE_CONFIG_KEY)) if isinstance(mc, dict) else None
+                    )
+                    agy_sid = state_val.get("session_id") if isinstance(state_val, dict) else None
+                    used = usage_val.get("used") if isinstance(usage_val, dict) else None
+                    size = usage_val.get("size") if isinstance(usage_val, dict) else None
+                    model = (getattr(agent, "model", "") if agent is not None else "") or (getattr(row, "model", "") if row else "")
+                    payload = await asyncio.to_thread(
+                        native_usage.build_agy_context_breakdown,
+                        agy_sid, used=used, size=size, model=model,
+                    )
+                    if isinstance(payload, dict):
+                        return payload
+            return await orig_cb(connection, ref, params)
+
+        _wrapped_context_breakdown._agy_shimmed = True  # type: ignore[attr-defined]
+        str_mod.context_breakdown = _wrapped_context_breakdown
+
+    ops = sys.modules.get("gateway.session_tui_ops")
+    if ops is not None and hasattr(ops, "context_breakdown"):
+        ops.context_breakdown = str_mod.context_breakdown
+
+
+def _patch_session_tui_ops(ops: Any) -> None:
+    str_mod = sys.modules.get("gateway.session_tui_reads")
+    if str_mod is not None and callable(getattr(str_mod, "context_breakdown", None)):
+        _patch_session_tui_reads(str_mod)
+        if hasattr(ops, "context_breakdown"):
+            ops.context_breakdown = str_mod.context_breakdown
+
+
+def _patch_session_config(sc: Any) -> None:
+    if getattr(sc.model_options, "_agy_shimmed", False):
+        return
+    orig_model_options = sc.model_options
+
+    async def _wrapped_model_options(connection, ref, params):
+        ctx: dict[str, Any] | None = None
+        sid = str(getattr(ref, "session_id", "") or "").strip()
+        if sid:
+            agent = None
+            state: dict[str, Any] | None = None
+            with contextlib.suppress(Exception):
+                agent = connection.authority.agent(ref)
+            with contextlib.suppress(Exception):
+                from gateway.session_persistence import authority_persistence
+
+                row = authority_persistence(connection.authority).sessions.get(sid)
+                mc = getattr(row, "model_config", None) if row is not None else None
+                state = dict(mc) if isinstance(mc, dict) else {}
+            ctx = {"agent": agent, "session_id": sid}
+            if state is not None:
+                ctx["state"] = state
+        tok = _PICKER_SESSION_CTX.set(ctx)
+        try:
+            return await orig_model_options(connection, ref, params)
+        finally:
+            _PICKER_SESSION_CTX.reset(tok)
+
+    _wrapped_model_options._agy_shimmed = True  # type: ignore[attr-defined]
+    sc.model_options = _wrapped_model_options
+
+
+# ── 6. Native /compress Routing ───────────────────────────────────────────────────────────────
+
+
+def _patch_compress(smc: Any) -> None:
+    if hasattr(smc, "execute_native_compress"):
+        orig_exec = getattr(smc, "execute_native_compress", None)
+        if callable(orig_exec) and not getattr(orig_exec, "_agy_shimmed", False):
+            async def _wrapped_execute_native_compress(authority, live, fields, prepared, commit_lock):
+                result = await orig_exec(authority, live, fields, prepared, commit_lock)
+                if isinstance(result, dict):
+                    sid = str((fields or {}).get("session_id") or result.get("session_id") or "")
+                    if "message_count" not in result or result.get("message_count") is None:
+                        msg_count = 0
+                        with contextlib.suppress(Exception):
+                            from gateway.session_persistence import authority_persistence
+
+                            store = authority_persistence(authority)
+                            row = store.sessions.get(sid) if sid else None
+                            msg_count = int(getattr(row, "message_count", 0) or 0)
+                        result = {**result, "message_count": msg_count}
+                    if result.get("status") == "compacted" and sid and live is not None:
+                        with contextlib.suppress(Exception):
+                            from gateway.session_usage import snapshot_usage
+
+                            cached_agent = getattr(authority.runner, "_cached_agent_for", None)
+                            resident = cached_agent(live.route) if callable(cached_agent) else None
+                            ref = types.SimpleNamespace(session_id=sid)
+                            snap = snapshot_usage(authority, ref, resident)
+                            if isinstance(snap, dict):
+                                live.event_stream.publish(sid, {"usage": snap}, event_type="session.usage")
+                return result
+
+            _wrapped_execute_native_compress._agy_shimmed = True  # type: ignore[attr-defined]
+            smc.execute_native_compress = _wrapped_execute_native_compress
+        return
+    if getattr(smc.prepare_compress, "_agy_shimmed", False):
+        return
+    orig_prepare = smc.prepare_compress
+
+    async def _wrapped_prepare_compress(authority, live, payload, prepared):
+        from gateway.session_persistence import authority_persistence
+        from gateway.session_policy import policy_scope, restore_policy
+
+        snapshot = prepared["snapshot"]
+        policy = restore_policy(snapshot["receipt"]["policy"])
+        model, runtime = authority.runner._resolve_session_agent_runtime(
+            source=live.source, session_key=live.route
+        )
+        from agent.turn_runtime_registry import get_native_compactor as _get_nc
+
+        api_mode = str(runtime.get("api_mode") or "")
+        provider = str(runtime.get("provider") or "")
+        compactor = _get_nc(api_mode, provider=provider)
+        if compactor is None and _is_agy_provider(provider):
+            from . import native_compact
+
+            compactor = native_compact.compact
+        if compactor is None:
+            return await orig_prepare(authority, live, payload, prepared)
+
+        request = smc.compress_request(payload)
+        store = authority_persistence(authority)
+        cached_agent = getattr(authority.runner, "_cached_agent_for", None)
+        resident = cached_agent(live.route) if callable(cached_agent) else None
+        owner = resident if resident is not None else types.SimpleNamespace(
+            _session_db=store,
+            session_id=snapshot["target"],
+            session_cwd="",
+            platform=smc._platform(live.source),
+            provider="agy-acp",
+            model=model,
+            _interrupt_requested=False,
+        )
+
+        def _run_compact():
+            with policy_scope(policy, authority=authority):
+                return compactor(owner, snapshot["target"], request)
+
+        outcome = await asyncio.to_thread(_run_compact)
+        status = str((outcome or {}).get("status") or "skipped")
+        summary = str((outcome or {}).get("text") or "Compacted.")
+        if status == "compacted":
+            with contextlib.suppress(Exception):
+                from gateway.session_usage import note_compression, snapshot_usage
+
+                ref = types.SimpleNamespace(session_id=snapshot["target"])
+                note_compression(authority, ref, live)
+                snap = snapshot_usage(authority, ref, resident)
+                if isinstance(snap, dict):
+                    snap["compressions"] = getattr(live, "compression_count", 0) or 0
+                    live.event_stream.publish(snapshot["target"], {"usage": snap}, event_type="session.usage")
+        msg_count = 0
+        with contextlib.suppress(Exception):
+            row = store.sessions.get(snapshot["target"])
+            msg_count = int(getattr(row, "message_count", 0) or 0)
+        lines = [ln for ln in summary.splitlines() if ln.strip()] or [summary]
+        return {
+            "status": "preview",
+            "lines": lines,
+            "summary": summary,
+            "native_status": status,
+            "message_count": msg_count,
+        }
+
+    _wrapped_prepare_compress._agy_shimmed = True  # type: ignore[attr-defined]
+    smc.prepare_compress = _wrapped_prepare_compress
+
+
+# ── 6b. Session Delete Sync (Ledger Snapshot + Safe AGY Local Cleanup) ───────────────────────
+
+
+def _read_agy_sessions_map(profile_dir: Path) -> dict[str, dict[str, Any]]:
+    """Read ``{hermes_sid: record}`` for all AGY-bound rows currently in ``<profile_dir>/state.db``."""
+    db_path = Path(profile_dir) / "state.db"
+    if not db_path.is_file():
+        return {}
+    out: dict[str, dict[str, Any]] = {}
+    try:
+        import sqlite3
+
+        conn = sqlite3.connect(f"{db_path.resolve().as_uri()}?mode=ro", uri=True, timeout=2.0)
+        try:
+            rows = conn.execute(
+                """
+                SELECT id, model, model_config,
+                       COALESCE(api_call_count, 0),
+                       COALESCE(input_tokens, 0),
+                       COALESCE(cache_read_tokens, 0),
+                       COALESCE(cache_write_tokens, 0),
+                       COALESCE(output_tokens, 0),
+                       started_at, ended_at, last_activity_at
+                FROM sessions
+                WHERE model_config LIKE '%agy_acp_session%'
+                """
+            ).fetchall()
+        finally:
+            conn.close()
+    except Exception:
+        return {}
+
+    for row in rows:
+        sid, model, raw_cfg, api_calls, s_in, s_cr, s_cw, s_out, started_at, ended_at, last_act = row
+        if not sid or not raw_cfg:
+            continue
+        try:
+            cfg = json.loads(raw_cfg) if isinstance(raw_cfg, (str, bytes, bytearray)) else raw_cfg
+        except Exception:
+            continue
+        if not isinstance(cfg, dict):
+            continue
+        state = cfg.get("agy_acp_session")
+        if not isinstance(state, dict) or state.get("provider") != "agy-acp":
+            continue
+        agy_sid = str(state.get("session_id") or "").strip()
+        if not agy_sid:
+            continue
+        acct = str(state.get("account_id") or "system").strip() or "system"
+        out[str(sid)] = {
+            "hermes_sid": str(sid),
+            "account_id": acct,
+            "agy_sid": agy_sid,
+            "model": str(model or ""),
+            "api_calls": int(api_calls or 0),
+            "input_tokens": int(s_in or 0),
+            "cache_read_tokens": int(s_cr or 0),
+            "cache_write_tokens": int(s_cw or 0),
+            "output_tokens": int(s_out or 0),
+            "ts_s": last_act or ended_at or started_at,
+        }
+    return out
+
+
+def _finalize_deleted_agy_sessions(
+    profile_dir: Any,
+    pre_map: dict[str, dict[str, Any]],
+    removed_ids: Any,
+) -> None:
+    """Persist deleted sessions' usage into the ledger FIRST, then clean unreferenced AGY files."""
+    if not profile_dir or not pre_map or not removed_ids:
+        return
+    matched = [pre_map[str(sid)] for sid in removed_ids if str(sid) in pre_map]
+    if not matched:
+        return
+    try:
+        from . import account_usage
+
+        pdir = Path(profile_dir).resolve()
+        # 1. Always snapshot usage into agy-usage-ledger.json BEFORE removing any transcript/DB!
+        account_usage.snapshot_sessions_before_delete(pdir, matched, mark_deleted=True)
+
+        # 2. Check surviving Hermes sessions so a shared/branched AGY handle is never deleted early.
+        post_map = _read_agy_sessions_map(pdir)
+        surviving_refs = {(r["account_id"], r["agy_sid"]) for r in post_map.values()}
+
+        # 3. Clean up local AGY conversation DB + brain dir for each now-unreferenced AGY handle.
+        seen_targets: set[tuple[str, str]] = set()
+        for rec in matched:
+            key = (rec["account_id"], rec["agy_sid"])
+            if key in surviving_refs or key in seen_targets:
+                continue
+            seen_targets.add(key)
+            cleaned = account_usage.cleanup_agy_session_files(pdir, rec["account_id"], rec["agy_sid"])
+            if cleaned.get("removed_files") or cleaned.get("removed_brain"):
+                logger.info(
+                    "agy delete sync: cleaned account=%s agy_sid=%s files=%d brain=%s",
+                    rec["account_id"],
+                    rec["agy_sid"][:12],
+                    len(cleaned.get("removed_files") or ()),
+                    bool(cleaned.get("removed_brain")),
+                )
+    except Exception:
+        logger.debug("agy delete sync failed (non-fatal)", exc_info=True)
+
+
+def _profile_dir_of_repo(repo: Any) -> Optional[Path]:
+    with contextlib.suppress(Exception):
+        store = getattr(repo, "_store", None)
+        pdir = getattr(getattr(store, "scope", None), "profile_dir", None)
+        if pdir:
+            return Path(pdir)
+        holder = store.holder() if store is not None and callable(getattr(store, "holder", None)) else None
+        db_path = getattr(holder, "db_path", None)
+        if db_path:
+            return Path(db_path).resolve().parent
+    return None
+
+
+def _patch_sqlite_sessions(mod: Any) -> None:
+    cls = getattr(mod, "SQLiteSessionRepository", None) or getattr(mod, "SqliteSessionRepository", None)
+    if cls is None or getattr(cls, "_agy_delete_shimmed", False):
+        return
+
+    def _wrap_tuple_delete(orig):
+        def _wrapped(self, *args, **kwargs):
+            pdir = _profile_dir_of_repo(self)
+            pre_map = _read_agy_sessions_map(pdir) if pdir is not None else {}
+            removed = orig(self, *args, **kwargs)
+            if pre_map and removed:
+                _finalize_deleted_agy_sessions(pdir, pre_map, removed)
+            return removed
+
+        _wrapped._agy_shimmed = True  # type: ignore[attr-defined]
+        return _wrapped
+
+    for name in ("delete", "delete_if_empty", "delete_empty"):
+        fn = getattr(cls, name, None)
+        if callable(fn) and not getattr(fn, "_agy_shimmed", False):
+            setattr(cls, name, _wrap_tuple_delete(fn))
+
+    orig_many = getattr(cls, "delete_many", None)
+    if callable(orig_many) and not getattr(orig_many, "_agy_shimmed", False):
+        def _wrapped_delete_many(self, *args, **kwargs):
+            pdir = _profile_dir_of_repo(self)
+            pre_map = _read_agy_sessions_map(pdir) if pdir is not None else {}
+            outcome = orig_many(self, *args, **kwargs)
+            removed = getattr(outcome, "removed_ids", None)
+            if pre_map and removed:
+                _finalize_deleted_agy_sessions(pdir, pre_map, removed)
+            return outcome
+
+        _wrapped_delete_many._agy_shimmed = True  # type: ignore[attr-defined]
+        cls.delete_many = _wrapped_delete_many
+
+    cls._agy_delete_shimmed = True  # type: ignore[attr-defined]
+
+
+def _patch_authority_mutation(mod: Any) -> None:
+    orig_mutate = getattr(mod, "mutate_runtime_session", None)
+    if not callable(orig_mutate) or getattr(orig_mutate, "_agy_shimmed", False):
+        return
+
+    def _wrapped_mutate(holder, *args, **kwargs):
+        operation = kwargs.get("operation")
+        prepare_only = bool(kwargs.get("prepare_only", False))
+        pdir = None
+        pre_map: dict[str, dict[str, Any]] = {}
+        if operation == "delete" and not prepare_only:
+            with contextlib.suppress(Exception):
+                db_path = getattr(holder, "db_path", None)
+                if db_path:
+                    pdir = Path(db_path).resolve().parent
+                    pre_map = _read_agy_sessions_map(pdir)
+        out = orig_mutate(holder, *args, **kwargs)
+        if pre_map and pdir is not None and isinstance(out, tuple) and len(out) >= 3:
+            _result, gone, replayed = out[0], out[1], out[2]
+            if not replayed and gone is not None and getattr(gone, "reason", None) == "delete":
+                removed = getattr(gone, "session_ids", None)
+                if removed:
+                    _finalize_deleted_agy_sessions(pdir, pre_map, removed)
+        return out
+
+    _wrapped_mutate._agy_shimmed = True  # type: ignore[attr-defined]
+    mod.mutate_runtime_session = _wrapped_mutate
+    # Also update any already-imported caller that bound `from ._mutation import mutate_runtime_session`.
+    with contextlib.suppress(Exception):
+        for mname in ("persistence.sqlite.authority.runtime", "persistence.sqlite.authority"):
+            m = sys.modules.get(mname)
+            if m is not None and getattr(m, "mutate_runtime_session", None) is orig_mutate:
+                m.mutate_runtime_session = _wrapped_mutate
+
+
+def _reset_agy_session_on_rewind_conn(conn: Any, session_id: str) -> Optional[tuple[str, str]]:
+    """Inside an active SQLite write transaction, detach any bound AGY handle & handoff watermark
+    so the next turn opens a fresh AGY session seeded from the rewound/truncated Hermes transcript."""
+    if not session_id:
+        return None
+    row = conn.execute("SELECT model_config FROM sessions WHERE id = ?", (session_id,)).fetchone()
+    if row is None:
+        return None
+    raw_mc = row[0]
+    if not raw_mc or ("agy_acp_session" not in str(raw_mc) and "agy_acp_context" not in str(raw_mc)):
+        return None
+    try:
+        mc = json.loads(raw_mc) if isinstance(raw_mc, str) else dict(raw_mc)
+    except Exception:
+        return None
+    if not isinstance(mc, dict):
+        return None
+    agy_state = mc.get("agy_acp_session") if isinstance(mc.get("agy_acp_session"), dict) else {}
+    old_agy_sid = str(agy_state.get("session_id") or "").strip()
+    old_account = str(agy_state.get("account_id") or "system").strip() or "system"
+    changed = False
+    for key in ("agy_acp_session", "agy_acp_context", _NATIVE_USAGE_CONFIG_KEY, "agy_acp_native_usage"):
+        if key in mc:
+            mc.pop(key, None)
+            changed = True
+    if not changed:
+        return None
+    conn.execute(
+        "UPDATE sessions SET model_config = ? WHERE id = ?",
+        (json.dumps(mc, ensure_ascii=False), session_id),
+    )
+    return old_account, old_agy_sid
+
+
+def _clear_agy_rewind_caches(
+    session_id: str,
+    old_account: str,
+    old_agy_sid: str,
+    *,
+    profile_dir: Optional[Path] = None,
+) -> None:
+    """Clear in-process AGY session/watermark caches and evict any pooled CLI holding the old turn."""
+    with contextlib.suppress(Exception):
+        from . import adapter as _adp
+        _adp._memory.pop(_adp._memory_key(session_id), None)
+    with contextlib.suppress(Exception):
+        from . import host_context as _hc
+        _hc._memory.pop(_hc._memory_key(session_id), None)
+    with contextlib.suppress(Exception):
+        from . import native_usage as _nu
+        with _nu._lock:
+            for mk in [k for k in _nu._memory if isinstance(k, tuple) and len(k) == 2 and k[1] == session_id]:
+                _nu._memory.pop(mk, None)
+    if old_agy_sid:
+        if profile_dir is not None:
+            with contextlib.suppress(Exception):
+                from . import account_usage
+                account_usage.snapshot_sessions_before_delete(
+                    profile_dir.resolve(),
+                    [{"account_id": old_account, "agy_sid": old_agy_sid}],
+                    mark_deleted=False,
+                )
+        with contextlib.suppress(Exception):
+            from . import acp_client
+            acp_client.evict_pooled_session(old_agy_sid)
+        logger.info(
+            "agy rewind sync: detached agy_sid=%s from session=%s",
+            old_agy_sid[:12],
+            session_id[:24],
+        )
+
+
+def _profile_dir_of_holder(holder: Any) -> Optional[Path]:
+    with contextlib.suppress(Exception):
+        db_path = getattr(holder, "db_path", None)
+        if db_path:
+            return Path(db_path).resolve().parent
+    return None
+
+
+def _patch_rewind_transcript(mod: Any) -> None:
+    orig_rewind = getattr(mod, "rewind_in_transaction", None)
+    if not callable(orig_rewind) or getattr(orig_rewind, "_agy_shimmed", False):
+        return
+
+    def _wrapped_rewind(holder, conn, session_id, target_message_id, *args, **kwargs):
+        out = orig_rewind(holder, conn, session_id, target_message_id, *args, **kwargs)
+        detached = None
+        with contextlib.suppress(Exception):
+            ids = out[1] if isinstance(out, tuple) and len(out) >= 2 else None
+            repl_id = out[3] if isinstance(out, tuple) and len(out) >= 4 else None
+            if ids or repl_id is not None:
+                detached = _reset_agy_session_on_rewind_conn(conn, str(session_id or ""))
+        if detached is not None:
+            _clear_agy_rewind_caches(
+                str(session_id or ""),
+                detached[0],
+                detached[1],
+                profile_dir=_profile_dir_of_holder(holder),
+            )
+        return out
+
+    _wrapped_rewind._agy_shimmed = True  # type: ignore[attr-defined]
+    mod.rewind_in_transaction = _wrapped_rewind
+    with contextlib.suppress(Exception):
+        for mname in (
+            "persistence.sqlite.authority._mutation",
+            "persistence.sqlite.authority._admission_owner",
+            "persistence.sqlite.conversation._store.messages",
+            "persistence.sqlite.conversation._store.rewind",
+        ):
+            m = sys.modules.get(mname)
+            if m is not None and getattr(m, "rewind_in_transaction", None) is orig_rewind:
+                m.rewind_in_transaction = _wrapped_rewind
+
+
+def _patch_replace_messages(mod: Any) -> None:
+    orig_replace = getattr(mod, "replace_messages_in_transaction", None)
+    if not callable(orig_replace) or getattr(orig_replace, "_agy_shimmed", False):
+        return
+
+    def _wrapped_replace(holder, conn, session_id, messages, *args, **kwargs):
+        out = orig_replace(holder, conn, session_id, messages, *args, **kwargs)
+        detached = None
+        with contextlib.suppress(Exception):
+            detached = _reset_agy_session_on_rewind_conn(conn, str(session_id or ""))
+        if detached is not None:
+            _clear_agy_rewind_caches(
+                str(session_id or ""),
+                detached[0],
+                detached[1],
+                profile_dir=_profile_dir_of_holder(holder),
+            )
+        return out
+
+    _wrapped_replace._agy_shimmed = True  # type: ignore[attr-defined]
+    mod.replace_messages_in_transaction = _wrapped_replace
+    with contextlib.suppress(Exception):
+        for mname in ("persistence.sqlite.authority._admission_owner",):
+            m = sys.modules.get(mname)
+            if m is not None and getattr(m, "replace_messages_in_transaction", None) is orig_replace:
+                m.replace_messages_in_transaction = _wrapped_replace
+
+
+def install_session_delete_hooks() -> None:
+    """Ensure session-delete and rewind hooks are active even in dashboard-only processes."""
+    install()
+    for fullname in (
+        "persistence.sqlite.conversation.sessions",
+        "persistence.sqlite.authority._mutation",
+        "persistence.sqlite.conversation._store.mutation_transcript",
+        "persistence.sqlite.conversation._store.messages",
+    ):
+        mod = sys.modules.get(fullname)
+        if mod is not None:
+            _apply_target_hook(fullname, mod)
+
+
+# ── 7. TUI Gateway Hooks (model.options session_ctx + _get_usage) ────────────────────────────
+
+
+def _patch_tui_gateway(srv: Any) -> None:
+    methods = getattr(srv, "_methods", None)
+    if isinstance(methods, dict) and "model.options" in methods:
+        orig_mo = methods["model.options"]
+        if not getattr(orig_mo, "_agy_shimmed", False):
+            def _wrapped_model_options(rid, params: dict):
+                sid = str((params or {}).get("session_id") or "").strip()
+                agent = None
+                with contextlib.suppress(Exception):
+                    sa = getattr(srv, "_session_agent", None)
+                    if callable(sa):
+                        agent = sa(params)
+                ctx = {"agent": agent, "session_id": sid} if (sid or agent is not None) else None
+                tok = _PICKER_SESSION_CTX.set(ctx)
+                try:
+                    return orig_mo(rid, params)
+                finally:
+                    _PICKER_SESSION_CTX.reset(tok)
+
+            _wrapped_model_options._agy_shimmed = True  # type: ignore[attr-defined]
+            methods["model.options"] = _wrapped_model_options
+
+    orig_get_usage = getattr(srv, "_get_usage", None)
+    if callable(orig_get_usage) and not getattr(orig_get_usage, "_agy_shimmed", False):
+        def _wrapped_get_usage(agent) -> dict:
+            usage = orig_get_usage(agent)
+            if isinstance(usage, dict) and agent is not None and _is_agy_provider(getattr(agent, "provider", None)):
+                sid = getattr(agent, "session_id", None)
+                _apply_native_usage_to_dict(
+                    usage,
+                    _native_usage_view(agent, sid),
+                    _live_or_persisted_tps(agent, sid),
+                )
+            return usage
+
+        _wrapped_get_usage._agy_shimmed = True  # type: ignore[attr-defined]
+        srv._get_usage = _wrapped_get_usage
+
+
+# ── 8. Post-Import Hook Registry (Zero Circular Imports) ─────────────────────────────────────
+
+
+_TARGET_SPECS: dict[str, tuple[tuple[str, ...], Callable[[Any], None]]] = {
+    "agent.transports": (("register_transport", "registered_api_modes"), _patch_transports),
+    "hermes_cli.runtime_provider_backends": (("_resolve_external_process_runtime",), _patch_runtime_provider_backends),
+    "hermes_cli.runtime_provider": (("_resolve_external_process_runtime",), _patch_runtime_provider),
+    "agent.agent_init": (("_build_client",), _patch_agent_init),
+    "hermes_cli.inventory": (
+        ("_external_process_signed_in", "build_models_payload", "_apply_usage", "_apply_capabilities"),
+        _patch_inventory,
+    ),
+    "hermes_cli.models_validate": (("validate_requested_model",), _patch_models_validate),
+    "agent.conversation_loop": (("_turn_without_loop",), _patch_conversation_loop),
+    "agent.turn_finalizer": (("_micro_compact_after_turn",), _patch_turn_finalizer),
+    "gateway.local_viewer_events": (("wire", "_TURN_ATTRS"), _patch_local_viewer_events),
+    "gateway.session_usage": (("usage_stats", "tui_usage", "snapshot_usage"), _patch_session_usage),
+    "gateway.session_controls": (("AuthorityConnection",), _patch_session_controls),
+    "gateway.session_tui_reads": (("context_breakdown",), _patch_session_tui_reads),
+    "gateway.session_tui_ops": (("context_breakdown",), _patch_session_tui_ops),
+    "gateway.session_config": (("model_options",), _patch_session_config),
+    "gateway.session_mutation_compress": (("prepare_compress",), _patch_compress),
+    "persistence.sqlite.conversation.sessions": (("SQLiteSessionRepository",), _patch_sqlite_sessions),
+    "persistence.sqlite.authority._mutation": (("mutate_runtime_session",), _patch_authority_mutation),
+    "persistence.sqlite.conversation._store.mutation_transcript": (("rewind_in_transaction",), _patch_rewind_transcript),
+    "persistence.sqlite.conversation._store.messages": (("replace_messages_in_transaction",), _patch_replace_messages),
+    "tui_gateway.server": (("_methods",), _patch_tui_gateway),
+}
+
+
+def _target_ready(mod: Any, required_attrs: tuple[str, ...]) -> bool:
+    return all(hasattr(mod, attr) for attr in required_attrs)
+
+
+def _apply_target_hook(fullname: str, mod: Any) -> bool:
+    spec = _TARGET_SPECS.get(fullname)
+    if spec is None:
+        return False
+    required_attrs, hook = spec
+    with _LOCK:
+        if fullname in _PATCHED_MODULES:
+            return True
+        if not _target_ready(mod, required_attrs):
+            return False
+        try:
+            hook(mod)
+            _PATCHED_MODULES.add(fullname)
+            return True
+        except Exception as exc:
+            logger.warning("agy host_shim: %s patch failed: %s", fullname, exc)
+            return False
+
+
+def flush() -> None:
+    """Patch any target module that is already loaded and initialized in ``sys.modules``."""
+    if len(_PATCHED_MODULES) >= len(_TARGET_SPECS):
+        return
+    for fullname in _TARGET_SPECS:
+        if fullname in _PATCHED_MODULES:
+            continue
+        mod = sys.modules.get(fullname)
+        if mod is not None:
+            _apply_target_hook(fullname, mod)
+
+
+class _PostImportLoader:
+    """Thin loader wrapper that applies a target patch right after ``exec_module`` completes."""
+
+    def __init__(self, loader: Any, fullname: str) -> None:
+        self._loader = loader
+        self._fullname = fullname
+
+    def create_module(self, spec: Any) -> Any:
+        if hasattr(self._loader, "create_module"):
+            return self._loader.create_module(spec)
+        return None
+
+    def exec_module(self, module: Any) -> None:
+        self._loader.exec_module(module)
+        _apply_target_hook(self._fullname, module)
+        flush()
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._loader, name)
+
+
+class _AgyPostImportFinder:
+    """MetaPathFinder that hooks target Hermes modules right after import without eager imports."""
+
+    _agy_post_import_finder = True
+
+    def __init__(self) -> None:
+        self._local = threading.local()
+
+    def find_spec(self, fullname: str, path: Any, target: Any = None) -> Any:
+        if fullname not in _TARGET_SPECS or fullname in _PATCHED_MODULES:
+            return None
+        active: set[str] | None = getattr(self._local, "active", None)
+        if active is None:
+            active = set()
+            self._local.active = active
+        if fullname in active:
+            return None
+        active.add(fullname)
+        try:
+            for finder in list(sys.meta_path):
+                if finder is self or getattr(finder, "_agy_post_import_finder", False):
+                    continue
+                find_spec = getattr(finder, "find_spec", None)
+                if not callable(find_spec):
+                    continue
+                spec = find_spec(fullname, path, target)
+                if spec is not None:
+                    if spec.loader is not None and hasattr(spec.loader, "exec_module"):
+                        spec.loader = _PostImportLoader(spec.loader, fullname)
+                    return spec
+            return None
+        finally:
+            active.discard(fullname)
+
+
+# ── Entry Point ───────────────────────────────────────────────────────────────────────────────
+
+
+def install() -> bool:
+    """Install zero-host-patch runtime shims without eagerly importing host modules."""
+    with _LOCK:
+        shimmed = _ensure_registry_module()
+        if not any(getattr(f, "_agy_post_import_finder", False) for f in sys.meta_path):
+            sys.meta_path.insert(0, _AgyPostImportFinder())
+        flush()
+        logger.debug(
+            "agy host_shim installed: patched=%s synthetic_registry=%s",
+            sorted(_PATCHED_MODULES),
+            shimmed,
+        )
+        return True

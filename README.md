@@ -1,0 +1,221 @@
+# Antigravity ACP Provider for Hermes Agent (`agy-acp-spike`)
+
+> **零宿主补丁（Zero-Host-Patch）** 将 Google Antigravity CLI (`agy acp`) 接入原生上游 [Hermes Agent](https://github.com/NousResearch/hermes-agent) 的完整全轮次（Whole-Turn）模型插件。
+
+通过 Python `MetaPathFinder` 运行时无侵入挂载，无需修改 `hermes-agent` 任何一行源码，即可在 **Hermes Desktop / CLI / Gateway** 中获得原生级 Antigravity 体验：多账号沙箱隔离、实时额度与 5 分钟 KV 缓存热窗状态栏、递归子代理费用/缓存节省统计、ACP/Hermes 双子代理引擎、原生 `/compress` 与回滚同步、实时流式渲染与可选思维链翻译。
+
+---
+
+## 核心亮点一览
+
+| 维度 | 核心能力 |
+| :--- | :--- |
+| **零宿主补丁接入** | 通过 `host_shim.py` (`MetaPathFinder` + post-import loader) 动态挂接 20 个 Hermes 运行时模块，不修改 `hermes-agent` 工作树，上游 `git pull` 升级无冲突 |
+| **多账号 macOS 沙箱隔离** | 每个托管账号独占 `0700` 目录与默认拒绝的 `sandbox-exec`（Seatbelt）沙箱，`HOME`/`CFFIXED_USER_HOME`/`TMPDIR` 完全隔离，阻断宿主 `~/.gemini` / `~/.hermes` / Keychain 跨账号串号；支持 `managed-only` 强制隔离模式 |
+| **零凭据窃取的原生登录** | 通过 `Terminal.app` + `env -i` 直接 TTY 交互运行 `agy acp --login`，插件永不截获 OAuth URL/Code；支持登录完成后自动核验、邮箱去重、以及弹窗关闭后重新打开自动结算 |
+| **会话级账号绑定 + CAS 切换** | 已有对话永久绑定其发起时的账号（切默认账号不会把旧会话搬家），切换默认账号采用 SQLite 修订号 CAS 乐观锁，自动淘汰连接池并刷新模型目录 |
+| **实时额度、用量、成本与缓存热窗** | 桌面端底栏常驻 `AGY` 胶囊：显示当前会话账号短名、会员等级标签（`Ultra`/`Pro`/`Free`）、**5 分钟隐式 KV 缓存热窗圆点与倒计时**（绿/黄/灰）、5h/周余量；悬停深色卡片对齐展示单步/累计缓存命中率、账号累计/今日消耗（USD & CNY）及缓存节省金额 |
+| **递归子代理用量核算与删除留档** | 单遍解析主会话及嵌套 ACP 子代理 `transcript.jsonl`（BFS 深度 ≤4、最多 64 棵子树），汇总 `PLANNER_RESPONSE` token/费用/缓存节省，并同步接入官方定价表与实时汇率；删除或回滚会话前先写入持久化账本（`agy-usage-ledger.json`），历史统计不丢失 |
+| **Prompt Prefix 冻结与 KV 缓存保护** | 首轮送达系统指令与核心记忆后冻结第 1 页 `systemPrompt.append`（直至 `/compress` 刷新），动态上下文（Hindsight 记忆召回、规则、工具补充）后置到当轮消息末尾，避免中途变更击穿 150k+ 长上下文缓存 |
+| **ACP / Hermes 双子代理模式** | 面板一键切换子代理后端：`ACP` 模式复用 Antigravity 原生子代理并实时镜像进度到 Hermes 侧栏与 `state.db`；`Hermes` 模式通过每轮独立 Loopback MCP 桥接（`delegation_bridge.py`）调用 Hermes 原生委派与隔离工作树 |
+| **全链路流式体验与原生同步** | 实时前瞻清洗 `[label](file://...)` 链接与代码块栅栏、保留中间态解说气泡、原生 `/compress` 映射 AGY `/compact`、会话回滚/删除联动清理本地 AGY 会话 DB 与连接池、可选流式思维链翻译（默认关闭，按需开启） |
+
+---
+
+## 系统架构
+
+```mermaid
+flowchart LR
+    UI["Hermes Desktop / CLI\n(desktop/plugin.js + Native Statusbar)"]
+    API["Dashboard REST API\n(/api/plugins/agy-acp-spike/*)"]
+    SHIM["host_shim.py\n(Zero-Host-Patch MetaPathFinder)"]
+    ADP["adapter.py\n(Whole-Turn Orchestrator)"]
+    CTX["host_context.py\n(Prefix Freeze + Delta Watermark)"]
+    TOOLS["host_tools.py + delegation_bridge.py\n(Turn-Scoped Loopback HTTP MCP)"]
+    ACP["acp_client.py\n(JSON-RPC 2.0 Stdio + Pool + Prewarm)"]
+    SBX["account_runtime.py\n(macOS sandbox-exec Per-Account HOME)"]
+    AGY["Antigravity CLI (agy acp)"]
+    ACC["account_usage.py + quota_usage.py\n(Recursive Transcript Ledger & Cache Heat)"]
+
+    UI <--> API
+    UI <--> SHIM
+    SHIM --> ADP
+    ADP --> CTX
+    ADP --> TOOLS
+    ADP --> ACP
+    ACP --> SBX --> AGY
+    TOOLS -. "127.0.0.1:0 + Bearer" .-> AGY
+    API --> ACC
+    ACC -. "transcript.jsonl / /usage" .-> AGY
+```
+
+---
+
+## 核心功能详解
+
+### 1. 桌面端状态栏与多账号管理面板 (`desktop/plugin.js` & `dashboard/plugin_api.py`)
+- **底栏状态胶囊**：
+  - 自动按当前聚焦会话归属显示对应账号（而非盲目显示全局默认），包含账号短名、`Ultra`/`Pro`/`Free` 会员标识胶囊、5 分钟隐式缓存热窗圆点与剩余倒计时（`>90s` 绿色热窗、`≤90s` 琥珀色临期、冷却后灰色）及 Gemini / Claude·GPT 5h 与周额度百分比。
+  - **深色主题悬浮卡片**：与 Hermes Desktop 弹窗统一采用 `var(--ui-bg-elevated)` 卡片与对齐小三角，分区展示账号归属与隔离模式、各模型池重置倒计时、本会话缓存热窗（上步命中率 / 累计命中率）、账号累计消耗、今日消耗与累计缓存节省金额。
+- **多账号管理弹窗（固定 `356px` 宽、列表可滚动）**：
+  - 顶部支持按模型池（`Gemini` / `Claude/GPT`）和统计周期（`累计` / `7天` / `今日`）切换视图；
+  - 每张账号卡展示 5h/周彩色进度条（`≤15%` 红、`≤40%` 黄、其余绿）、次要池摘要、可点击切换的本地会员标识（存储在 `~/.hermes/cache/agy-prefs.json`，不向 Google 发送任何额外接口请求）、Hermes 用量/折合人民币与缓存节省、以及紧凑模型标签（如 `Neon / Hydrogen +2`）；
+  - 当当前账号余量 `<20%` 时自动高亮推荐**余量最高**的备用账号；
+  - 底部提供 `ACP` / `Hermes` 子代理引擎实时切换开关与定价基准日期展示。
+
+### 2. 多账号沙箱隔离与零凭据登录 (`account_runtime.py`, `account_store.py`, `login.py`)
+- **目录与进程级强隔离（macOS）**：
+  - 每个托管账号分配独立 `homes/<32位hex>/`（权限 `0700`），通过 `/usr/bin/sandbox-exec` 默认拒绝策略启动 `agy`：仅允许读写自身受管目录、当前工作区与必要系统运行时，禁止读取宿主 `~/.gemini`、`~/.hermes`、`~/.ssh`、`~/.aws` 及访问系统 Keychain/LaunchServices Mach 服务，彻底杜绝多账号 OAuth 凭据串联。
+  - 支持开启 `managed-only` 模式，禁止回退到系统本机登录态。
+- **终端原生登录与自动结算**：
+  - 点击 `+ 添加` 后由 `login.py` 唤起 `Terminal.app` 在最小化环境（`env -i`）下运行 `agy acp --login`，全程由用户与官方 CLI 直接交互；
+  - 登录后自动核验身份邮箱并做重复账号去重，即使中途关闭弹窗或刷新界面，`GET /accounts` 也会自动调用 `settle_completed()` 补录已完成的登录结果。
+
+### 3. ACP 全轮次运行时、连接池与上下文缓存保护 (`acp_client.py`, `adapter.py`, `host_context.py`)
+- **连接池与预热**：LRU + 空闲 TTL（`300s`，4 槽）进程池，配合网关启动预热（`_PrewarmSlot`），省去每轮冷启动 CLI 开销；支持会话中断、进程组级清理与轮次内插话（`hermes.agent/turnBoundSteering`）。
+- **审批等待时间补偿 (`approval_timer.py`)**：人类审批工具调用（`session/request_permission`）的等待耗时（最高 `900s`）从轮次超时预算（空闲 `120s` / 硬上限 `600s`）中自动扣除，思考审批多久都不会误触发超时。
+- **Prompt Prefix 冻结与增量回放 (`host_context.py`, `session_instructions.py`)**：
+  - 优先协商 `_meta.antigravity.systemPrompt.append` 注入全局规则（`GEMINI.md`）、核心记忆（`MEMORY.md`/`USER.md`）与技能索引，自动跳过 `SOUL.md` 保持原生身份干净；
+  - 首轮送达后冻结第 1 页前缀（`stable_delivered=True`），后续轮次不再反复修改系统提示词破坏 KV 缓存，直到 `/compress` 主动刷新；历史消息按 `agy_acp_context` 水位线仅增量回放新增部分。
+- **流式体验优化 (`adapter.py`, `activity.py`, `media.py`)**：
+  - 实时流式前瞻 `_split_stream_safe()` 将 `[label](file://...#Lx-Ly)` 规范为行内代码并保留上层父目录名，避免流式输出中途闪烁成整行附件卡片；
+  - 将 ACP 工具调用、计划、终端退出码映射为原生 Hermes 活动卡片，自动脱敏凭据；支持 `image` / `audio` / `embeddedContext` / `resource_link` 附件协商（上限 `40 MiB`）。
+
+### 4. 原生 `/compress`、回滚同步、用量与缓存热窗 (`native_compact.py`, `native_usage.py`, `account_usage.py`)
+- **原生压缩与状态栏恢复**：`/compress` 直接转发至 AGY `/compact` 并通过事件或 `transcript.jsonl` 检查点确认完成；冷恢复旧会话时自动从持久化记录回填上下文占比、缓存命中率与生成速度（`t/s`），并镜像到 `session.resume` 顶层 `usage` 修复桌面分屏/标签页 tile 恢复显示 `—` 的问题。
+- **删除/回滚账本留档**：挂接 SQLite 删除与回滚事务，在清理本地 `conversations/<uuid>.db` 和 `brain/<uuid>/`（含所有嵌套 ACP 子代理目录）前，先把完整主+子树用量快照进 `agy-usage-ledger.json`，确保统计只增不减、无残留孤儿文件。
+- **5 分钟 KV 缓存热窗**：`session_cache_heat()` 直接读取当前会话 `transcript.jsonl` 最后一个有效 `PLANNER_RESPONSE`（自动跳过末尾 0-token/失败步骤），计算距 5 分钟窗口剩余秒数、上步缓存命中率与会话累计缓存命中率。
+
+### 5. Host 工具桥接与双子代理引擎 (`host_tools.py`, `subagent_watch.py`, `delegation_bridge.py`, `child_sessions.py`)
+- **按轮次隔离的 Loopback MCP 桥**：在 `127.0.0.1:0` 上启动受随机 Bearer Token + 严格 `Host`/`Origin` 校验保护的临时 Streamable HTTP MCP 服务，按需向 AGY 暴露 Hermes 宿主工具（`skill_view`、`skills_list`、`vision_analyze`、`todo_list`，及按配置开启的 `memory`、`session_search`、`skill_manage`）。
+- **双模式子代理**：
+  - `ACP` 模式：`subagent_watch.py` 追踪 AGY 原生子代理转录，同步写入 Hermes `state.db` 与活动树；
+  - `Hermes` 模式：通过 `delegation_bridge.py` 委派至 Hermes 子代理，并支持 `child_worktree.py` + `workspace_tools.py`（`O_NOFOLLOW` 文件描述符锚定 + `workspace_check.py` 隔离快照测试）。
+
+### 6. 可选流式思维链翻译 (`thought_translator.py`)
+- 默认**关闭**（保护隐私，不向外部翻译接口发送任何内容）。
+- 按需开启后，支持并发保序流式翻译思维链（自动保护 Markdown、代码块与文件路径不被破坏），支持无密钥 `edge` / `google-gtx` 通道，也支持通过环境变量 `HERMES_AGY_GOOGLE_HTML_API_KEY` 启用 Google HTML 批量通道。
+
+---
+
+## 环境要求
+
+- **Hermes Agent**（上游原生版本即可，无需任何源码补丁）
+- **Antigravity CLI (`agy`)**：已安装且可执行（默认查找 `~/.gemini/bin/agy`）
+- **操作系统**：
+  - **macOS (推荐，全功能支持)**：多账号 `sandbox-exec` 沙箱隔离、`Terminal.app` 原生登录、受隔离的 `child_sessions`（含 `codesign` 校验）与 `workspace_check` 依赖 macOS 原生能力。
+  - **Linux**：基础系统账号（`system`）的 ACP 对话、Host 工具桥接与用量统计可用；多账号沙箱隔离与 `Terminal.app` 弹窗登录为 macOS 专属。
+  - **Windows**：当前不支持（`acp_client.py` 依赖 POSIX 进程组与 `select` 管道）。
+
+---
+
+## 安装与部署
+
+### 1. 放置插件目录
+将本仓库克隆到 Hermes 插件目录（保持目录名 `agy-acp-spike` 以匹配 `plugin.yaml` 与桌面端插件 ID）：
+
+```bash
+git clone https://github.com/itg88880/hermes-agy-acp-plugin.git ~/.hermes/plugins/agy-acp-spike
+```
+
+### 2. 同步桌面端插件包（使用 Hermes Desktop 时）
+Hermes Desktop 从 `~/.hermes/desktop-plugins/agy-acp-spike/` 加载前端脚本：
+
+```bash
+mkdir -p ~/.hermes/desktop-plugins/agy-acp-spike
+cp ~/.hermes/plugins/agy-acp-spike/desktop/plugin.js ~/.hermes/desktop-plugins/agy-acp-spike/plugin.js
+```
+
+> 如需在 `~/.hermes/plugins/agy-acp-spike/desktop/plugin.js` 更新后生效，同步复制覆盖上述文件并完全重启 `Hermes.app`。
+
+### 3. 在 `~/.hermes/config.yaml` 中启用插件
+```yaml
+plugins:
+  entries:
+    agy-acp-spike:
+      enabled: true
+      # 可选：开启流式思维链翻译（默认 false，不外发任何思维内容）
+      thought_translate: false
+      thought_translate_engine: google/edge   # edge / google / google/edge
+      thought_translate_target: zh-CN       # zh-CN / zh-TW / en / ja / ko ...
+      thought_translate_bilingual: false
+```
+
+### 4. 重启 Hermes 服务生效
+```bash
+# macOS (launchd)
+launchctl kickstart -k gui/$(id -u)/ai.hermes.gateway
+```
+随后重启 `Hermes.app`，在模型选择器中即可看到 **Antigravity** 分组，并在底栏右侧看到 `AGY` 额度与缓存热窗胶囊。
+
+---
+
+## 环境变量说明
+
+| 环境变量 | 说明 | 默认值 |
+| :--- | :--- | :--- |
+| `HERMES_AGY_THOUGHT_TRANSLATE` | 覆盖配置开关思维链翻译（`true`/`false`） | `false` |
+| `HERMES_AGY_THOUGHT_TRANSLATE_ENGINE` | 翻译引擎链（`google/edge`、`edge`、`google`） | `google/edge` |
+| `HERMES_AGY_THOUGHT_TRANSLATE_TARGET` | 翻译目标语言 | `zh-CN` |
+| `HERMES_AGY_THOUGHT_TRANSLATE_BILINGUAL` | 是否双语对照输出 | `false` |
+| `HERMES_AGY_GOOGLE_HTML_API_KEY` | 可选，配置后启用 `google-html` 批量通道；未配置自动使用无密钥 `edge` / `google-gtx` | 空 |
+| `HERMES_AGY_DELEGATION_BRIDGE` | 启用/控制 Hermes 委派 MCP 桥接 | 按设置自动决定 |
+
+---
+
+## 目录结构
+
+```text
+agy-acp-spike/
+├── plugin.yaml                 # Hermes 插件元数据 (kind: model-provider)
+├── __init__.py                 # 插件入口与 provider 注册
+├── host_shim.py                # 零宿主补丁 MetaPathFinder 运行时挂接层
+├── acp_client.py               # ACP stdio JSON-RPC 2.0 客户端、进程池与预热
+├── adapter.py                  # 全轮次适配器、流式链接清洗与消息投影
+├── host_context.py             # 第 1 页前缀冻结、核心记忆/规则与增量水位线
+├── session_instructions.py     # systemPrompt.append 能力协商与降级
+├── host_tools.py               # 按轮次隔离的宿主工具 MCP 桥接与策略门禁
+├── host_tools_transport.py     # Loopback Streamable HTTP MCP 传输层
+├── approval_timer.py           # 审批等待耗时补偿计时器
+├── activity.py                 # ACP 工具/计划事件 → Hermes 原生活动卡片
+├── media.py                    # 多模态附件安全校验与 40 MiB 预算封装
+├── native_compact.py           # 原生 /compress ↔ AGY /compact 桥接
+├── native_usage.py             # 上下文占用、/context 细分与速度持久化
+├── account_runtime.py          # macOS sandbox-exec 账号级隔离沙箱
+├── account_store.py            # SQLite 多账号名册、CAS 切换与会话绑定
+├── account_usage.py            # 递归 ACP 子代理用量汇总、定价账本与缓存热窗
+├── login.py                    # Terminal.app 零凭据捕获原生登录与自动结算
+├── quota_usage.py              # agy -p /usage 零轮次额度探针
+├── quota_windows.py            # 5h / 周额度窗口解析与排序
+├── catalog.py                  # 按账号隔离的模型目录与思考档位折叠
+├── subagent_watch.py           # ACP 子代理监听、双模式偏好与会员标签存储
+├── delegation_bridge.py        # Hermes 委派 MCP 桥接
+├── delegation_transport.py     # 委派桥接 HTTP 传输层
+├── child_sessions.py           # 隔离叶节点子会话执行器
+├── child_transport.py          # codesign 校验与私有 Gemini SSE 中继
+├── child_worktree.py           # Git worktree 隔离边界管理
+├── workspace_tools.py          # O_NOFOLLOW 描述符锚定工作区文件工具
+├── workspace_check.py          # 快照隔离测试执行器
+├── thought_translator.py       # 可选保序流式思维链翻译器（默认关闭）
+├── dashboard/
+│   ├── manifest.json           # Dashboard 路由清单
+│   ├── plugin_api.py           # 额度/账号/用量/设置/缓存热窗 REST API
+│   └── login_routes.py         # 原生登录启动/轮询/取消 REST 路由
+├── desktop/
+│   └── plugin.js               # Hermes Desktop 底栏胶囊、深色气泡与多账号弹窗
+└── MEDIA-ACTIVITY.md           # 媒体附件与活动流协议细节说明
+```
+
+---
+
+## 安全与隐私设计
+
+- **永不越权调用 Google 内部私密接口**：会员等级标识（`Ultra`/`Pro`/`Free`）纯本地标注与持久化，额度查询仅调用官方 `agy -p /usage`，不使用提取出的 OAuth Token 请求非公开内部端点。
+- **Dashboard 路由鉴权**：所有 `/api/plugins/agy-acp-spike/*` 接口均强制校验 Hermes 原生本地 Principal 与 Profile 归属范围，拒绝跨 Profile 访问与非 Google HTTPS 登录链接。
+- **默认零外发翻译**：`thought_translate` 默认为 `false`，仅在用户显式启用时调用翻译服务。
+
+---
+
+## 许可协议
+
+[MIT License](./LICENSE)
