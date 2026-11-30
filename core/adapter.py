@@ -31,6 +31,7 @@ from __future__ import annotations
 from contextlib import ExitStack, nullcontext, suppress
 import contextvars
 from functools import lru_cache
+import hashlib
 import json
 import logging
 import os
@@ -718,14 +719,39 @@ def _format_projected_tool_result(item: dict[str, Any], name: str) -> str:
     return preview or "(completed)"
 
 
+_VALID_PROJECTED_TOOL_NAME_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
+_VALID_PROJECTED_CALL_ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
+
+
+def _sanitize_projected_tool_name(name: Any, fallback: str = "agy_tool") -> str:
+    raw = str(name or "").strip()
+    if _VALID_PROJECTED_TOOL_NAME_RE.fullmatch(raw):
+        return raw
+    coerced = re.sub(r"_+", "_", re.sub(r"[^A-Za-z0-9_-]", "_", raw)).strip("_")
+    return coerced[:64] or fallback
+
+
+def _sanitize_projected_call_id(cid: Any) -> str:
+    raw = str(cid or "").strip()
+    if _VALID_PROJECTED_CALL_ID_RE.fullmatch(raw):
+        return raw
+    cleaned = re.sub(r"_+", "_", re.sub(r"[^A-Za-z0-9_-]", "_", raw)).strip("_") or "agy_call"
+    if len(cleaned) <= 64:
+        return cleaned
+    digest = hashlib.sha1(raw.encode("utf-8", "surrogatepass")).hexdigest()[:8]
+    return f"{cleaned[:55]}_{digest}"
+
+
 def _build_projected_tool_messages(recorded: list[dict[str, Any]]) -> list[dict[str, Any]]:
     """Project sanitized ACP tool edges into OpenAI/Hermes transcript rows for durable history."""
     out: list[dict[str, Any]] = []
     for item in recorded:
-        call_id = str(item.get("call_id") or "").strip()
-        name = str(item.get("name") or "").strip()
-        if not call_id or not name or name == "agy/plan":
+        raw_call_id = str(item.get("call_id") or "").strip()
+        raw_name = str(item.get("name") or "").strip()
+        if not raw_call_id or not raw_name or raw_name == "agy/plan":
             continue
+        call_id = _sanitize_projected_call_id(raw_call_id)
+        name = _sanitize_projected_tool_name(raw_name)
         args = item.get("args") if isinstance(item.get("args"), dict) else {}
         try:
             args_json = json.dumps(args, ensure_ascii=False)
@@ -734,9 +760,11 @@ def _build_projected_tool_messages(recorded: list[dict[str, Any]]) -> list[dict[
         result = _format_projected_tool_result(item, name)
         out.append({
             "role": "assistant",
-            "content": None,
+            "content": "",
+            "finish_reason": "tool_calls",
             "tool_calls": [{
                 "id": call_id,
+                "call_id": call_id,
                 "type": "function",
                 "function": {"name": name, "arguments": args_json},
             }],
@@ -761,16 +789,18 @@ def _build_projected_step_messages(
         tool_calls: list[dict[str, Any]] = []
         tool_rows: list[dict[str, Any]] = []
         for raw_cid in group.get("call_ids") or ():
-            cid = str(raw_cid or "").strip()
-            if not cid or cid in seen_ids:
+            cid_key = str(raw_cid or "").strip()
+            if not cid_key or cid_key in seen_ids:
                 continue
-            item = recorded_tools.get(cid)
+            item = recorded_tools.get(cid_key)
             if not isinstance(item, dict):
                 continue
-            name = str(item.get("name") or "").strip()
-            if not name or name == "agy/plan":
+            raw_name = str(item.get("name") or "").strip()
+            if not raw_name or raw_name == "agy/plan":
                 continue
-            seen_ids.add(cid)
+            seen_ids.add(cid_key)
+            cid = _sanitize_projected_call_id(cid_key)
+            name = _sanitize_projected_tool_name(raw_name)
             args = item.get("args") if isinstance(item.get("args"), dict) else {}
             try:
                 args_json = json.dumps(args, ensure_ascii=False)
@@ -778,6 +808,7 @@ def _build_projected_step_messages(
                 args_json = "{}"
             tool_calls.append({
                 "id": cid,
+                "call_id": cid,
                 "type": "function",
                 "function": {"name": name, "arguments": args_json},
             })
@@ -791,18 +822,25 @@ def _build_projected_step_messages(
         reasoning = str(group.get("reasoning") or "").strip()
         if not tool_calls:
             if commentary:
-                solo_row: dict[str, Any] = {"role": "assistant", "content": commentary}
+                solo_row: dict[str, Any] = {
+                    "role": "assistant",
+                    "content": commentary,
+                    "finish_reason": "stop",
+                }
                 if reasoning:
                     solo_row["reasoning"] = reasoning
+                    solo_row["reasoning_content"] = reasoning
                 out.append(solo_row)
             continue
         asst_row: dict[str, Any] = {
             "role": "assistant",
-            "content": commentary or None,
+            "content": commentary or "",
+            "finish_reason": "tool_calls",
             "tool_calls": tool_calls,
         }
         if reasoning:
             asst_row["reasoning"] = reasoning
+            asst_row["reasoning_content"] = reasoning
         out.append(asst_row)
         out.extend(tool_rows)
     # Append any ungrouped tool records as a safety net.

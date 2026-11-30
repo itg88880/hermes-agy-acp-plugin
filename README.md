@@ -123,7 +123,7 @@ flowchart LR
 hermes plugins install itg88880/hermes-agy-acp-plugin
 
 # 可选：锁定指定稳定版本（加 --ref 会固定版本，不再自动提示升级）
-hermes plugins install itg88880/hermes-agy-acp-plugin --ref v0.4.0
+hermes plugins install itg88880/hermes-agy-acp-plugin --ref v0.4.1
 ```
 
 ### 升级与检查更新

@@ -757,3 +757,212 @@ class TestHostShimAndContracts(unittest.TestCase):
         self.assertTrue(hist[0].get("_compressed_summary"))
         self.assertEqual(hist[0]["content"], "Summary\nhead")
         self.assertEqual(hist[1]["content"], "Part A\nPart B")
+
+    def test_projected_messages_wire_valid_schema_and_name_id_coercion(self) -> None:
+        step_groups = [
+            {
+                "reasoning": "检查配置文件",
+                "commentary": "",
+                "call_ids": ["agy_call:1.2/3", "agy_" + ("x" * 80)],
+            },
+            {
+                "reasoning": "先说明进展",
+                "commentary": "准备继续分析",
+                "call_ids": [],
+            },
+        ]
+        long_id = "agy_" + ("x" * 80)
+        recorded = {
+            "agy_call:1.2/3": {
+                "call_id": "agy_call:1.2/3",
+                "name": "agy/other",
+                "args": {"cmd": "ls"},
+                "result": '{"output": "ok"}',
+                "closed": True,
+            },
+            long_id: {
+                "call_id": long_id,
+                "name": "mcp/custom.server:tool",
+                "args": {"q": 1},
+                "result": "done",
+                "closed": True,
+            },
+        }
+        rows = self.adapter._build_projected_step_messages(step_groups, recorded)
+        self.assertEqual(len(rows), 4)
+        asst_tc = rows[0]
+        self.assertEqual(asst_tc["content"], "")
+        self.assertEqual(asst_tc["finish_reason"], "tool_calls")
+        self.assertEqual(asst_tc["reasoning"], "检查配置文件")
+        self.assertEqual(asst_tc["reasoning_content"], "检查配置文件")
+        for tc, trow in zip(asst_tc["tool_calls"], rows[1:3]):
+            self.assertRegex(tc["id"], r"^[A-Za-z0-9_-]{1,64}$")
+            self.assertEqual(tc["call_id"], tc["id"])
+            self.assertEqual(trow["tool_call_id"], tc["id"])
+            self.assertRegex(tc["function"]["name"], r"^[A-Za-z0-9_-]{1,64}$")
+        self.assertEqual(asst_tc["tool_calls"][0]["function"]["name"], "agy_other")
+        self.assertEqual(asst_tc["tool_calls"][1]["function"]["name"], "mcp_custom_server_tool")
+        solo = rows[3]
+        self.assertEqual(solo["finish_reason"], "stop")
+        self.assertEqual(solo["reasoning_content"], "先说明进展")
+
+    def test_foreign_model_replay_compacts_settled_agy_tools_and_keeps_prefix_stable(self) -> None:
+        import copy
+        import json
+
+        fake_tc = types.ModuleType("agent.turn_context")
+
+        def fake_orig_build(agent, messages, *args, **kwargs):
+            return [copy.deepcopy(m) for m in messages], "sys"
+
+        fake_tc.build_api_messages = fake_orig_build
+        fake_tra = types.ModuleType("agent.turn_request_assembly")
+        fake_tra.build_api_messages = fake_orig_build
+
+        with patch.dict(sys.modules, {"agent.turn_context": fake_tc, "agent.turn_request_assembly": fake_tra}):
+            self.host_shim.install()
+            self.host_shim.flush()
+            self.assertIs(fake_tra.build_api_messages, fake_tc.build_api_messages)
+
+            big_output = json.dumps({"output": "HEAD_LINE\n" + ("middle_line\n" * 600) + "TAIL_LINE"})
+            big_args = json.dumps({"command": "playwriter -e '" + ("a" * 1500) + "'"})
+            durable = [
+                {"role": "system", "content": "sys"},
+                {"role": "user", "content": "调查问题"},
+                {
+                    "role": "assistant",
+                    "content": None,
+                    "tool_calls": [{
+                        "id": "agy_call:legacy.1",
+                        "type": "function",
+                        "function": {"name": "agy/other", "arguments": big_args},
+                    }],
+                },
+                {
+                    "role": "tool",
+                    "tool_call_id": "agy_call:legacy.1",
+                    "content": big_output,
+                },
+                {
+                    "role": "assistant",
+                    "content": "根因已经查明：" + ("详细结论内容" * 20),
+                },
+                {"role": "user", "content": "再试试"},
+                {
+                    "role": "assistant",
+                    "content": "This request was blocked by Gemini's filters. Please try rephrasing.",
+                    "reasoning": "filter thought",
+                    "reasoning_content": "filter thought",
+                },
+                {"role": "user", "content": "继续吧"},
+            ]
+            durable_snapshot = copy.deepcopy(durable)
+
+            # AGY provider is untouched.
+            agy_agent = types.SimpleNamespace(provider="agy-acp")
+            agy_wire, _ = fake_tra.build_api_messages(agy_agent, durable)
+            self.assertEqual(len(agy_wire[3]["content"]), len(big_output))
+
+            # Foreign provider normalizes schema, compacts settled AGY output, rewrites Gemini refusal, and preserves durable.
+            foreign_agent = types.SimpleNamespace(provider="custom")
+            wire_t1, _ = fake_tra.build_api_messages(foreign_agent, durable)
+            self.assertEqual(durable, durable_snapshot)
+            self.assertEqual(wire_t1[2]["content"], "")
+            self.assertEqual(wire_t1[2]["tool_calls"][0]["id"], "agy_call_legacy_1")
+            self.assertEqual(wire_t1[2]["tool_calls"][0]["function"]["name"], "agy_other")
+            self.assertEqual(wire_t1[3]["tool_call_id"], "agy_call_legacy_1")
+            parsed_tool = json.loads(wire_t1[3]["content"])
+            self.assertIn("HEAD_LINE", parsed_tool["output"])
+            self.assertIn("TAIL_LINE", parsed_tool["output"])
+            self.assertLess(len(wire_t1[3]["content"]), 800)
+            self.assertEqual(wire_t1[6]["content"], "[Prior model declined this turn before model switch.]")
+            self.assertEqual(wire_t1[6]["reasoning_content"], " ")
+            self.assertNotIn("reasoning", wire_t1[6])
+
+            # Turn 2 appends foreign assistant + user turns; prefix bytes must stay 100% identical!
+            durable_t2 = copy.deepcopy(durable) + [
+                {"role": "assistant", "content": "好的，这是切模型后的回复：" + ("结果" * 50)},
+                {"role": "user", "content": "下一步"},
+            ]
+            wire_t2, _ = fake_tra.build_api_messages(foreign_agent, durable_t2)
+            self.assertEqual(wire_t1, wire_t2[: len(wire_t1)])
+
+    def test_switch_model_restores_full_toolsets_and_compression_enabled_across_roundtrip(self) -> None:
+        load_calls: list[tuple] = []
+        fake_ai = types.ModuleType("agent.agent_init")
+
+        def fake_build_client(agent, api_key="", *_a, **_kw):
+            agent.client = "openai-client"
+            agent.api_key = api_key
+
+        def fake_load_tools(agent, enabled_toolsets=None, disabled_toolsets=None, *_a, **_kw):
+            load_calls.append((enabled_toolsets, disabled_toolsets))
+            agent.tools = ["minimal"] if enabled_toolsets else ["full_tools_with_terminal"]
+
+        fake_ai._build_client = fake_build_client
+        fake_ai._load_tools = fake_load_tools
+
+        fake_arh = types.ModuleType("agent.agent_runtime_helpers")
+        switched_client_calls: list[str] = []
+
+        def fake_build_switched_client(agent, new_provider, api_key, base_url, api_mode, new_norm):
+            switched_client_calls.append(api_mode)
+            agent.client = f"switched:{api_mode}"
+
+        def fake_switch_model(agent, new_model, new_provider, api_key="", base_url="", api_mode="", capabilities=None):
+            agent.model = new_model
+            agent.provider = new_provider
+            agent.api_mode = api_mode
+            fake_arh._build_switched_client(agent, new_provider, api_key, base_url, api_mode, new_provider)
+
+        fake_arh._build_switched_client = fake_build_switched_client
+        fake_arh.switch_model = fake_switch_model
+
+        fake_conv = types.ModuleType("agent.conversation_loop")
+        fake_conv._turn_without_loop = lambda *_a, **_kw: None
+        fake_tr = types.ModuleType("agent.transports")
+        fake_tr.register_transport = lambda *_a, **_kw: None
+        fake_tr.registered_api_modes = lambda: {"chat_completions"}
+
+        with patch.dict(
+            sys.modules,
+            {
+                "agent.agent_init": fake_ai,
+                "agent.agent_runtime_helpers": fake_arh,
+                "agent.conversation_loop": fake_conv,
+                "agent.transports": fake_tr,
+            },
+        ):
+            self.host_shim.install()
+            self.host_shim.flush()
+
+            # Start session on AGY: tools narrowed to minimal, compression_enabled saved then disabled.
+            agent = types.SimpleNamespace(
+                api_mode="acp_agent",
+                provider="agy-acp",
+                model="gemini-4-neon",
+                compression_enabled=True,
+                quiet_mode=False,
+            )
+            fake_ai._build_client(agent, "agy-acp")
+            fake_ai._load_tools(agent, None, ["browser"])
+            self.assertFalse(agent.compression_enabled)
+            self.assertEqual(agent.tools, ["minimal"])
+
+            # Switch mid-session to non-AGY: full tools + compression_enabled restored!
+            fake_arh.switch_model(
+                agent, "deepseek-v4.1-flash", "custom", api_key="k", base_url="https://example.com/v1", api_mode="chat_completions"
+            )
+            self.assertTrue(agent.compression_enabled)
+            self.assertEqual(agent.tools, ["full_tools_with_terminal"])
+            self.assertEqual(agent.client, "switched:chat_completions")
+            self.assertFalse(agent.quiet_mode)
+
+            # Switch back to AGY: skips OpenAI client build for process://agy-acp, disables compression, narrows tools.
+            fake_arh.switch_model(
+                agent, "gemini-4-hydrogen", "agy-acp", api_key="agy-acp", base_url="process://agy-acp", api_mode="acp_agent"
+            )
+            self.assertFalse(agent.compression_enabled)
+            self.assertIsNone(agent.client)
+            self.assertEqual(agent.tools, ["minimal"])
+            self.assertEqual(switched_client_calls, ["chat_completions"])

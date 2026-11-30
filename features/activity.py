@@ -68,7 +68,8 @@ _REDACTIONS: tuple[tuple[re.Pattern[str], str], ...] = (
                 r"(?!<redacted>|<token>|<key>|<jwt>|<data>|<private_key>)([^\s\"',;)}\]]{3,})"),
      r"\1\2<redacted>"),
 )
-_CALL_ID = re.compile(r"[^A-Za-z0-9_.:-]")
+import hashlib
+_CALL_ID = re.compile(r"[^A-Za-z0-9_-]")
 _TIMESTAMP_LINE_RE = re.compile(r"(?m)^\s*(?:Created|Completed)\s+At:\s+[^\n]*\n?")
 _EXIT_CODE_RE = re.compile(r"(?m)^Command exited with code\s+(-?\d+)\s*$")
 _PATH_IN_OUTPUT_RE = re.compile(r"(?:in|at|to)\s+((?:/|[A-Za-z]:[\\/])[^\s,;\"']+)")
@@ -908,7 +909,12 @@ class Projector:
                 return [Activity(phase="focus", name="agy/focus", preview=focus_text, status="in_progress")]
             return []
 
-        call_id = "agy_" + _CALL_ID.sub("_", raw_id)[:60]
+        clean_raw_id = _CALL_ID.sub("_", raw_id).strip("_") or "call"
+        if len(clean_raw_id) > 51:
+            digest = hashlib.sha1(raw_id.encode("utf-8", "surrogatepass")).hexdigest()[:8]
+            call_id = f"agy_{clean_raw_id[:51]}_{digest}"
+        else:
+            call_id = f"agy_{clean_raw_id}"
         kind = _kind(update)
         paths = _paths(update)
         diff_path, diff_text = _extract_diff(update, raw_input, paths[0] if paths else "")

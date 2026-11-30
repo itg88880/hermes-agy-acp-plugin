@@ -642,9 +642,9 @@ class DesktopAndMetadataTests(unittest.TestCase):
 
     def test_version_and_docs(self):
         yaml_txt = (PLUGIN_DIR / "plugin.yaml").read_text(encoding="utf-8")
-        self.assertIn("version: 0.4.0", yaml_txt)
+        self.assertIn("version: 0.4.1", yaml_txt)
         readme = (PLUGIN_DIR / "README.md").read_text(encoding="utf-8")
-        self.assertIn("--ref v0.4.0", readme)
+        self.assertIn("--ref v0.4.1", readme)
         self.assertNotIn("cp ~/.hermes/plugins/agy-acp-spike/desktop/plugin.js", readme)
         self.assertNotIn("HERMES_AGY_DELEGATION_BRIDGE", readme)
         for env_var in (

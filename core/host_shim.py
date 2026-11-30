@@ -15,11 +15,13 @@ import contextlib
 from contextvars import ContextVar, copy_context
 from dataclasses import dataclass
 import functools
+import hashlib
 import inspect
 import json
 import logging
 import os
 from pathlib import Path
+import re
 import sys
 import threading
 import time
@@ -460,9 +462,14 @@ def _impl_build_client(orig_build: Callable[..., Any], agent: Any, *args: Any, *
         agent.client = None
         agent._client_kwargs = {}
         agent.api_key = api_key or ""
+        if not hasattr(agent, "_agy_saved_compression_enabled") and hasattr(agent, "compression_enabled"):
+            agent._agy_saved_compression_enabled = agent.compression_enabled
         # Suppress host pre-turn/in-turn auto-compaction so an auxiliary LLM never rewrites AGY mirror rows.
         agent.compression_enabled = False
         return None
+    if hasattr(agent, "_agy_saved_compression_enabled"):
+        agent.compression_enabled = agent._agy_saved_compression_enabled
+        delattr(agent, "_agy_saved_compression_enabled")
     return orig_build(agent, *args, **kwargs)
 
 
@@ -470,9 +477,12 @@ def _impl_load_tools(orig_load_tools: Callable[..., Any], agent: Any, *args: Any
     _track_agent(agent)
     from agent.turn_runtime_registry import whole_turn_api_modes as _wt_modes
 
+    enabled_toolsets = args[0] if len(args) > 0 else kwargs.get("enabled_toolsets")
+    disabled_toolsets = args[1] if len(args) > 1 else kwargs.get("disabled_toolsets")
+    if not getattr(agent, "_agy_internal_tool_reload", False):
+        agent._agy_orig_toolset_args = (enabled_toolsets, disabled_toolsets)
+
     if str(getattr(agent, "api_mode", "") or "") in _wt_modes():
-        enabled_toolsets = args[0] if len(args) > 0 else kwargs.get("enabled_toolsets")
-        disabled_toolsets = args[1] if len(args) > 1 else kwargs.get("disabled_toolsets")
         disabled = set(disabled_toolsets or ())
         if enabled_toolsets:
             allowed = set(enabled_toolsets)
@@ -497,6 +507,107 @@ def _impl_load_tools(orig_load_tools: Callable[..., Any], agent: Any, *args: Any
             agent.valid_tool_names = names
         return res
     return orig_load_tools(agent, *args, **kwargs)
+
+
+def _reload_agent_tools_for_mode(agent: Any) -> None:
+    ai = sys.modules.get("agent.agent_init")
+    load_fn = getattr(ai, "_load_tools", None) if ai is not None else None
+    if not callable(load_fn):
+        return
+    en_ts, dis_ts = getattr(
+        agent,
+        "_agy_orig_toolset_args",
+        (None, getattr(agent, "_configured_disabled_toolsets", getattr(agent, "disabled_toolsets", None))),
+    )
+    prev_quiet = getattr(agent, "quiet_mode", True)
+    agent._agy_internal_tool_reload = True
+    agent.quiet_mode = True
+    try:
+        load_fn(agent, en_ts, dis_ts)
+    finally:
+        agent.quiet_mode = prev_quiet
+        with contextlib.suppress(Exception):
+            delattr(agent, "_agy_internal_tool_reload")
+
+
+def _impl_build_switched_client(
+    orig_fn: Callable[..., Any],
+    agent: Any,
+    new_provider: Any,
+    api_key: Any,
+    base_url: Any,
+    api_mode: Any,
+    new_norm: Any,
+    *args: Any,
+    **kwargs: Any,
+) -> Any:
+    _track_agent(agent)
+    from agent.turn_runtime_registry import whole_turn_api_modes as _wt_modes
+
+    if str(api_mode or "") in _wt_modes():
+        agent._anthropic_client = None
+        agent._is_anthropic_oauth = False
+        agent.client = None
+        agent._client_kwargs = {}
+        agent.api_key = api_key or getattr(agent, "api_key", "") or ""
+        if not hasattr(agent, "_agy_saved_compression_enabled") and hasattr(agent, "compression_enabled"):
+            agent._agy_saved_compression_enabled = agent.compression_enabled
+        agent.compression_enabled = False
+        return None
+    return orig_fn(agent, new_provider, api_key, base_url, api_mode, new_norm, *args, **kwargs)
+
+
+def _impl_switch_model(orig_fn: Callable[..., Any], agent: Any, new_model: Any, new_provider: Any, *args: Any, **kwargs: Any) -> Any:
+    _track_agent(agent)
+    from agent.turn_runtime_registry import whole_turn_api_modes as _wt_modes
+
+    wt_modes = _wt_modes()
+    was_wt = str(getattr(agent, "api_mode", "") or "") in wt_modes
+    prev_comp = getattr(agent, "compression_enabled", None)
+    if not was_wt and prev_comp is not None:
+        agent._agy_saved_compression_enabled = prev_comp
+    res = orig_fn(agent, new_model, new_provider, *args, **kwargs)
+    now_wt = str(getattr(agent, "api_mode", "") or "") in wt_modes
+    if was_wt and not now_wt:
+        if hasattr(agent, "_agy_saved_compression_enabled"):
+            agent.compression_enabled = agent._agy_saved_compression_enabled
+            delattr(agent, "_agy_saved_compression_enabled")
+        else:
+            with contextlib.suppress(Exception):
+                from hermes_cli.config import load_config_readonly
+
+                cfg = load_config_readonly() or {}
+                comp_cfg = cfg.get("compression") if isinstance(cfg.get("compression"), dict) else {}
+                agent.compression_enabled = bool(comp_cfg.get("enabled", True))
+        with contextlib.suppress(Exception):
+            _reload_agent_tools_for_mode(agent)
+    elif not was_wt and now_wt:
+        agent.compression_enabled = False
+        with contextlib.suppress(Exception):
+            _reload_agent_tools_for_mode(agent)
+    return res
+
+
+def _patch_agent_runtime_helpers(arh: Any) -> None:
+    orig_bsc = getattr(arh, "_build_switched_client", None)
+    if callable(orig_bsc) and not getattr(orig_bsc, "_agy_shimmed", False):
+        @functools.wraps(orig_bsc)
+        def _wrapped_build_switched_client(agent, new_provider, api_key, base_url, api_mode, new_norm, *args, **kwargs):
+            return _dispatch_call(
+                "build_switched_client", orig_bsc, agent, new_provider, api_key, base_url, api_mode, new_norm, *args, **kwargs
+            )
+
+        _wrapped_build_switched_client._agy_shimmed = True  # type: ignore[attr-defined]
+        _record_attr_patch("agent.agent_runtime_helpers", arh, "_build_switched_client", _wrapped_build_switched_client)
+
+    orig_sm = getattr(arh, "switch_model", None)
+    if callable(orig_sm) and not getattr(orig_sm, "_agy_shimmed", False):
+        @functools.wraps(orig_sm)
+        def _wrapped_switch_model(agent, new_model, new_provider, *args, **kwargs):
+            return _dispatch_call("switch_model", orig_sm, agent, new_model, new_provider, *args, **kwargs)
+
+        _wrapped_switch_model._agy_shimmed = True  # type: ignore[attr-defined]
+        _record_attr_patch("agent.agent_runtime_helpers", arh, "switch_model", _wrapped_switch_model)
 
 
 def _patch_agent_init(agent_init: Any) -> None:
@@ -979,19 +1090,25 @@ def _finish_whole_turn(conv_mod: Any, agent: Any, s: Any, outcome: WholeTurnOutc
                 row_int: dict[str, Any] = {
                     "role": "assistant",
                     "content": s.final_response,
+                    "finish_reason": "stop",
                     "display_metadata": {"interrupted": True},
                 }
                 if outcome.reasoning:
                     row_int["reasoning"] = outcome.reasoning
+                    row_int["reasoning_content"] = outcome.reasoning
                 _push(row_int)
-        elif outcome.reasoning and s.final_response and not s.interrupted:
+        elif s.final_response and not s.interrupted:
             tail = msgs[-1] if msgs else None
             if not isinstance(tail, dict) or tail.get("role") != "assistant" or tail.get("content") != s.final_response:
-                _push({
+                row_fin: dict[str, Any] = {
                     "role": "assistant",
                     "content": s.final_response,
-                    "reasoning": outcome.reasoning,
-                })
+                    "finish_reason": "stop",
+                }
+                if outcome.reasoning:
+                    row_fin["reasoning"] = outcome.reasoning
+                    row_fin["reasoning_content"] = outcome.reasoning
+                _push(row_fin)
 
     result = conv_mod._finalize_from_state(agent, s)
     if isinstance(result, dict):
@@ -1166,6 +1283,263 @@ def _patch_turn_context_compaction(mod: Any) -> None:
     tc = sys.modules.get("agent.turn_context")
     if tc is not None and getattr(tc, "run_turn_start_compaction", None) is orig_fn:
         _record_attr_patch("agent.turn_context_compaction", tc, "run_turn_start_compaction", _wrapped_run_turn_start_compaction)
+
+
+_WIRE_TOOL_NAME_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
+_WIRE_CALL_ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
+_GEMINI_FILTER_BLOCK_PREFIX = "This request was blocked by Gemini's filters."
+_SETTLED_AGY_TOOL_CAP = 520
+_UNSETTLED_AGY_TOOL_CAP = 2000
+_SETTLED_AGY_ARG_VAL_CAP = 320
+_UNSETTLED_AGY_ARG_VAL_CAP = 800
+
+
+def _sanitize_wire_tool_name(name: Any, fallback: str = "agy_tool") -> str:
+    raw = str(name or "").strip()
+    if _WIRE_TOOL_NAME_RE.fullmatch(raw):
+        return raw
+    coerced = re.sub(r"_+", "_", re.sub(r"[^A-Za-z0-9_-]", "_", raw)).strip("_")
+    return coerced[:64] or fallback
+
+
+def _sanitize_wire_call_id(cid: Any) -> str:
+    raw = str(cid or "").strip()
+    if _WIRE_CALL_ID_RE.fullmatch(raw):
+        return raw
+    cleaned = re.sub(r"_+", "_", re.sub(r"[^A-Za-z0-9_-]", "_", raw)).strip("_") or "agy_call"
+    if len(cleaned) <= 64:
+        return cleaned
+    digest = hashlib.sha1(raw.encode("utf-8", "surrogatepass")).hexdigest()[:8]
+    return f"{cleaned[:55]}_{digest}"
+
+
+def _is_agy_tool_call_dict(tc: Any) -> bool:
+    if not isinstance(tc, dict):
+        return False
+    cid = str(tc.get("id") or tc.get("call_id") or "")
+    if cid.startswith("agy_"):
+        return True
+    fn = tc.get("function")
+    fname = str(fn.get("name") or "") if isinstance(fn, dict) else ""
+    return fname.startswith(("agy/", "mcp/", "agy_"))
+
+
+def _is_gemini_filter_refusal_row(msg: Any) -> bool:
+    if not isinstance(msg, dict) or msg.get("role") != "assistant" or msg.get("tool_calls"):
+        return False
+    content = msg.get("content")
+    return isinstance(content, str) and content.strip().startswith(_GEMINI_FILTER_BLOCK_PREFIX)
+
+
+def _compact_head_tail_text(text: str, cap: int) -> str:
+    if len(text) <= cap:
+        return text
+    marker = "\n… [agy tool output compacted for cross-model handoff] …\n"
+    budget = max(160, cap - len(marker))
+    head = int(budget * 0.65)
+    tail = max(60, budget - head)
+    return f"{text[:head].rstrip()}{marker}{text[-tail:].lstrip()}"
+
+
+def _compact_agy_tool_content(raw_content: str, cap: int) -> str:
+    if len(raw_content) <= cap:
+        return raw_content
+    stripped = raw_content.strip()
+    if stripped.startswith("{") and stripped.endswith("}"):
+        with contextlib.suppress(Exception):
+            parsed = json.loads(stripped)
+            if isinstance(parsed, dict):
+                changed = False
+                for key in ("output", "content", "diff", "result", "analysis"):
+                    val = parsed.get(key)
+                    if isinstance(val, str) and len(val) > cap:
+                        parsed[key] = _compact_head_tail_text(val, max(200, cap - 80))
+                        changed = True
+                if changed:
+                    dumped = json.dumps(parsed, ensure_ascii=False)
+                    if len(dumped) <= cap + 240:
+                        return dumped
+    return _compact_head_tail_text(raw_content, cap)
+
+
+def _compact_agy_tool_args_json(raw_args: str, val_cap: int) -> str:
+    if not isinstance(raw_args, str) or len(raw_args) <= val_cap * 2:
+        return raw_args
+    with contextlib.suppress(Exception):
+        parsed = json.loads(raw_args)
+        if isinstance(parsed, dict):
+            changed = False
+            for k, v in list(parsed.items()):
+                if isinstance(v, str) and len(v) > val_cap:
+                    parsed[k] = _compact_head_tail_text(v, val_cap)
+                    changed = True
+            if changed:
+                return json.dumps(parsed, ensure_ascii=False)
+    return raw_args
+
+
+def _normalize_agy_replay_for_foreign_model(api_messages: list[dict[str, Any]]) -> None:
+    """Normalize and compact historical AGY rows on wire copies when running a non-AGY model.
+
+    Operates strictly in-place on the per-request ``api_messages`` clone (never ``s.messages`` or
+    ``state.db``). Settledness is determined strictly within each historical user-turn segment and
+    relative to ``last_agy_seg``, so wire bytes stay 100% prefix-stable across subsequent turns.
+    """
+    has_agy_or_refusal = False
+    for m in api_messages:
+        if not isinstance(m, dict):
+            continue
+        if _is_gemini_filter_refusal_row(m):
+            has_agy_or_refusal = True
+            break
+        tcs = m.get("tool_calls")
+        if isinstance(tcs, list) and any(_is_agy_tool_call_dict(tc) for tc in tcs):
+            has_agy_or_refusal = True
+            break
+        if m.get("role") == "tool" and str(m.get("tool_call_id") or "").startswith("agy_"):
+            has_agy_or_refusal = True
+            break
+    if not has_agy_or_refusal:
+        return
+
+    # Partition into user-turn segments to compute prefix-stable settledness per AGY batch.
+    seg_of_idx: list[int] = []
+    seg_has_agy: dict[int, bool] = {}
+    seg_last_tool_pos: dict[int, int] = {}
+    seg_substantive_after: dict[int, int] = {}
+    cur_seg = 0
+    for idx, m in enumerate(api_messages):
+        if isinstance(m, dict) and m.get("role") == "user":
+            cur_seg += 1
+        seg_of_idx.append(cur_seg)
+        if not isinstance(m, dict):
+            continue
+        tcs = m.get("tool_calls")
+        if isinstance(tcs, list) and any(_is_agy_tool_call_dict(tc) for tc in tcs):
+            seg_has_agy[cur_seg] = True
+            seg_last_tool_pos[cur_seg] = idx
+        elif m.get("role") == "tool" and str(m.get("tool_call_id") or "").startswith("agy_"):
+            seg_has_agy[cur_seg] = True
+            seg_last_tool_pos[cur_seg] = idx
+        elif (
+            m.get("role") == "assistant"
+            and not m.get("tool_calls")
+            and not _is_gemini_filter_refusal_row(m)
+            and isinstance(m.get("content"), str)
+            and len(m["content"].strip()) >= 80
+        ):
+            seg_substantive_after[cur_seg] = idx
+
+    last_agy_seg = max(seg_has_agy.keys(), default=-1)
+    settled_segs: set[int] = set()
+    for seg_id in seg_has_agy:
+        if seg_id < last_agy_seg:
+            settled_segs.add(seg_id)
+        elif seg_substantive_after.get(seg_id, -1) > seg_last_tool_pos.get(seg_id, 10**9):
+            settled_segs.add(seg_id)
+
+    id_map: dict[str, str] = {}
+    settled_call_ids: set[str] = set()
+    for idx, m in enumerate(api_messages):
+        if not isinstance(m, dict):
+            continue
+        seg_id = seg_of_idx[idx]
+        is_settled = seg_id in settled_segs
+        role = m.get("role")
+
+        if _is_gemini_filter_refusal_row(m):
+            m["content"] = "[Prior model declined this turn before model switch.]"
+            if "reasoning_content" in m:
+                m["reasoning_content"] = " "
+            m.pop("reasoning", None)
+            continue
+
+        if role == "assistant" and isinstance(m.get("tool_calls"), list):
+            tcs = m["tool_calls"]
+            if any(_is_agy_tool_call_dict(tc) for tc in tcs):
+                if m.get("content") is None:
+                    m["content"] = ""
+                arg_cap = _SETTLED_AGY_ARG_VAL_CAP if is_settled else _UNSETTLED_AGY_ARG_VAL_CAP
+                new_tcs = []
+                for tc in tcs:
+                    if not isinstance(tc, dict) or not _is_agy_tool_call_dict(tc):
+                        new_tcs.append(tc)
+                        continue
+                    tc_copy = dict(tc)
+                    raw_id = str(tc_copy.get("id") or tc_copy.get("call_id") or "")
+                    safe_id = id_map.get(raw_id) or _sanitize_wire_call_id(raw_id)
+                    if raw_id:
+                        id_map[raw_id] = safe_id
+                    tc_copy["id"] = safe_id
+                    if "call_id" in tc_copy:
+                        tc_copy["call_id"] = safe_id
+                    if is_settled:
+                        settled_call_ids.add(safe_id)
+                    fn = tc_copy.get("function")
+                    if isinstance(fn, dict):
+                        fn_copy = dict(fn)
+                        fn_copy["name"] = _sanitize_wire_tool_name(fn_copy.get("name"))
+                        if isinstance(fn_copy.get("arguments"), str):
+                            fn_copy["arguments"] = _compact_agy_tool_args_json(fn_copy["arguments"], arg_cap)
+                        tc_copy["function"] = fn_copy
+                    new_tcs.append(tc_copy)
+                m["tool_calls"] = new_tcs
+        elif role == "tool":
+            raw_tcid = str(m.get("tool_call_id") or "")
+            if raw_tcid in id_map or raw_tcid.startswith("agy_"):
+                safe_tcid = id_map.get(raw_tcid) or _sanitize_wire_call_id(raw_tcid)
+                m["tool_call_id"] = safe_tcid
+                if isinstance(m.get("content"), str):
+                    cap = _SETTLED_AGY_TOOL_CAP if (safe_tcid in settled_call_ids or is_settled) else _UNSETTLED_AGY_TOOL_CAP
+                    m["content"] = _compact_agy_tool_content(m["content"], cap)
+
+
+def _impl_build_api_messages(orig_fn: Callable[..., Any], agent: Any, messages: Any, *args: Any, **kwargs: Any) -> Any:
+    res = orig_fn(agent, messages, *args, **kwargs)
+    if (
+        isinstance(res, tuple)
+        and len(res) == 2
+        and isinstance(res[0], list)
+        and agent is not None
+        and not _is_agy_provider(getattr(agent, "provider", None))
+    ):
+        with contextlib.suppress(Exception):
+            _normalize_agy_replay_for_foreign_model(res[0])
+    return res
+
+
+def _patch_turn_context(tc: Any) -> None:
+    orig_fn = getattr(tc, "build_api_messages", None)
+    if not callable(orig_fn) or getattr(orig_fn, "_agy_shimmed", False):
+        return
+
+    @functools.wraps(orig_fn)
+    def _wrapped_build_api_messages(agent, messages, *args, **kwargs):
+        return _dispatch_call("build_api_messages", orig_fn, agent, messages, *args, **kwargs)
+
+    _wrapped_build_api_messages._agy_shimmed = True  # type: ignore[attr-defined]
+    _record_attr_patch("agent.turn_context", tc, "build_api_messages", _wrapped_build_api_messages)
+    tra = sys.modules.get("agent.turn_request_assembly")
+    if tra is not None and getattr(tra, "build_api_messages", None) is orig_fn:
+        _record_attr_patch("agent.turn_context", tra, "build_api_messages", _wrapped_build_api_messages)
+
+
+def _patch_turn_request_assembly(tra: Any) -> None:
+    cur_fn = getattr(tra, "build_api_messages", None)
+    if not callable(cur_fn) or getattr(cur_fn, "_agy_shimmed", False):
+        return
+    tc = sys.modules.get("agent.turn_context")
+    tc_fn = getattr(tc, "build_api_messages", None) if tc is not None else None
+    if callable(tc_fn) and getattr(tc_fn, "_agy_shimmed", False):
+        _record_attr_patch("agent.turn_request_assembly", tra, "build_api_messages", tc_fn)
+        return
+
+    @functools.wraps(cur_fn)
+    def _wrapped_tra_build_api_messages(agent, messages, *args, **kwargs):
+        return _dispatch_call("build_api_messages", cur_fn, agent, messages, *args, **kwargs)
+
+    _wrapped_tra_build_api_messages._agy_shimmed = True  # type: ignore[attr-defined]
+    _record_attr_patch("agent.turn_request_assembly", tra, "build_api_messages", _wrapped_tra_build_api_messages)
 
 
 # ── 5. Live Usage, Native Context, TPS, and /context Breakdown ───────────────────────────────
@@ -2553,6 +2927,7 @@ _TARGET_SPECS: dict[str, tuple[tuple[str, ...], Callable[[Any], None]]] = {
     "hermes_cli.runtime_provider_backends": (("_resolve_external_process_runtime",), _patch_runtime_provider_backends),
     "hermes_cli.runtime_provider": (("_resolve_external_process_runtime",), _patch_runtime_provider),
     "agent.agent_init": (("_build_client",), _patch_agent_init),
+    "agent.agent_runtime_helpers": (("switch_model", "_build_switched_client"), _patch_agent_runtime_helpers),
     "hermes_cli.inventory": (
         ("_external_process_signed_in", "build_models_payload", "_apply_usage", "_apply_capabilities"),
         _patch_inventory,
@@ -2561,6 +2936,8 @@ _TARGET_SPECS: dict[str, tuple[tuple[str, ...], Callable[[Any], None]]] = {
     "agent.conversation_loop": (("_turn_without_loop",), _patch_conversation_loop),
     "agent.turn_finalizer": (("_micro_compact_after_turn",), _patch_turn_finalizer),
     "agent.turn_context_compaction": (("run_turn_start_compaction",), _patch_turn_context_compaction),
+    "agent.turn_context": (("build_api_messages",), _patch_turn_context),
+    "agent.turn_request_assembly": (("build_api_messages",), _patch_turn_request_assembly),
     "gateway.local_viewer_events": (("wire", "_TURN_ATTRS"), _patch_local_viewer_events),
     "gateway.session_usage": (("usage_stats", "tui_usage", "snapshot_usage"), _patch_session_usage),
     "gateway.session_controls": (("AuthorityConnection",), _patch_session_controls),
@@ -2751,6 +3128,8 @@ def _refresh_dispatch_table() -> None:
         "resolve": _impl_resolve,
         "build_client": _impl_build_client,
         "load_tools": _impl_load_tools,
+        "build_switched_client": _impl_build_switched_client,
+        "switch_model": _impl_switch_model,
         "signed_in": _impl_signed_in,
         "build_models": _impl_build_models,
         "apply_usage": _impl_apply_usage,
@@ -2759,6 +3138,7 @@ def _refresh_dispatch_table() -> None:
         "turn_without_loop": _impl_turn_without_loop,
         "micro_compact": _impl_micro_compact,
         "run_turn_start_compaction": _impl_run_turn_start_compaction,
+        "build_api_messages": _impl_build_api_messages,
         "wire": _impl_wire,
         "usage_stats": _impl_usage_stats,
         "tui_usage": _impl_tui_usage,

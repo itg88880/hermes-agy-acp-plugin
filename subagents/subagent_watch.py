@@ -423,9 +423,16 @@ def _redact_tool_calls(tool_calls: Any) -> Any:
         if not isinstance(item, dict):
             continue
         copy_item = dict(item)
+        if isinstance(copy_item.get("id"), str):
+            clean_id = re.sub(r"_+", "_", re.sub(r"[^A-Za-z0-9_-]", "_", copy_item["id"].strip())).strip("_") or "agy_call"
+            copy_item["id"] = clean_id[:64]
+            copy_item.setdefault("call_id", copy_item["id"])
         fn = copy_item.get("function")
         if isinstance(fn, dict):
             copy_fn = dict(fn)
+            if isinstance(copy_fn.get("name"), str):
+                clean_name = re.sub(r"_+", "_", re.sub(r"[^A-Za-z0-9_-]", "_", copy_fn["name"].strip())).strip("_") or "agy_tool"
+                copy_fn["name"] = clean_name[:64]
             if isinstance(copy_fn.get("arguments"), str):
                 copy_fn["arguments"] = _safe_bounded_text(copy_fn["arguments"], _MAX_MIRROR_TOOL_CHARS)
             copy_item["function"] = copy_fn
@@ -446,10 +453,16 @@ def _db_append_child_message(
 ) -> None:
     if db is None or not child_sid:
         return
+    if role == "assistant" and content is None:
+        content = ""
     if isinstance(content, str):
         content = _safe_bounded_text(content, _MAX_MIRROR_CONTENT_CHARS)
     if isinstance(reasoning, str):
         reasoning = _safe_bounded_text(reasoning, _MAX_MIRROR_REASONING_CHARS)
+    if isinstance(tool_call_id, str) and tool_call_id:
+        tool_call_id = (re.sub(r"_+", "_", re.sub(r"[^A-Za-z0-9_-]", "_", tool_call_id.strip())).strip("_") or "agy_call")[:64]
+    if isinstance(tool_name, str) and tool_name:
+        tool_name = (re.sub(r"_+", "_", re.sub(r"[^A-Za-z0-9_-]", "_", tool_name.strip())).strip("_") or "agy_tool")[:64]
     if tool_calls is not None:
         tool_calls = _redact_tool_calls(tool_calls)
     try:
@@ -468,19 +481,17 @@ def _db_append_child_message(
         messages = getattr(db, "messages", None)
         if messages is not None and callable(getattr(messages, "append", None)):
             from persistence.conversation.messages import NewMessage
-            messages.append(
-                child_sid,
-                NewMessage.from_live(
-                    {
-                        "role": role,
-                        "content": content,
-                        "reasoning": reasoning,
-                        "tool_calls": tool_calls,
-                        "tool_call_id": tool_call_id,
-                        "tool_name": tool_name,
-                    }
-                ),
-            )
+            live_row: dict[str, Any] = {
+                "role": role,
+                "content": content,
+                "reasoning": reasoning,
+                "tool_calls": tool_calls,
+                "tool_call_id": tool_call_id,
+                "tool_name": tool_name,
+            }
+            if reasoning:
+                live_row["reasoning_content"] = reasoning
+            messages.append(child_sid, NewMessage.from_live(live_row))
     except Exception:
         logger.debug("agy subagent_watch: append child message failed (%s)", child_sid, exc_info=True)
 
