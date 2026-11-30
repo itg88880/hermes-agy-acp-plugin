@@ -102,7 +102,7 @@ HANDLE_LIMIT = 30
 MAX_REPORTED = 3
 MESSAGE_LIMIT = 288
 
-NOTE_PREFIX = "[Image omitted: "
+NOTE_PREFIX = "[Attachment omitted: "
 NOTE_SUFFIX = "]"
 
 _SIGNATURES = {
@@ -477,7 +477,7 @@ class _Build:
         return True
 
     # -- text -------------------------------------------------------------------------------
-    def note(self, reason: str, handle: str) -> None:
+    def note(self, reason: str, handle: str, *, prefix: str = NOTE_PREFIX) -> None:
         """Record a representation loss: a model-side hint here, and a USER-visible notice.
 
         The agent sees the prompt, not our transcript, so a note in the prompt alone would leave a
@@ -485,7 +485,7 @@ class _Build:
         """
         self.notices.append(f"{_clip(handle, HANDLE_LIMIT)} ({reason})")
         if not _mentioned(self.text, handle):
-            self._append({"type": "text", "text": _note(f"{reason}: {handle}")}, handle)
+            self._append({"type": "text", "text": _note(f"{reason}: {handle}", prefix=prefix)}, handle)
 
     # -- files ------------------------------------------------------------------------------
     def _file(self, part: _Part, handle: str) -> Optional[Path]:
@@ -541,6 +541,11 @@ class _Build:
 
     # -- images -----------------------------------------------------------------------------
     def image(self, part: _Part, handle: str) -> None:
+        if part.source.startswith(("http://", "https://")):
+            # Never downloaded here: the uri alone is the link (legal without image capability).
+            self._append(_link(part.source, handle, part.mime or None, None), handle)
+            self.note("linked, not read", part.source, prefix="[Image omitted: ")
+            return
         if not self.caps.image:
             self.fail(handle, _NO_CAP["image"])
             return
@@ -550,11 +555,6 @@ class _Build:
                 self.fail(handle, "not base64 data")
                 return
             self._image(info[0] or part.mime, info[1], None, handle)
-            return
-        if part.source.startswith(("http://", "https://")):
-            # Never downloaded here: the uri alone is the link.
-            self._append(_link(part.source, handle, part.mime or None, None), handle)
-            self.note("linked, not read", part.source)
             return
         resolved = self._file(part, handle)
         if resolved is None:
@@ -583,11 +583,12 @@ class _Build:
 
     # -- audio ------------------------------------------------------------------------------
     def audio(self, part: _Part, handle: str) -> None:
+        if part.source.startswith(("http://", "https://")):
+            self._append(_link(part.source, handle, part.mime or None, None), handle)
+            self.note("linked, not read", part.source, prefix="[Audio omitted: ")
+            return
         if not self.caps.audio:
             self.fail(handle, _NO_CAP["audio"])
-            return
-        if part.source.startswith("http://") or part.source.startswith("https://"):
-            self._append(_link(part.source, handle, part.mime or None, None), handle)
             return
         if part.source.startswith("data:"):
             info = _data_url(part.source)
@@ -639,6 +640,10 @@ class _Build:
         if not self.caps.embedded:
             self._append(_link(resolved.as_uri(), handle, mime or None, size), handle)
             self.note("agy takes no embedded context", handle)
+            return
+        if size is not None and size > MAX_TEXT_BYTES:
+            self._append(_link(resolved.as_uri(), handle, mime or None, size), handle)
+            self.note(f"linked, over the {_mib(MAX_TEXT_BYTES)} text limit", handle)
             return
         data = self._read(resolved, MAX_TEXT_BYTES, "text", handle)
         if data is None:
@@ -701,18 +706,26 @@ def _clip(text: str, limit: int) -> str:
     return cleaned if len(cleaned) <= limit else "…" + cleaned[-(limit - 1):]
 
 
-def _note(text: str) -> str:
-    return f"{NOTE_PREFIX}{_clip(text, NOTE_LIMIT)}{NOTE_SUFFIX}"
+def _note(text: str, *, prefix: str = NOTE_PREFIX) -> str:
+    return f"{prefix}{_clip(text, NOTE_LIMIT)}{NOTE_SUFFIX}"
 
 
 def _display(part: _Part) -> str:
-    """A short handle for a part: a ``data:`` URL collapses to its media type."""
-    for candidate in (part.name, part.source.rsplit("/", 1)[-1] if part.source else ""):
-        if candidate:
-            return candidate
-    if part.source.startswith("data:"):
-        return _mime_main(part.source[5:].split(";", 1)[0]) or "data url"
-    return part.source or "an attachment"
+    """A short handle for a part: a ``data:`` URL collapses to a clean placeholder."""
+    if part.name:
+        return part.name
+    src = part.source or ""
+    if src.startswith("data:"):
+        mime = _mime_main(src[5:].split(";", 1)[0]) or part.mime
+        if part.kind == "image" or mime.startswith("image/"):
+            return "inline image"
+        if part.kind == "audio" or mime.startswith("audio/"):
+            return "inline audio"
+        return "inline attachment"
+    tail = src.rsplit("/", 1)[-1] if src else ""
+    if tail:
+        return tail
+    return src or "an attachment"
 
 
 def _mentioned(text: str, handle: str) -> bool:

@@ -88,24 +88,34 @@ const quotaLine = (groups, name) => {
   if (!items.length) return '额度未知'
   return items.map(w => `${windowLabel(w.window)} ${percent(w)}`).join(' · ')
 }
-// The native picker still needs to refresh default and unbound choices after a switch.
-const invalidateDefaultModelOptions = (queryClient, vars) => {
+// The native picker still needs to refresh default, unbound, and handoff choices after a switch.
+const invalidateDefaultModelOptions = (queryClient, vars, {includeDefault = true, includeHandoff = true} = {}) => {
   const profileKey = String(vars.profile || '').trim() || 'default'
   const connKey = String(vars.connection || '').trim()
-  const unbound = new Set((vars.unboundSessionIds || []).filter(Boolean))
+  const targets = new Set()
+  if (includeDefault) {
+    targets.add('global')
+    for (const id of vars.unboundSessionIds || []) {
+      if (id) targets.add(id)
+    }
+  }
+  if (includeHandoff && vars.handoffRuntimeId) {
+    targets.add(vars.handoffRuntimeId)
+  }
+  if (!targets.size) return
   queryClient.invalidateQueries({
     predicate: query => {
       const key = query?.queryKey
       if (!Array.isArray(key) || key[0] !== 'model-options') return false
       if (key.length === 2) {
-        return key[1] === 'global' && profileKey === 'default' && (!connKey || connKey === 'local')
+        return targets.has('global') && key[1] === 'global' && profileKey === 'default' && (!connKey || connKey === 'local')
       }
       if (key.length < 3 || key[1] !== profileKey) return false
       const matchesConn = key[3] === 'owner'
         ? key[4] === connKey
         : key.length === 3 && (!connKey || connKey === 'local')
       if (!matchesConn) return false
-      return key[2] === 'global' || (typeof key[2] === 'string' && unbound.has(key[2]))
+      return typeof key[2] === 'string' && targets.has(key[2])
     }
   })
 }
@@ -199,16 +209,34 @@ const fmtHeatCountdown = remMs => {
   return `${m}:${String(s).padStart(2, '0')}`
 }
 
-const heatClockSkewMs = heat => {
+const heatFetchedAt = new WeakMap()
+
+const heatClockSkewMs = (heat, fetchedAtMs = null) => {
   const serverNow = Number(heat?.server_now_ms)
-  return Number.isFinite(serverNow) && serverNow > 0 ? (Date.now() - serverNow) : 0
+  if (!Number.isFinite(serverNow) || serverNow <= 0) return 0
+  let receivedAt = Number(fetchedAtMs ?? heat?.fetched_at_ms ?? heat?.fetchedAtMs)
+  if (!Number.isFinite(receivedAt) || receivedAt <= 0) {
+    if (heat && typeof heat === 'object') {
+      receivedAt = heatFetchedAt.get(heat)
+      if (!receivedAt) {
+        receivedAt = Date.now()
+        heatFetchedAt.set(heat, receivedAt)
+      }
+    } else {
+      receivedAt = Date.now()
+    }
+  }
+  return receivedAt - serverNow
 }
 
-function CacheHeatCountdown({heat, mode = 'chip'}) {
+function CacheHeatCountdown({heat, fetchedAtMs = null, mode = 'chip'}) {
   const ts = Number(heat?.last_step_ts_ms)
   const ttlMs = Number(heat?.ttl_ms) || FIVE_MIN
   const valid = Number.isFinite(ts) && ts > 0
-  const skewMs = React.useMemo(() => heatClockSkewMs(heat), [heat?.last_step_ts_ms, heat?.server_now_ms])
+  const skewMs = React.useMemo(
+    () => heatClockSkewMs(heat, fetchedAtMs),
+    [heat?.last_step_ts_ms, heat?.server_now_ms, heat?.fetched_at_ms, heat?.fetchedAtMs, fetchedAtMs]
+  )
   const adjustedTs = valid ? (ts + skewMs) : 0
   const [now, setNow] = React.useState(() => Date.now())
 
@@ -333,6 +361,18 @@ const fmtUsd = value => {
   return value >= 100 ? `$${value.toFixed(1)}` : `$${value.toFixed(2)}`
 }
 
+const fmtUsageCost = bucket => {
+  const usd = bucket?.cost_usd
+  const unpriced = Number(bucket?.unpriced_requests) || 0
+  if (unpriced > 0) {
+    if (typeof usd === 'number' && Number.isFinite(usd) && usd > 0) {
+      return `已估 ${fmtUsd(usd)} + ${unpriced}次未定价`
+    }
+    return `含${unpriced}次未定价请求`
+  }
+  return fmtUsd(usd)
+}
+
 const fmtCny = value => {
   if (typeof value !== 'number' || !Number.isFinite(value) || value <= 0) return ''
   return value >= 100 ? `¥${Math.round(value)}` : `¥${value.toFixed(1)}`
@@ -409,7 +449,8 @@ const IDLE_GATEWAY_ATOM = atom('idle')
 const runtimeModelKey = (connection, profile, runtimeId, sessionId, draftModel) =>
   ['agy-acp-spike', 'runtime-model', connection, profile, runtimeId, sessionId, runtimeId ? null : draftModel]
 
-function readCachedModelOptions(queryClient, profile, runtimeId, connection) {
+function readCachedModelOptions(queryClient, profile, runtimeId, connection, sessionId = null) {
+  if (!runtimeId && sessionId) return null
   const profileKey = String(profile || '').trim() || 'default'
   const connKey = String(connection || '').trim()
   const scope = runtimeId || 'global'
@@ -422,7 +463,8 @@ function readCachedModelOptions(queryClient, profile, runtimeId, connection) {
   for (const key of keys) {
     const data = queryClient.getQueryData(key)
     if (data && typeof data === 'object' && (data.provider || Array.isArray(data.providers))) {
-      return data
+      const updatedAt = Number(queryClient.getQueryState?.(key)?.dataUpdatedAt) || 0
+      return {data, updatedAt}
     }
   }
   return null
@@ -472,7 +514,9 @@ function useAgyScope() {
   const owned = gateway === 'open' && !!connection && owner?.connectionId === connection && owner.profile === profile
   const info = !!runtimeId && lastInfo?.runtimeId === runtimeId && lastInfo?.connectionId === connection && lastInfo?.profile === profile
     ? lastInfo : null
-  const cachedOptions = readCachedModelOptions(queryClient, profile, runtimeId, connection)
+  const cachedEntry = readCachedModelOptions(queryClient, profile, runtimeId, connection, sessionId)
+  const cachedOptions = cachedEntry?.data || null
+  const cachedUpdatedAt = Number(cachedEntry?.updatedAt) || 0
   const cachedProvider = typeof cachedOptions?.provider === 'string' && cachedOptions.provider ? cachedOptions.provider : null
   const options = useQuery({
     queryKey: runtimeModelKey(connection, profile, runtimeId, sessionId, hostModel),
@@ -485,12 +529,14 @@ function useAgyScope() {
         providers: Array.isArray(result?.providers) ? result.providers : []
       }
     },
-    enabled: owned && !directProvider && !info?.provider && !cachedProvider && (!!runtimeId || !sessionId) && typeof host.request === 'function',
+    enabled: owned && !directProvider && !cachedProvider && !info?.provider && (!!runtimeId || !sessionId) && typeof host.request === 'function',
     staleTime: 60_000, retry: false, refetchOnWindowFocus: false
   })
-  const inferred = !runtimeId ? inferProviderFromCatalog(cachedOptions || options.data, hostModel) : null
+  const inferred = !runtimeId && !sessionId ? inferProviderFromCatalog(cachedOptions || options.data, hostModel) : null
+  const preferInfo = !!info?.provider && (!cachedProvider || (cachedUpdatedAt > 0 && (info.updatedAt || 0) > cachedUpdatedAt))
+  const sessionProvider = preferInfo ? info.provider : (cachedProvider || info?.provider)
   const provider = runtimeId
-    ? (directProvider || info?.provider || cachedProvider || options.data?.provider)
+    ? (directProvider || sessionProvider || options.data?.provider)
     : (directProvider || cachedProvider || inferred || options.data?.provider)
   return {active: owned && provider === 'agy-acp', connection, profile, sessionId, runtimeId}
 }
@@ -507,6 +553,7 @@ function Chip({ctx, connection, profile, sessionId, runtimeId}) {
   const triggerRef = React.useRef(null)
   const [open, setOpen] = React.useState(false)
   const [notice, setNotice] = React.useState(null)
+  const [conflictLock, setConflictLock] = React.useState(null)
   const [selected, select] = React.useState(() => ctx.storage.get('quotaGroup', 'Gemini Models'))
   const [usageScope, setUsageScope] = React.useState(() => ctx.storage.get('usageScope', 'all'))
   const titleId = React.useId()
@@ -528,7 +575,14 @@ function Chip({ctx, connection, profile, sessionId, runtimeId}) {
     [connection, profile, sessionId])
   const binding = useQuery({
     queryKey: bindingKey,
-    queryFn: () => ctx.rest(`/accounts/session?session_id=${encodeURIComponent(sessionId)}`, {timeoutMs: 10_000}),
+    queryFn: async () => {
+      const res = await ctx.rest(`/accounts/session?session_id=${encodeURIComponent(sessionId)}`, {timeoutMs: 10_000})
+      const fetchedAtMs = Date.now()
+      if (res && typeof res === 'object' && res.cache_heat && typeof res.cache_heat === 'object') {
+        return {...res, cache_heat: {...res.cache_heat, fetched_at_ms: fetchedAtMs}}
+      }
+      return res
+    },
     // A negative read may predate the first turn. Revisiting that chat should
     // recheck it, including if its first turn finished in the background.
     // While a turn is actively running, poll locally every 10s so the 5-min
@@ -578,16 +632,18 @@ function Chip({ctx, connection, profile, sessionId, runtimeId}) {
     ? boundRow.groups
     : (sameAsActive && defaultGroups.length ? defaultGroups : [])
   const displayGroups = bound ? boundGroups : defaultGroups
-  const effectiveGroups = displayGroups.length ? displayGroups : defaultGroups
+  const effectiveGroups = displayGroups
   const boundPending = bound && !boundGroups.length && (
     roster.isPending ||
     boundRow?.status === 'pending' ||
     (sameAsActive && (query.isPending || query.data?.status === 'pending'))
   )
   const defaultPending = !bound && !defaultGroups.length && (query.isPending || query.data?.status === 'pending')
+  const activeStatus = bound ? (boundRow?.status || (sameAsActive ? query.data?.status : null)) : query.data?.status
+  const isFailureStatus = st => st === 'unavailable' || st === 'error' || st === 'failed'
   const quotaReadFailed = bound
-    ? (!boundGroups.length && (roster.isError || (sameAsActive && query.isError)))
-    : (!defaultGroups.length && query.isError)
+    ? (!boundGroups.length && (roster.isError || isFailureStatus(boundRow?.status) || (sameAsActive && (query.isError || isFailureStatus(query.data?.status)))))
+    : (!defaultGroups.length && (query.isError || isFailureStatus(query.data?.status)))
   const effectiveAccount = bound
     ? (boundRow || {id: boundId, email: null, label: boundLabel, tier: '', system: boundId === 'system'})
     : (query.data?.account || {id: query.data?.active_id, email: null, label: query.data?.label, tier: query.data?.tier || '', system: !!query.data?.system})
@@ -612,15 +668,16 @@ function Chip({ctx, connection, profile, sessionId, runtimeId}) {
     if (defaultGroups.length && exhausted(defaultGroups)) shortage = ' · 额度不足'
   }
   const text = `AGY ${quotaTail}`
-  const stale = (query.isError || (bound && roster.isError)) && !quotaReadFailed && (bound ? boundGroups.length : defaultGroups.length) ? ' · 上次' : ''
+  const stale = (query.isError || (bound && roster.isError) || activeStatus === 'stale') && !quotaReadFailed && (bound ? boundGroups.length : defaultGroups.length) ? ' · 上次' : ''
   const boundChecked = stamp(boundRow?.checked_at)
-  const tipGroups = displayGroups.length ? displayGroups : defaultGroups
+  const tipGroups = displayGroups
   const tipUsage = (bound ? boundRow?.usage : query.data?.usage) || (sameAsActive ? query.data?.usage : null)
   const defaultTierMeta = tierMetaOf(query.data?.tier || query.data?.account?.tier)
   const rawHeat = bound ? binding.data?.cache_heat : null
+  const heatFetchedAtMs = binding.dataUpdatedAt || rawHeat?.fetched_at_ms || null
   const hasHeat = Number.isFinite(Number(rawHeat?.last_step_ts_ms)) && Number(rawHeat?.last_step_ts_ms) > 0
   const boundDisp = boundRow?.email || boundLabel
-  const defaultDisp = query.data?.account?.email || query.data?.label || '读取中'
+  const defaultDisp = query.data?.account?.email || query.data?.label || (query.data?.managed_only ? '未选默认账号' : '读取中')
   const showSeparateDefault = !!sessionId && ((bound && !sameAsActive) || !bound)
   const tipDivider = {borderTop: '1px solid var(--ui-stroke-tertiary)', margin: '5px 0'}
   const tipRow = {display: 'flex', alignItems: 'baseline', justifyContent: 'space-between', gap: '12px', lineHeight: '1.45'}
@@ -629,6 +686,7 @@ function Chip({ctx, connection, profile, sessionId, runtimeId}) {
   const checkedAt = bound ? (boundRow?.checked_at || (sameAsActive ? query.data?.checked_at : null)) : query.data?.checked_at
   const checkedStamp = stamp(checkedAt)
   const quotaErr = query.isError ? query.error : (bound && roster.isError ? roster.error : null)
+  const quotaUnavailable = !quotaErr && isFailureStatus(activeStatus) && !(bound && binding.data?.missing)
 
   const tipContent = jsxs('div', {
     style: {minWidth: '256px', maxWidth: '312px', fontSize: '11.5px', lineHeight: '1.45', fontWeight: 400, color: 'var(--ui-text-primary)', fontVariantNumeric: 'tabular-nums'},
@@ -652,32 +710,41 @@ function Chip({ctx, connection, profile, sessionId, runtimeId}) {
         jsx('span', {style: {color: 'var(--ui-text-secondary)', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap'}, children: `${defaultDisp}${defaultTierMeta ? ` [${defaultTierMeta.label}]` : ''}`}, 'def-v')
       ]}, 'r-def'),
       bindingUnknown && jsx('div', {style: {fontSize: '10.5px', color: 'var(--ui-text-tertiary)', marginTop: '2px'}, children: '会话归属读取失败，暂显示默认账号'}, 'r-unk'),
-      quotaErr && jsxs('div', {
+      (quotaErr || quotaUnavailable) && jsxs('div', {
         style: {display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '8px', fontSize: '10.5px', color: '#f87171', marginTop: '3px'},
         children: [
-          jsx('span', {style: {minWidth: 0, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap'}, children: `AGY 额度读取失败：${errorText(quotaErr)}`}, 'qerr-t'),
+          jsx('span', {
+            style: {minWidth: 0, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap'},
+            children: quotaErr ? `AGY 额度读取失败：${errorText(quotaErr)}` : `AGY 额度状态：${statusOf(activeStatus)[0]}`
+          }, 'qerr-t'),
           jsx('button', {
             type: 'button',
+            'data-agy-quota-retry': '',
             onClick: e => { e.stopPropagation(); query.refetch(); if (bound) roster.refetch() },
             style: {flexShrink: 0, textDecoration: 'underline', cursor: 'pointer', color: 'var(--ui-text-primary)', background: 'transparent', border: 'none', padding: 0, fontSize: '10.5px'},
             children: '重试'
           }, 'qerr-r')
         ]
       }, 'r-qerr'),
-      tipGroups.length > 0 && jsx('div', {style: tipDivider}, 'd1'),
-      ...tipGroups.map(g => {
-        const items = sortWindows(g)
-        const summary = items.length ? items.map(w => {
-          const cd = fmtReset(w.reset_at)
-          return `${windowLabel(w.window)} ${percent(w)}${cd ? ` (${cd.replace(/后$/, '')})` : ''}`
-        }).join(' · ') : '额度未知'
-        return jsxs('div', {style: tipRow, children: [
-          jsx('span', {style: tipMuted, children: groupLabel(g.name)}, 'gk'),
-          jsx('span', {style: tipVal, children: summary}, 'gv')
-        ]}, `g-${g.name}`)
-      }),
+      (tipGroups.length > 0 || bound) && jsx('div', {style: tipDivider}, 'd1'),
+      ...(tipGroups.length > 0
+        ? tipGroups.map(g => {
+            const items = sortWindows(g)
+            const summary = items.length ? items.map(w => {
+              const cd = fmtReset(w.reset_at)
+              return `${windowLabel(w.window)} ${percent(w)}${cd ? ` (${cd.replace(/后$/, '')})` : ''}`
+            }).join(' · ') : '额度未知'
+            return jsxs('div', {style: tipRow, children: [
+              jsx('span', {style: tipMuted, children: groupLabel(g.name)}, 'gk'),
+              jsx('span', {style: tipVal, children: summary}, 'gv')
+            ]}, `g-${g.name}`)
+          })
+        : (bound ? [jsxs('div', {style: tipRow, children: [
+            jsx('span', {style: tipMuted, children: '账号额度'}, 'gk'),
+            jsx('span', {style: tipVal, children: quotaTail}, 'gv')
+          ]}, 'g-bound-empty')] : [])),
       (hasHeat || (tipUsage?.all && (tipUsage.all.requests > 0 || tipUsage.all.total_tokens > 0))) && jsx('div', {style: tipDivider}, 'd2'),
-      hasHeat && jsx(CacheHeatCountdown, {heat: rawHeat, mode: 'tip'}, 'r-heat'),
+      hasHeat && jsx(CacheHeatCountdown, {heat: rawHeat, fetchedAtMs: heatFetchedAtMs, mode: 'tip'}, 'r-heat'),
       tipUsage?.all && (tipUsage.all.requests > 0 || tipUsage.all.total_tokens > 0) && (() => {
         const a = tipUsage.all
         const t = tipUsage.today
@@ -685,11 +752,11 @@ function Chip({ctx, connection, profile, sessionId, runtimeId}) {
         return jsxs(React.Fragment, {children: [
           jsxs('div', {style: tipRow, children: [
             jsx('span', {style: tipMuted, children: '账号累计'}, 'uk'),
-            jsx('span', {style: tipVal, children: `${a.requests}次 · ${compactTok(a.total_tokens)} · ${fmtUsd(a.cost_usd)}${cny ? ` (${cny})` : ''}`}, 'uv')
+            jsx('span', {style: tipVal, children: `${a.requests}次 · ${compactTok(a.total_tokens)} · ${fmtUsageCost(a)}${cny ? ` (${cny})` : ''}`}, 'uv')
           ]}, 'r-uall'),
           t && t.requests > 0 && jsxs('div', {style: tipRow, children: [
             jsx('span', {style: tipMuted, children: '今日消耗'}, 'tk'),
-            jsx('span', {style: tipVal, children: `${t.requests}次 · ${compactTok(t.total_tokens)} · ${fmtUsd(t.cost_usd)}`}, 'tv')
+            jsx('span', {style: tipVal, children: `${t.requests}次 · ${compactTok(t.total_tokens)} · ${fmtUsageCost(t)}`}, 'tv')
           ]}, 'r-utoday'),
           typeof a.cache_hit_pct === 'number' && jsxs('div', {style: tipRow, children: [
             jsx('span', {style: tipMuted, children: '账号缓存'}, 'mk'),
@@ -736,10 +803,18 @@ function Chip({ctx, connection, profile, sessionId, runtimeId}) {
       }
       queryClient.invalidateQueries({queryKey: ['agy-acp-spike', 'plan-quota', vars.connection, vars.profile]})
       if (data?.handoff?.changed) applyBoundAccountCache(vars, data.handoff.account_id || vars.accountId, data.handoff.label || vars.label)
-      if (data?.changed !== false || data?.handoff?.changed) invalidateDefaultModelOptions(queryClient, vars)
+      const defaultChanged = data?.changed !== false
+      const handoffChanged = !!data?.handoff?.changed
+      if (defaultChanged || handoffChanged) {
+        invalidateDefaultModelOptions(queryClient, vars, {
+          includeDefault: defaultChanged,
+          includeHandoff: handoffChanged
+        })
+      }
       return data
     },
     onSuccess: (data, vars) => {
+      setConflictLock(null)
       if (!scoped(vars)) return
       if (data?.handoff?.changed) {
         setNotice({kind: 'success', text: `已切至 ${vars.label} 并接力本会话（原轨迹无损迁移，热窗内可续吃缓存）。`})
@@ -755,8 +830,25 @@ function Chip({ctx, connection, profile, sessionId, runtimeId}) {
     onError: (error, vars) => {
       if (!scoped(vars)) return
       if (conflictOf(error)) {
-        setNotice({kind: 'conflict', text: '账号列表已变化（版本不一致），已重新读取，请再次确认。'})
+        setConflictLock({connection: vars.connection, profile: vars.profile, revision: vars.revision})
         queryClient.invalidateQueries({queryKey: ['agy-acp-spike', 'accounts', vars.connection, vars.profile]})
+        queryClient.invalidateQueries({queryKey: ['agy-acp-spike', 'plan-quota', vars.connection, vars.profile]})
+        const targetSid = vars.handoffSessionId || vars.expectedSessionId
+        if (targetSid) {
+          queryClient.invalidateQueries({
+            queryKey: ['agy-acp-spike', 'session-account', vars.connection, vars.profile, targetSid],
+            exact: true
+          })
+        }
+        if (vars.handoffSessionId && vars.handoffRuntimeId) {
+          invalidateDefaultModelOptions(queryClient, vars, {includeDefault: false, includeHandoff: true})
+        }
+        setNotice({
+          kind: 'conflict',
+          text: vars.handoffSessionId
+            ? '账号列表版本已变化（409），已同步刷新列表与本会话当前归属；请核对最新状态后再确认。'
+            : '账号列表已变化（版本不一致），已重新读取，请再次确认。'
+        })
       } else {
         setNotice({kind: 'error', text: `切换失败：${errorText(error)}。选择已保留，可重试。`})
       }
@@ -820,7 +912,7 @@ function Chip({ctx, connection, profile, sessionId, runtimeId}) {
             },
             children: effectiveTier.label
           }, 'tier'),
-          hasHeat && jsx(CacheHeatCountdown, {heat: rawHeat, mode: 'chip'}, 'heat'),
+          hasHeat && jsx(CacheHeatCountdown, {heat: rawHeat, fetchedAtMs: heatFetchedAtMs, mode: 'chip'}, 'heat'),
           jsx('span', {children: `${quotaTail}${shortage}${stale}`}, 'q')
         ]
       })})
@@ -837,21 +929,24 @@ function Chip({ctx, connection, profile, sessionId, runtimeId}) {
         ctx, connection, profile, titleId, groups: effectiveGroups, selected: pickGroup(effectiveGroups, selected)?.name,
         onPickGroup: name => { select(name); ctx.storage.set('quotaGroup', name) },
         usageScope, onPickUsageScope: s => { setUsageScope(s); ctx.storage.set('usageScope', s) },
-        activeFallback: query.data?.active_id || null, quotaLabel: query.data?.label || null,
-        onChanged: invalidateQuota, select: selectAccount, handoff: handoffAccount, sessionBusy, notice, setNotice, scoped,
+        activeFallback: Object.prototype.hasOwnProperty.call(query.data || {}, 'active_id') ? query.data.active_id : null,
+        quotaLabel: query.data?.label || null, queryManagedOnly: !!query.data?.managed_only,
+        onChanged: invalidateQuota, select: selectAccount, handoff: handoffAccount, sessionBusy,
+        notice, setNotice, conflictLock, onClearConflictLock: () => setConflictLock(null), scoped,
         binding: binding.data || null, boundId, boundLabel, boundRow, bindingKnown, bindingUnknown,
-        rawHeat, hasHeat, sessionId, runtimeId, contentRef
+        rawHeat, heatFetchedAtMs, hasHeat, sessionId, runtimeId, contentRef
       })}, 'content')
   ]})
 }
 
-function AccountPopover({ctx, connection, profile, titleId, groups, selected, onPickGroup, usageScope, onPickUsageScope, activeFallback, quotaLabel, onChanged, select, handoff, sessionBusy, notice, setNotice, scoped, binding, boundId, boundLabel, boundRow, bindingKnown, bindingUnknown, rawHeat, hasHeat, sessionId, runtimeId, contentRef}) {
+function AccountPopover({ctx, connection, profile, titleId, groups, selected, onPickGroup, usageScope, onPickUsageScope, activeFallback, quotaLabel, queryManagedOnly, onChanged, select, handoff, sessionBusy, notice, setNotice, conflictLock, onClearConflictLock, scoped, binding, boundId, boundLabel, boundRow, bindingKnown, bindingUnknown, rawHeat, heatFetchedAtMs, hasHeat, sessionId, runtimeId, contentRef}) {
   const hasSession = !!sessionId
   const scope = scopeKey(connection, profile)
   const [stagedId, setStagedId] = React.useState(null)
   const [attempt, setAttemptState] = React.useState(() => attempts.get(scope) || null)
   const [loginPending, setLoginPending] = React.useState(false)
   const [cancelPending, setCancelPending] = React.useState(false)
+  const [refreshPending, setRefreshPending] = React.useState(false)
   const [loginError, setLoginError] = React.useState(null)
   const attemptRef = React.useRef(attempt)
   attemptRef.current = attempt
@@ -872,8 +967,16 @@ function AccountPopover({ctx, connection, profile, titleId, groups, selected, on
   const queryClient = useQueryClient()
   const roster = useQuery(rosterQueryOptions(ctx, connection, profile, true))
   const refreshAll = async () => {
-    try { await ctx.rest('/accounts/refresh', {method: 'POST', body: {}}) } catch {}
-    roster.refetch(); onChanged()
+    if (refreshPending) return
+    setRefreshPending(true)
+    try {
+      await ctx.rest('/accounts/refresh', {method: 'POST', body: {}, timeoutMs: 25_000})
+      await Promise.allSettled([roster.refetch(), onChanged()])
+    } catch (error) {
+      setNotice({kind: 'error', text: `刷新失败：${errorText(error)}`})
+    } finally {
+      setRefreshPending(false)
+    }
   }
   const subagentMode = roster.data?.subagent_mode === 'hermes' ? 'hermes' : 'acp'
   const switchSubagentMode = useMutation({
@@ -935,7 +1038,9 @@ function AccountPopover({ctx, connection, profile, titleId, groups, selected, on
   })
   const accounts = Array.isArray(roster.data?.accounts) ? roster.data.accounts : []
   const revision = roster.data?.revision
-  const activeId = roster.data?.active_id ?? activeFallback
+  const managedOnly = roster.data ? !!roster.data.managed_only : !!queryManagedOnly
+  const hasExplicitActiveId = !!roster.data && Object.prototype.hasOwnProperty.call(roster.data, 'active_id')
+  const activeId = hasExplicitActiveId ? roster.data.active_id : activeFallback
   const active = accounts.find(a => a.id === activeId)
   const boundEmail = accounts.find(a => a.id === boundId)?.email
   const staged = accounts.find(a => a.id === stagedId) || null
@@ -944,15 +1049,32 @@ function AccountPopover({ctx, connection, profile, titleId, groups, selected, on
   const message = notice?.text || null
   const pricing = roster.data?.pricing || null
 
+  React.useEffect(() => {
+    if (
+      conflictLock &&
+      conflictLock.connection === connection &&
+      conflictLock.profile === profile &&
+      !roster.isFetching &&
+      !roster.isError &&
+      revision !== undefined &&
+      revision !== null &&
+      revision !== conflictLock.revision
+    ) {
+      onClearConflictLock?.()
+    }
+  }, [conflictLock, connection, profile, revision, roster.isFetching, roster.isError])
+
   // If the current active account is low (<20%), highlight the best backup among other accounts.
   const activeMin = active ? minRemainingOf(active.groups) : null
   let recommendedId = null
   if (accounts.length > 1 && activeMin !== null && activeMin < 0.2) {
-    let bestScore = activeMin
+    let bestScore = -1
     for (const a of accounts) {
       if (a.id === activeId) continue
+      if (a.status === 'error' || a.status === 'unavailable' || a.status === 'failed' || a.status === 'disabled' || a.status === 'expired' || a.status === 'needs_login' || a.status === 'signed_out') continue
       const score = minRemainingOf(a.groups)
-      if (score !== null && score > bestScore + 0.1) {
+      if (score === null || score <= activeMin + 0.1) continue
+      if (score > bestScore || (score === bestScore && String(a.id) < String(recommendedId))) {
         bestScore = score
         recommendedId = a.id
       }
@@ -1050,7 +1172,8 @@ function AccountPopover({ctx, connection, profile, titleId, groups, selected, on
   }, [attempt?.id, attempt?.status])
 
   const busy = select.isPending || handoff.isPending || loginPending || cancelPending
-  const canConfirmDefault = !!staged && staged.id !== activeId && revision !== undefined && revision !== null && !busy
+  const conflictPending = !!conflictLock && conflictLock.connection === connection && conflictLock.profile === profile && (roster.isFetching || roster.isError || revision === conflictLock.revision)
+  const canConfirmDefault = !!staged && staged.id !== activeId && revision !== undefined && revision !== null && !busy && !conflict && !conflictPending
   const canHandoffToStaged = !!staged && !!boundId && !binding?.missing && staged.id !== boundId && !busy && !sessionBusy
   const stagedShort = staged ? (shortAccountTag(staged.email || staged.label) || staged.email || staged.label) : ''
   const confirmLabel = staged ? `确认切换到 ${staged.email || staged.label}` : '确认切换'
@@ -1091,11 +1214,13 @@ function AccountPopover({ctx, connection, profile, titleId, groups, selected, on
     if (hasSession && bindingKnown && !boundId) {
       if (typeof runtimeId === 'string' && runtimeId) unboundSessionIds.push(runtimeId)
     }
+    const handoffRuntimeId = withHandoff && typeof runtimeId === 'string' && runtimeId ? runtimeId : null
     select.mutate({
       accountId: staged.id, revision, label: staged.email || staged.label || staged.id, connection, profile,
       expectedSessionId: sessionId,
       boundId, boundLabel: boundEmail || boundLabel || null, unboundSessionIds,
-      handoffSessionId: withHandoff ? sessionId : null
+      handoffSessionId: withHandoff ? sessionId : null,
+      handoffRuntimeId
     })
   }
 
@@ -1193,8 +1318,8 @@ function AccountPopover({ctx, connection, profile, titleId, groups, selected, on
         variant: 'outline', size: 'micro', type: 'button', 'data-agy-add-account': '', disabled: busy,
         onClick: startLogin, children: loginPending ? '启动中…' : '+ 添加'
       }, 'add-top'),
-      jsx(Button, {variant: 'text', size: 'micro', type: 'button', 'data-agy-accounts-refresh': '', disabled: roster.isFetching,
-        onClick: refreshAll, children: roster.isFetching ? '刷新中…' : '刷新'}, 'refresh')
+      jsx(Button, {variant: 'text', size: 'micro', type: 'button', 'data-agy-accounts-refresh': '', disabled: refreshPending || roster.isFetching,
+        onClick: refreshAll, children: (refreshPending || roster.isFetching) ? '刷新中…' : '刷新'}, 'refresh')
     ]}, 'header'),
     showScopeBanner && (boundId || (hasSession && bindingUnknown)
       ? jsxs('div', {'data-agy-scope-summary': boundId ? 'bound' : 'unknown', role: 'status',
@@ -1228,9 +1353,9 @@ function AccountPopover({ctx, connection, profile, titleId, groups, selected, on
           style: {fontSize: '10.5px', padding: '4px 8px', margin: '0 10px 6px', borderRadius: '4px', background: 'var(--ui-bg-quaternary)', color: 'var(--ui-text-secondary)'},
           children: [
           jsx('span', {className: 'font-medium text-(--ui-text-primary)', children: '新会话：'}, 'label'),
-          jsx('span', {children: `将使用默认账号 ${active?.email || active?.label || '—'}`}, 'value')
+          jsx('span', {children: `将使用默认账号 ${active?.email || active?.label || (managedOnly ? '未选择' : '—')}`}, 'value')
         ]}, 'scope-summary')),
-    hasHeat && jsx(CacheHeatCountdown, {heat: rawHeat, mode: 'popover'}, 'session-heat'),
+    hasHeat && jsx(CacheHeatCountdown, {heat: rawHeat, fetchedAtMs: heatFetchedAtMs, mode: 'popover'}, 'session-heat'),
     (groups.length > 1 || hasAnyUsage) && jsxs('div', {
       className: 'flex items-center justify-between gap-2 px-3 pb-1.5',
       children: [
@@ -1292,12 +1417,19 @@ function AccountPopover({ctx, connection, profile, titleId, groups, selected, on
             setAccountTier.mutate({accountId: a.id, tier: nextTierOf(a.tier), prevTier: a.tier || ''})
           }
         }, a.id))}, 'rows'),
-      !accounts.length && !roster.isPending && (!roster.isError || !!roster.data) && jsxs('div', {'data-agy-system-login': '', className: 'mx-1 rounded-[3px] border border-(--ui-stroke-secondary) px-2 py-1.5', children: [
-        jsx('div', {className: 'font-medium text-(--ui-text-secondary)', children: '当前系统登录（未保存为账号）'}, 'title'),
-        jsx('div', {className: 'mt-0.5 text-[0.6875rem] text-(--ui-text-tertiary)', children:
-          roster.data?.login_note || (quotaLabel ? `新聊天的默认是 ${quotaLabel}，不在已保存列表；切换后不会被保留，已有会话各自账号不受影响。` : 'agy 使用本机系统登录；添加账号后才会出现在这里。')}, 'note'),
-        jsx('div', {className: 'mt-1 text-[0.625rem] text-(--ui-text-quaternary)', children: '系统登录不是已保存账号，也没有可切换的额度记录。'}, 'sep')
-      ]}, 'system'),
+      !accounts.length && !roster.isPending && (!roster.isError || !!roster.data) && (managedOnly
+        ? jsxs('div', {'data-agy-managed-empty': '', className: 'mx-1 rounded-[3px] border border-(--ui-stroke-secondary) px-2 py-1.5', children: [
+            jsx('div', {className: 'font-medium text-(--ui-text-secondary)', children: '隔离模式（暂无已保存账号）'}, 'title'),
+            jsx('div', {className: 'mt-0.5 text-[0.6875rem] text-(--ui-text-tertiary)', children:
+              roster.data?.login_note || '当前启用 managed-only 隔离模式，不回落系统登录；请先添加至少一个沙箱账号。'}, 'note')
+          ]}, 'managed-empty')
+        : jsxs('div', {'data-agy-system-login': '', className: 'mx-1 rounded-[3px] border border-(--ui-stroke-secondary) px-2 py-1.5', children: [
+            jsx('div', {className: 'font-medium text-(--ui-text-secondary)', children: '当前系统登录（未保存为账号）'}, 'title'),
+            jsx('div', {className: 'mt-0.5 text-[0.6875rem] text-(--ui-text-tertiary)', children:
+              roster.data?.login_note || (quotaLabel ? `新聊天的默认是 ${quotaLabel}，不在已保存列表；切换后不会被保留，已有会话各自账号不受影响。` : 'agy 使用本机系统登录；添加账号后才会出现在这里。')}, 'note'),
+            jsx('div', {className: 'mt-1 text-[0.625rem] text-(--ui-text-quaternary)', children: '系统登录不是已保存账号，也没有可切换的额度记录。'}, 'sep')
+          ]}, 'system')),
+      managedOnly && activeId === null && !!accounts.length && jsx('div', {'data-agy-unselected-managed': '', className: 'mx-1 mt-1 text-[0.6875rem] text-amber-600 dark:text-amber-300', children: '当前隔离 profile 尚未选择默认账号：请先选中并确认一个账号。'}, 'unselected-managed'),
       activeId && accounts.length && !active && jsx('div', {'data-agy-unmanaged-active': '', className: 'mx-1 mt-1 text-[0.6875rem] text-amber-600 dark:text-amber-300', children: '新聊天的默认账号不在已保存列表（系统登录）：确认切换后才会保存为账号。'}, 'unmanaged'),
       roster.data && roster.data.login_available !== true && roster.data.login_note && !!accounts.length &&
         jsx('div', {className: 'mx-1 mt-1 text-[0.6875rem] text-(--ui-text-tertiary)', children: roster.data.login_note}, 'login-note')
@@ -1559,7 +1691,7 @@ function AccountRow({account, selectedGroup, accountCount, usageScope, isDefault
                   jsx('span', {className: 'font-medium', children: compactTok(usage.total_tokens)}, 'tok')
                 ]}, 'left'),
                 jsxs('span', {className: 'shrink-0 font-medium text-(--ui-text-primary)', children: [
-                  jsx('span', {children: fmtUsd(usage.cost_usd)}, 'usd'),
+                  jsx('span', {children: fmtUsageCost(usage)}, 'usd'),
                   cny && jsx('span', {className: 'ml-1 text-[0.5625rem] font-normal text-(--ui-text-quaternary)', children: cny}, 'cny')
                 ]}, 'cost')
               ]}, 'main'),
@@ -1649,7 +1781,7 @@ export default { id: 'agy-acp-spike', name: 'Antigravity ACP', register(ctx) {
           owner.connectionId !== state?.connectionId?.get?.() || owner.profile !== state?.profile?.get?.() ||
           (event.profile && event.profile !== owner.profile) ||
           (event.connectionId && event.connectionId !== owner.connectionId)) return
-      $sessionModelInfo.set({...owner, runtimeId: event.session_id, provider})
+      $sessionModelInfo.set({...owner, runtimeId: event.session_id, provider, updatedAt: Date.now()})
     })
   }
   ctx.register({

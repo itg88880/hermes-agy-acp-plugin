@@ -884,11 +884,14 @@ def build_watermark(
     assistant_text: str = "",
     own_assistant: bool = True,
     outcome_state: str = "delivered",
+    cancelled_acked: bool | None = None,
 ) -> dict[str, Any]:
     """Compute the updated watermark dict without touching SQLite (for coalesced turn-end writes)."""
     state_norm = str(outcome_state or "delivered").strip().lower()
     if state_norm not in _OUTCOME_STATES:
-        state_norm = "delivered"
+        state_norm = "unknown"
+    if state_norm == "cancelled_acked" and cancelled_acked is False:
+        state_norm = "unknown"
     context = getattr(request, "context", None)
     watermark = dict(plan.watermark)
     watermark.update({
@@ -952,6 +955,7 @@ def commit(
     assistant_text: str = "",
     own_assistant: bool = True,
     outcome_state: str = "delivered",
+    cancelled_acked: bool | None = None,
 ) -> None:
     """Persist what this turn actually handed over. Call only after the prompt succeeded."""
     session_id = str(getattr(request, "session_id", "") or "")
@@ -965,5 +969,6 @@ def commit(
         assistant_text=assistant_text,
         own_assistant=own_assistant,
         outcome_state=outcome_state,
+        cancelled_acked=cancelled_acked,
     )
     write_watermark(agent, session_id, watermark)

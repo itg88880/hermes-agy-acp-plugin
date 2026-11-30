@@ -27,16 +27,31 @@ def granted_root(agent):
     task = getattr(agent, '_subagent_id', None)
     if not isinstance(info, dict) or not isinstance(task, str) or not re.fullmatch(r'[a-zA-Z0-9_-]{1,96}', task):
         raise WorkspaceGrantError('This task has no isolated Git worktree. Enable delegation.worktree_isolation for a local Git project.')
+    raw_path = info.get('path') or info.get('worktree_path')
+    raw_repo = info.get('repo_root')
+    raw_branch = info.get('branch')
+    if (not isinstance(raw_path, str) or not raw_path.strip()
+            or not isinstance(raw_repo, str) or not raw_repo.strip()
+            or not isinstance(raw_branch, str) or not raw_branch.strip()):
+        raise WorkspaceGrantError('This task has no isolated Git worktree. Enable delegation.worktree_isolation for a local Git project.')
     name = 'subagent-' + task
-    repo = Path(info['repo_root']).resolve(strict=True)
-    work = Path(info['path'])
-    if (work != repo/'.worktrees'/name or work.resolve(strict=True) != work or not work.is_dir()
-            or info['branch'] != 'hermes-subagent/'+name or work.stat().st_uid != os.getuid()
-            or not stat.S_ISREG((work/'.git').lstat().st_mode)):
-        raise WorkspaceGrantError('AGY workspace ownership could not be verified.')
+    try:
+        repo = Path(raw_repo).resolve(strict=True)
+        raw_work = Path(raw_path)
+        if raw_work.is_symlink() or (repo / '.worktrees').is_symlink():
+            raise WorkspaceGrantError('AGY workspace ownership could not be verified.')
+        work = raw_work.resolve(strict=True)
+        if (work != repo / '.worktrees' / name or not work.is_dir()
+                or raw_branch != 'hermes-subagent/' + name or work.stat().st_uid != os.getuid()
+                or not stat.S_ISREG((work / '.git').lstat().st_mode)):
+            raise WorkspaceGrantError('AGY workspace ownership could not be verified.')
+    except WorkspaceGrantError:
+        raise
+    except OSError:
+        raise WorkspaceGrantError('AGY workspace ownership could not be verified.') from None
     # Verify with the repository that created this task, not a .git pointer from the child directory.
     trees = _run_git(['worktree', 'list', '--porcelain', '-z'], str(repo))
-    expected = {'worktree '+str(work), 'branch refs/heads/'+info['branch']}
+    expected = {'worktree ' + str(work), 'branch refs/heads/' + raw_branch}
     if trees.returncode or not any(expected.issubset(row.split('\0')) for row in trees.stdout.split('\0\0')):
         raise WorkspaceGrantError('The allocated AGY worktree is no longer registered under this task.')
     return work

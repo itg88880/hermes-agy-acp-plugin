@@ -38,9 +38,10 @@ MAX_DIFF_CHARS = 12_000
 MAX_ARG_CHARS = 240
 MAX_COMMAND_CHARS = 2_000
 MAX_ACTIVITY_DESC = 120
-MAX_TRACKED_CALLS = 200
+MAX_TRACKED_CALLS = 1000
+MAX_SEEN_CALL_IDS = 4000
 
-TERMINAL_STATUSES = frozenset({"completed", "failed"})
+TERMINAL_STATUSES = frozenset({"completed", "failed", "cancelled"})
 #: ACP tool kinds (``ToolKind``); anything else degrades to ``other``.
 KINDS = frozenset({"read", "edit", "delete", "move", "search", "execute", "think", "fetch",
                    "switch_mode", "other"})
@@ -725,6 +726,7 @@ def _format_native_result(
     content_blocks: Any,
     *,
     is_err: bool,
+    status: str = "",
 ) -> str:
     """Shape tool completion output into Hermes Desktop's native JSON contracts."""
     raw_text = _extract_multiline_output(raw_output)
@@ -736,10 +738,19 @@ def _format_native_result(
     short = sanitize(cleaned, MAX_RESULT) if cleaned else ""
 
     if is_err:
-        return json.dumps(
-            {"success": False, "error": body or short or f"{state['preview'] or state['kind']} failed"},
-            ensure_ascii=False,
-        )
+        is_cancelled = status == "cancelled"
+        err_label = "cancelled" if is_cancelled else "failed"
+        err_msg = body or short or f"{state['preview'] or state['kind']} {err_label}"
+        payload: dict[str, Any] = {"success": False, "error": err_msg}
+        if is_cancelled:
+            payload["status"] = "cancelled"
+            payload["cancelled"] = True
+        if native_name == "terminal":
+            code = _extract_exit_code(raw_output, body)
+            payload["exit_code"] = code if (code is not None and code != 0) else 1
+            if body:
+                payload["output"] = body
+        return json.dumps(payload, ensure_ascii=False)
 
     if native_name in ("patch", "write_file", "edit_file"):
         payload: dict[str, Any] = {}
@@ -875,6 +886,7 @@ class Projector:
     def __init__(self, clock=time.monotonic):
         self.clock = clock
         self.calls: dict[str, Any] = {}
+        self.seen_call_ids: dict[str, bool] = {}
         self._focus: Optional[str] = None
         self._plan_preview: Optional[str] = None
         self._plan_at: Optional[float] = None
@@ -932,17 +944,33 @@ class Projector:
         state = self.calls.get(call_id)
         out: list[Activity] = []
         if state is None:
-            if len(self.calls) >= MAX_TRACKED_CALLS:
-                self.calls.pop(next(iter(self.calls)))
-            state = {
-                "at": self.clock(), "preview": preview, "kind": kind, "name": native_name,
-                "raw_name": raw_name, "call_id": call_id, "path": resolved_path,
-                "diff": diff_text, "closed": False, "args": dict(fresh_args),
-            }
-            self.calls[call_id] = state
-            out.append(Activity(phase="started", name=state["name"], preview=preview,
-                                status=status or "pending", call_id=call_id,
-                                args=dict(fresh_args), raw_name=state["raw_name"]))
+            if call_id in self.seen_call_ids:
+                # Detail cache was evicted past MAX_TRACKED_CALLS, but dedupe remembers this call_id.
+                if self.seen_call_ids[call_id] or status not in TERMINAL_STATUSES:
+                    return out
+                state = {
+                    "at": self.clock(), "preview": preview, "kind": kind, "name": native_name,
+                    "raw_name": raw_name, "call_id": call_id, "path": resolved_path,
+                    "diff": diff_text, "closed": False, "args": dict(fresh_args),
+                }
+            else:
+                if len(self.seen_call_ids) >= MAX_SEEN_CALL_IDS:
+                    self.seen_call_ids.pop(next(iter(self.seen_call_ids)))
+                self.seen_call_ids[call_id] = False
+                if len(self.calls) >= MAX_TRACKED_CALLS:
+                    evict_key = next((k for k, v in self.calls.items() if v.get("closed")), None)
+                    if evict_key is None:
+                        evict_key = next(iter(self.calls))
+                    self.calls.pop(evict_key, None)
+                state = {
+                    "at": self.clock(), "preview": preview, "kind": kind, "name": native_name,
+                    "raw_name": raw_name, "call_id": call_id, "path": resolved_path,
+                    "diff": diff_text, "closed": False, "args": dict(fresh_args),
+                }
+                self.calls[call_id] = state
+                out.append(Activity(phase="started", name=state["name"], preview=preview,
+                                    status=status or "pending", call_id=call_id,
+                                    args=dict(fresh_args), raw_name=state["raw_name"]))
         elif state["closed"]:
             return out
         else:
@@ -971,6 +999,7 @@ class Projector:
 
         if status in TERMINAL_STATUSES:
             state["closed"] = True
+            self.seen_call_ids[call_id] = True
             if labelled and preview:
                 state["preview"] = preview
             raw_output = update.get("rawOutput")
@@ -980,9 +1009,9 @@ class Projector:
                 if m_path:
                     state["path"] = m_path.group(1)
                     state["args"]["path"] = state["path"]
-            is_err = status == "failed"
+            is_err = status in ("failed", "cancelled")
             result = _format_native_result(
-                state["name"], state, raw_output, update.get("content"), is_err=is_err,
+                state["name"], state, raw_output, update.get("content"), is_err=is_err, status=status,
             )
             out.append(Activity(
                 phase="completed", name=state["name"], preview=state["preview"],

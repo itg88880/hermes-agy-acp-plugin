@@ -41,6 +41,7 @@ approval_timer = importlib.import_module(f"{_PKG_NAME}.core.approval_timer")
 host_context = importlib.import_module(f"{_PKG_NAME}.core.host_context")
 host_tools = importlib.import_module(f"{_PKG_NAME}.core.host_tools")
 host_tools_transport = importlib.import_module(f"{_PKG_NAME}.core.host_tools_transport")
+native_usage = importlib.import_module(f"{_PKG_NAME}.core.native_usage")
 account_runtime = importlib.import_module(f"{_PKG_NAME}.accounts.account_runtime")
 
 
@@ -165,7 +166,8 @@ class TestManagedSandboxAndSelectors(unittest.TestCase):
                 seen_argv.append(list(argv))
                 return _DummyProc()
 
-            with patch.object(acp_client.subprocess, "Popen", side_effect=fake_popen):
+            with patch.object(acp_client, "runtime_settings", return_value={"sandbox": True, "cloud_code_url": ""}), \
+                 patch.object(acp_client.subprocess, "Popen", side_effect=fake_popen):
                 conn = acp_client.Connection(tmp, managed_home=None, sandbox=True)
                 conn.__enter__()
                 conn._closed = True
@@ -814,7 +816,7 @@ class TestAdapterStateAndWatermark(unittest.TestCase):
                 prep_calls.append({"watermark": watermark, "extra_append": extra_append, "session_handle": session_handle})
                 return host_context.Plan(append=extra_append or None, current_row_id="r2", watermark=dict(watermark or {}))
 
-            def fake_build_wm(rq, plan, *, applied=True, session_handle="", assistant_text="", own_assistant=True, outcome_state="delivered"):
+            def fake_build_wm(rq, plan, *, applied=True, session_handle="", assistant_text="", own_assistant=True, outcome_state="delivered", **_extra):
                 commit_calls.append({"applied": applied, "session_handle": session_handle, "outcome_state": outcome_state})
                 return {"session_id": session_handle, "outcome_state": outcome_state}
 
@@ -939,7 +941,7 @@ class TestAdapterStateAndWatermark(unittest.TestCase):
             # 3. InterruptedError with written=False does NOT advance watermark; written=True DOES with "unknown"
             wm_states: list[str] = []
 
-            def fake_bw(rq, plan, *, applied=True, session_handle="", assistant_text="", own_assistant=True, outcome_state="delivered"):
+            def fake_bw(rq, plan, *, applied=True, session_handle="", assistant_text="", own_assistant=True, outcome_state="delivered", **_extra):
                 wm_states.append(outcome_state)
                 return {"session_id": session_handle, "outcome_state": outcome_state}
 
@@ -973,6 +975,284 @@ class TestAdapterStateAndWatermark(unittest.TestCase):
             adapter._steer_lost(SimpleNamespace(_touch_activity=notes.append), sink, "hi", "sent_unverified")
             self.assertEqual(sink["sent_unverified"], ["hi"])
             self.assertTrue(notes and "did not take" not in notes[0])
+
+
+class TestWorkerBRuntimeAndBillingFixes(unittest.TestCase):
+    def test_r1_stop_near_deadline_extends_grace_sends_one_cancel_and_raises_interrupted(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            # Case A: peer stays silent beyond original 1.5s deadline -> runs full CANCEL_GRACE (3s),
+            # sends exactly ONE session/cancel, and raises PromptInterrupted (never PromptTimedOut).
+            conn = acp_client.Connection(tmp, sandbox=False)
+            conn.proc = SimpleNamespace(stdin=io.BytesIO(), stdout=io.BytesIO(), pid=os.getpid(), poll=lambda: None, wait=lambda timeout=None: 0)
+            sent_frames: list[dict] = []
+            conn.send = lambda obj: sent_frames.append(obj)
+
+            clock = _FakeClock(100.0)
+            cancelled_flag = [False]
+            steps = {"n": 0}
+
+            def fake_receive(timeout=0.04):
+                steps["n"] += 1
+                if steps["n"] == 1:
+                    clock.advance(0.5)  # t=100.5, 1.0s left before deadline=101.5 (< CANCEL_GRACE=3.0)
+                    cancelled_flag[0] = True
+                else:
+                    clock.advance(0.6)
+                return None
+
+            conn.receive = fake_receive
+            events = acp_client._Events(conn, None, None, None)
+            events.sid = "s-r1"
+
+            with patch.object(acp_client.time, "monotonic", side_effect=clock):
+                with self.assertRaises(acp_client.PromptInterrupted) as ctx:
+                    events.prompt("hello", lambda: cancelled_flag[0], timeout=1.5, max_timeout=10.0)
+
+            self.assertFalse(ctx.exception.cancel_acked)
+            cancel_frames = [f for f in sent_frames if f.get("method") == "session/cancel"]
+            self.assertEqual(len(cancel_frames), 1)
+            self.assertGreaterEqual(clock.t, 100.5 + acp_client.CANCEL_GRACE)
+
+            # Case B: peer replies stopReason='cancelled' AFTER original deadline=101.5 but BEFORE cancel_at+3s
+            conn2 = acp_client.Connection(tmp, sandbox=False)
+            conn2.proc = SimpleNamespace(stdin=io.BytesIO(), stdout=io.BytesIO(), pid=os.getpid(), poll=lambda: None, wait=lambda timeout=None: 0)
+            sent2: list[dict] = []
+            conn2.send = lambda obj: sent2.append(obj)
+            clock2 = _FakeClock(200.0)
+            cancelled2 = [False]
+            step2 = {"n": 0}
+
+            def fake_receive2(timeout=0.04):
+                step2["n"] += 1
+                if step2["n"] == 1:
+                    clock2.advance(0.5)  # t=200.5
+                    cancelled2[0] = True
+                    return None
+                if step2["n"] == 2:
+                    clock2.advance(1.5)  # t=202.0 > original deadline 201.5, < 200.5+3.0
+                    return None
+                return {"id": 1, "result": {"stopReason": "cancelled"}}
+
+            conn2.receive = fake_receive2
+            events2 = acp_client._Events(conn2, None, None, None)
+            events2.sid = "s-r1b"
+            with patch.object(acp_client.time, "monotonic", side_effect=clock2):
+                stop = events2.prompt("hello", lambda: cancelled2[0], timeout=1.5, max_timeout=10.0)
+            self.assertEqual(stop, "cancelled")
+            self.assertEqual(len([f for f in sent2 if f.get("method") == "session/cancel"]), 1)
+
+    def test_r2_cancel_after_timeout_only_acks_cancelled_stop_reason(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            for reply, exp_acked, exp_outcome, must_not_say in (
+                ({"id": 1, "result": {"stopReason": "end_turn"}}, False, "completed_late", "confirmed the stop"),
+                ({"id": 1, "error": {"code": -32603, "message": "internal error"}}, False, "rpc_error", "confirmed the stop"),
+                ({"id": 1, "result": {"stopReason": "cancelled"}}, True, "cancelled_acked", None),
+            ):
+                conn = acp_client.Connection(tmp, sandbox=False)
+                conn.proc = SimpleNamespace(stdin=io.BytesIO(), stdout=io.BytesIO(), pid=os.getpid(), poll=lambda: None, wait=lambda timeout=None: 0)
+                conn.send = lambda obj: None
+                clock = _FakeClock(10.0)
+                frames = [reply]
+
+                def fake_receive(timeout=0.04, _clock=clock, _frames=frames):
+                    if _clock.t < 11.5:
+                        _clock.advance(2.0)  # expire exchange immediately (10 -> 12 > deadline 11)
+                        return None
+                    return _frames.pop(0) if _frames else None
+
+                conn.receive = fake_receive
+                with patch.object(acp_client.time, "monotonic", side_effect=clock):
+                    with self.assertRaises(acp_client.PromptTimedOut) as ctx:
+                        conn.request("session/prompt", {"sessionId": "s-r2", "prompt": []}, timeout=1.0, max_timeout=5.0)
+                self.assertEqual(ctx.exception.cancel_acked, exp_acked)
+                self.assertEqual(ctx.exception.late_outcome, exp_outcome)
+                if must_not_say:
+                    self.assertNotIn(must_not_say, str(ctx.exception))
+                else:
+                    self.assertIn("agy confirmed the stop", str(ctx.exception))
+
+    def test_r3_same_read_streaming_chunks_preserve_strict_fifo_order(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            # 1. Text burst in single os.read (no primary receipt in same read)
+            pipe = _PipeTransport()
+            try:
+                live_text: list[str] = []
+                live_thought: list[str] = []
+                conn = acp_client.Connection(tmp, sandbox=False)
+                conn.proc = pipe
+                events = acp_client._Events(conn, None, live_text.append, None, on_thought=live_thought.append)
+                events.sid = "s-r3"
+
+                def send_with_burst(obj):
+                    batch = (
+                        json.dumps({"jsonrpc": "2.0", "method": "session/update", "params": {"sessionId": "s-r3", "update": {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "first "}}}}) + "\n"
+                        + json.dumps({"jsonrpc": "2.0", "method": "session/update", "params": {"sessionId": "s-r3", "update": {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "second"}}}}) + "\n"
+                    ).encode("utf-8")
+                    pipe.peer_out.write(batch)
+                    pipe.peer_out.flush()
+
+                    def finish():
+                        time.sleep(0.05)
+                        pipe.write_server({"jsonrpc": "2.0", "method": "session/update", "params": {"sessionId": "s-r3", "update": {"sessionUpdate": "agent_thought_chunk", "content": {"type": "text", "text": "t1 "}}}})
+                        time.sleep(0.05)
+                        batch2 = (
+                            json.dumps({"jsonrpc": "2.0", "method": "session/update", "params": {"sessionId": "s-r3", "update": {"sessionUpdate": "agent_thought_chunk", "content": {"type": "text", "text": "t2"}}}}) + "\n"
+                            + json.dumps({"jsonrpc": "2.0", "method": "session/update", "params": {"sessionId": "s-r3", "update": {"sessionUpdate": "agent_thought_chunk", "content": {"type": "text", "text": "t3"}}}}) + "\n"
+                        ).encode("utf-8")
+                        pipe.peer_out.write(batch2)
+                        pipe.peer_out.flush()
+                        time.sleep(0.05)
+                        pipe.write_server({"jsonrpc": "2.0", "id": obj["id"], "result": {"stopReason": "end_turn"}})
+
+                    threading.Thread(target=finish, daemon=True).start()
+
+                conn.send = send_with_burst
+                stop = events.prompt("hi", lambda: False, timeout=5.0, max_timeout=10.0)
+                self.assertEqual(stop, "end_turn")
+                self.assertEqual("".join(live_text), "first second")
+                self.assertEqual("".join(live_thought), "t1 t2t3")
+                self.assertEqual("".join(events.pieces), "first second")
+            finally:
+                pipe.close()
+
+            # 2. Interleaved thought -> text -> thought within coalescing batch preserves FIFO
+            events_order: list[tuple[str, str]] = []
+            ev = acp_client._Events(
+                SimpleNamespace(), None, lambda t: events_order.append(("text", t)), None,
+                on_thought=lambda t: events_order.append(("thought", t)),
+            )
+            ev.sid = "s-r3b"
+            ev.in_prompt = True
+            ev._coalescing = True
+            ev._emit_thought("t1")
+            ev._emit_text("a1")
+            ev._emit_thought("t2")
+            ev._coalescing = False
+            ev._emit_text("a2")
+            ev.flush_burst()
+            self.assertEqual(events_order, [("thought", "t1"), ("text", "a1"), ("thought", "t2"), ("text", "a2")])
+
+    def test_r4_nonblocking_chunked_write_respects_deadline_stop_and_partial_close(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            # 1. Stalled pipe + deadline expires after partial write -> closes pipe, prompt_sent=True, PromptTimedOut
+            pipe = _PipeTransport()
+            try:
+                conn = acp_client.Connection(tmp, sandbox=False)
+                conn.proc = pipe
+                sent_marks: list[bool] = []
+                # 2 MiB payload far exceeds macOS pipe buffer (~16-64 KiB) with nobody draining pipe.peer_in
+                big_prompt = "x" * (2 * 1024 * 1024)
+                events = acp_client._Events(conn, None, None, None)
+                events.sid = "s-r4"
+
+                t0 = time.monotonic()
+                with self.assertRaises(acp_client.PromptTimedOut) as ctx:
+                    events.prompt(big_prompt, lambda: False, timeout=0.18, max_timeout=0.18, mark_sent=lambda: sent_marks.append(True))
+                elapsed = time.monotonic() - t0
+                self.assertLess(elapsed, 1.5)
+                self.assertEqual(sent_marks, [True])
+                self.assertTrue(conn._closed)
+                self.assertFalse(ctx.exception.cancel_acked)
+            finally:
+                pipe.close()
+
+            # 2. Stalled pipe + cancelled becomes True mid-write -> stops promptly, closes pipe, raises PromptInterrupted
+            pipe2 = _PipeTransport()
+            try:
+                conn2 = acp_client.Connection(tmp, sandbox=False)
+                conn2.proc = pipe2
+                sent_marks2: list[bool] = []
+                stop_flag = [False]
+                big_prompt2 = "y" * (2 * 1024 * 1024)
+                events2 = acp_client._Events(conn2, None, None, None)
+                events2.sid = "s-r4b"
+                threading.Timer(0.1, lambda: stop_flag.__setitem__(0, True)).start()
+
+                t0 = time.monotonic()
+                with self.assertRaises(acp_client.PromptInterrupted):
+                    events2.prompt(big_prompt2, lambda: stop_flag[0], timeout=5.0, max_timeout=10.0, mark_sent=lambda: sent_marks2.append(True))
+                elapsed = time.monotonic() - t0
+                self.assertLess(elapsed, 1.5)
+                self.assertEqual(sent_marks2, [True])
+                self.assertTrue(conn2._closed)
+            finally:
+                pipe2.close()
+
+            # 3. Pre-filled full pipe -> 0 bytes written before cancel -> mark_sent NOT called (not_sent)
+            pipe3 = _PipeTransport()
+            try:
+                os.set_blocking(pipe3.in_w, False)
+                try:
+                    while True:
+                        os.write(pipe3.in_w, b"z" * 16384)
+                except BlockingIOError:
+                    pass
+                os.set_blocking(pipe3.in_w, True)
+
+                conn3 = acp_client.Connection(tmp, sandbox=False)
+                conn3.proc = pipe3
+                sent_marks3: list[bool] = []
+                stop_flag3 = [False]
+                events3 = acp_client._Events(conn3, None, None, None)
+                events3.sid = "s-r4c"
+                threading.Timer(0.08, lambda: stop_flag3.__setitem__(0, True)).start()
+
+                with self.assertRaises(acp_client.PromptInterrupted):
+                    events3.prompt("hello", lambda: stop_flag3[0], timeout=5.0, max_timeout=10.0, mark_sent=lambda: sent_marks3.append(True))
+                self.assertEqual(sent_marks3, [])
+                self.assertTrue(os.get_blocking(pipe3.in_w))
+            finally:
+                pipe3.close()
+
+    def test_r5_prewarm_only_pool_reaps_expired_slot_automatically(self):
+        slot = acp_client._PrewarmSlot()
+        pool = acp_client._SessionPool(prewarm=slot)
+        closed: list[str] = []
+        fake_client = SimpleNamespace(alive=lambda: True, close=lambda: closed.append("prewarm"))
+        slot._slot = (fake_client, {"ok": 1}, True, True, True, False, "", (), time.monotonic() + 0.12)
+
+        pool.ensure_reaper()
+        deadline = time.monotonic() + 2.0
+        while time.monotonic() < deadline and slot._slot is not None:
+            time.sleep(0.03)
+
+        self.assertIsNone(slot._slot)
+        self.assertEqual(closed, ["prewarm"])
+
+    def test_r6_approval_timer_enforces_cumulative_allowance_not_subsidized_by_idle_window(self):
+        clock = _FakeClock(10.0)
+        permits = approval_timer.Permits(120.0, now=clock, allowance=0.075, max_timeout=600.0)
+        permits.waiting()
+        clock.advance(0.052)
+        self.assertTrue(permits.settle())
+
+        permits.waiting()
+        clock.advance(0.052)  # cumulative 0.104 > 0.075 allowance!
+        self.assertFalse(permits.settle())
+        self.assertTrue(permits.late)
+
+    def test_b07_transcript_step_watermark_handles_line_over_64kb(self):
+        sid = "12345678-1234-5678-1234-567812345678"
+        with tempfile.TemporaryDirectory() as tmp:
+            log_path = Path(tmp) / ".gemini" / "antigravity-cli" / "brain" / sid / ".system_generated" / "logs" / "transcript.jsonl"
+            log_path.parent.mkdir(parents=True)
+            rows = [
+                json.dumps({"step_index": 1, "type": "PLANNER_RESPONSE", "input_tokens": 400, "output_tokens": 50}),
+                json.dumps({"step_index": 7, "type": "PLANNER_RESPONSE", "input_tokens": 100, "output_tokens": 10, "content": "A" * 72000}),
+            ]
+            log_path.write_text("\n".join(rows) + "\n", encoding="utf-8")
+
+            wm = native_usage.transcript_step_watermark(sid, tmp)
+            self.assertEqual(wm, 7)
+
+            # Append new turn step 8; collect_turn_usage(after_step=wm) must count ONLY step 8
+            with log_path.open("a", encoding="utf-8") as fh:
+                fh.write(json.dumps({"step_index": 8, "type": "PLANNER_RESPONSE", "input_tokens": 80, "output_tokens": 12}) + "\n")
+            usage = native_usage.collect_turn_usage(sid, after_step=wm, managed_home=tmp)
+            self.assertIsNotNone(usage)
+            self.assertEqual(usage["api_calls"], 1)
+            self.assertEqual(usage["input_tokens"], 80)
+            self.assertEqual(usage["output_tokens"], 12)
 
 
 if __name__ == "__main__":

@@ -63,7 +63,8 @@ _SCHEMA = (
         id TEXT PRIMARY KEY,
         label TEXT NOT NULL,
         identity TEXT,
-        created_at INTEGER NOT NULL
+        created_at INTEGER NOT NULL,
+        updated_at INTEGER
     )""",
     """CREATE UNIQUE INDEX IF NOT EXISTS accounts_identity
         ON accounts(identity) WHERE identity IS NOT NULL""",
@@ -215,29 +216,60 @@ class AccountStore:
 
     # --- sqlite ----------------------------------------------------------------
 
+    def _schema_ready(self, conn: sqlite3.Connection) -> bool:
+        rows = conn.execute(
+            "SELECT name FROM sqlite_master WHERE type = 'table' AND name IN ('accounts', 'active')"
+        ).fetchall()
+        return len(rows) == 2
+
     def _connect(self, create: bool = True) -> sqlite3.Connection | None:
-        """A connection for one operation; ``None`` when reading an absent store."""
-        if not self.db_path.is_file():
-            if not create:
-                return None
-            with self._lock:
+        """A connection for one operation; ``None`` when reading an absent or uninitialized store."""
+        with self._lock:
+            if not self.db_path.is_file():
+                if not create:
+                    return None
                 _ensure_private_dir(self.root)
+            else:
+                _guard_file(self.db_path)
+
+            if not create:
                 conn = sqlite3.connect(self.db_path, timeout=_BUSY_TIMEOUT_S, isolation_level=None)
+                conn.row_factory = sqlite3.Row
                 try:
+                    if not self._schema_ready(conn):
+                        conn.close()
+                        return None
+                except BaseException:
+                    conn.close()
+                    raise
+                return conn
+
+            _ensure_private_dir(self.root)
+            conn = sqlite3.connect(self.db_path, timeout=_BUSY_TIMEOUT_S, isolation_level=None)
+            conn.row_factory = sqlite3.Row
+            try:
+                if not self._schema_ready(conn):
                     conn.execute("PRAGMA journal_mode=WAL")
                     conn.execute("PRAGMA synchronous=NORMAL")
-                    for statement in _SCHEMA:
-                        conn.execute(statement)
-                    # Revision 0 is what an absent store reports, so the first CAS from a 0 reached
-                    # over GET lands instead of spuriously conflicting.
-                    conn.execute("INSERT OR IGNORE INTO active(id, account_id, revision) VALUES (1, NULL, 0)")
-                finally:
-                    conn.close()
+                    conn.execute("BEGIN IMMEDIATE")
+                    try:
+                        for statement in _SCHEMA:
+                            conn.execute(statement)
+                        conn.execute("INSERT OR IGNORE INTO active(id, account_id, revision) VALUES (1, NULL, 0)")
+                        conn.execute("COMMIT")
+                    except BaseException:
+                        if conn.in_transaction:
+                            conn.execute("ROLLBACK")
+                        raise
+                cols = {row[1] for row in conn.execute("PRAGMA table_info(accounts)").fetchall()}
+                if "updated_at" not in cols:
+                    conn.execute("ALTER TABLE accounts ADD COLUMN updated_at INTEGER")
+                conn.execute("INSERT OR IGNORE INTO active(id, account_id, revision) VALUES (1, NULL, 0)")
                 _guard_file(self.db_path)
-        _guard_file(self.db_path)
-        conn = sqlite3.connect(self.db_path, timeout=_BUSY_TIMEOUT_S, isolation_level=None)
-        conn.row_factory = sqlite3.Row
-        return conn
+            except BaseException:
+                conn.close()
+                raise
+            return conn
 
     # --- reads -----------------------------------------------------------------
 
@@ -326,18 +358,126 @@ class AccountStore:
 
     # --- writes ----------------------------------------------------------------
 
+    def _evict_account_pool(self, account_id: str | None) -> None:
+        try:
+            from ..core import acp_client
+            pool = getattr(acp_client, "_POOL", None)
+            if pool is not None and hasattr(pool, "_lock") and hasattr(pool, "_idle"):
+                old_home = None if account_id is None else str((self.homes_dir / account_id).resolve())
+                with pool._lock:
+                    sids = [
+                        sid for sid, entry in pool._idle.items()
+                        if (str(Path(entry.managed_home).resolve()) if entry.managed_home is not None else None) == old_home
+                    ]
+                for sid in sids:
+                    acp_client.evict_pooled_session(sid, close_bridges=True)
+            else:
+                acp_client.evict_all_pooled_sessions()
+        except Exception:
+            pass
+
+    @staticmethod
+    def _invalidate_caches() -> None:
+        try:
+            from . import quota_usage
+            quota_usage.invalidate()
+        except Exception:
+            pass
+        try:
+            from . import catalog
+            catalog.invalidate()
+        except Exception:
+            pass
+
+    @staticmethod
+    def _preserve_session_dirs(old_home: Path, new_home: Path) -> None:
+        """Preserve historical conversations/brain from *old_home* into *new_home* before swap."""
+        old_agy = old_home / ".gemini" / "antigravity-cli"
+        if old_agy.is_symlink() or not old_agy.is_dir():
+            return
+        new_agy = new_home / ".gemini" / "antigravity-cli"
+        for sub in ("conversations", "brain"):
+            src_sub = old_agy / sub
+            if src_sub.is_symlink() or not src_sub.is_dir():
+                continue
+            dst_sub = new_agy / sub
+            _ensure_private_dir(new_home / ".gemini")
+            _ensure_private_dir(new_agy)
+            _ensure_private_dir(dst_sub)
+            for item in src_sub.iterdir():
+                if item.is_symlink():
+                    continue
+                target = dst_sub / item.name
+                if target.exists() or target.is_symlink():
+                    continue
+                if item.is_dir():
+                    shutil.copytree(item, target, symlinks=False, ignore_dangling_symlinks=True)
+                elif item.is_file():
+                    shutil.copy2(item, target)
+
+    def _adopt_verified_home(self, new_id: str, existing_id: str) -> None:
+        """Atomically replace *existing_id*'s HOME with the newly verified *new_id* HOME."""
+        new_id = self._check_id(new_id)
+        existing_id = self._check_id(existing_id)
+        if new_id == existing_id:
+            return
+        if not getattr(shutil.rmtree, "avoids_symlink_attacks", False):
+            raise StoreError("safe directory removal is unsupported on this platform")
+        with self._lock:
+            try:
+                self.homes_dir.lstat()
+            except FileNotFoundError:
+                return
+            _ensure_private_dir(self.root)
+            _ensure_private_dir(self.homes_dir)
+            new_home = self.homes_dir / new_id
+            old_home = self.homes_dir / existing_id
+            if new_home.is_symlink():
+                raise InsecureState(f"{new_home} is a symlink")
+            if not new_home.exists():
+                return
+            _ensure_private_dir(new_home)
+            if old_home.is_symlink():
+                raise InsecureState(f"{old_home} is a symlink")
+            if old_home.exists():
+                _ensure_private_dir(old_home)
+
+            self._evict_account_pool(existing_id)
+            if old_home.exists():
+                self._preserve_session_dirs(old_home, new_home)
+
+            backup = self.homes_dir / f".{existing_id}.reauth.{os.getpid()}.{threading.get_ident()}.bak"
+            if backup.is_symlink():
+                raise InsecureState(f"{backup} is a symlink")
+            if backup.exists():
+                shutil.rmtree(backup)
+
+            had_old = old_home.exists()
+            if had_old:
+                os.replace(old_home, backup)
+            try:
+                os.replace(new_home, old_home)
+            except BaseException:
+                if had_old and backup.exists() and not old_home.exists():
+                    os.replace(backup, old_home)
+                raise
+            if had_old and backup.exists():
+                shutil.rmtree(backup, ignore_errors=True)
+            self._invalidate_caches()
+
     def add_verified(self, account_id: str, label: str, identity: str | None = None) -> str:
         """Register a verified login; returns the id actually on the roster.
 
         Called by the login driver alone, after the CLI proved the login. A duplicate
-        *identity* (verified email, lowercased for uniqueness) never becomes a second row:
-        the existing id is returned so the driver adopts it and discards its staged home.
-        Re-adding a known id only refreshes the label, which keeps retries idempotent.
+        *identity* (verified email, lowercased for uniqueness) keeps the existing account id
+        and historical session bindings, atomically replacing its HOME with the newly
+        verified HOME so re-authentication actually restores credentials.
         """
         account_id = self._check_id(account_id)
         if not isinstance(label, str) or not label.strip():
             raise ValueError("label must be a non-empty string")
         ident = identity.strip().lower() if isinstance(identity, str) and identity.strip() else None
+        now = int(time.time())
         conn = self._connect()
         assert conn is not None
         try:
@@ -345,16 +485,26 @@ class AccountStore:
             if ident is not None:
                 row = conn.execute("SELECT id FROM accounts WHERE identity = ?", (ident,)).fetchone()
                 if row is not None:
-                    conn.execute("UPDATE accounts SET label = ? WHERE id = ?", (label.strip(), row["id"]))
+                    existing_id = row["id"]
+                    if existing_id != account_id:
+                        self._adopt_verified_home(account_id, existing_id)
+                    conn.execute(
+                        "UPDATE accounts SET label = ?, updated_at = ? WHERE id = ?",
+                        (label.strip(), now, existing_id),
+                    )
                     conn.execute("COMMIT")
-                    return row["id"]
+                    return existing_id
             existing = conn.execute("SELECT id FROM accounts WHERE id = ?", (account_id,)).fetchone()
             if existing is not None:
-                conn.execute("UPDATE accounts SET label = ?, identity = COALESCE(?, identity) WHERE id = ?",
-                             (label.strip(), ident, account_id))
+                conn.execute(
+                    "UPDATE accounts SET label = ?, identity = COALESCE(?, identity), updated_at = ? WHERE id = ?",
+                    (label.strip(), ident, now, account_id),
+                )
             else:
-                conn.execute("INSERT INTO accounts(id, label, identity, created_at) VALUES (?, ?, ?, ?)",
-                             (account_id, label.strip(), ident, int(time.time())))
+                conn.execute(
+                    "INSERT INTO accounts(id, label, identity, created_at, updated_at) VALUES (?, ?, ?, ?, ?)",
+                    (account_id, label.strip(), ident, now, now),
+                )
             conn.execute("COMMIT")
             return account_id
         except sqlite3.IntegrityError:
@@ -363,7 +513,10 @@ class AccountStore:
             # A concurrent driver won the identity race: adopt its row.
             row = conn.execute("SELECT id FROM accounts WHERE identity = ?", (ident,)).fetchone() if ident else None
             if row is not None:
-                return row["id"]
+                existing_id = row["id"]
+                if existing_id != account_id:
+                    self._adopt_verified_home(account_id, existing_id)
+                return existing_id
             raise
         except BaseException:
             if conn.in_transaction:
@@ -405,32 +558,8 @@ class AccountStore:
                 raise StaleRevision(expected_revision, current)
             new_revision = int(conn.execute("SELECT revision FROM active WHERE id = 1").fetchone()["revision"])
             conn.execute("COMMIT")
-            try:
-                from ..core import acp_client
-                pool = getattr(acp_client, "_POOL", None)
-                if pool is not None and hasattr(pool, "_lock") and hasattr(pool, "_idle"):
-                    old_home = None if prev_account is None else str((self.homes_dir / prev_account).resolve())
-                    with pool._lock:
-                        sids = [
-                            sid for sid, entry in pool._idle.items()
-                            if (str(Path(entry.managed_home).resolve()) if entry.managed_home is not None else None) == old_home
-                        ]
-                    for sid in sids:
-                        acp_client.evict_pooled_session(sid, close_bridges=True)
-                else:
-                    acp_client.evict_all_pooled_sessions()
-            except Exception:
-                pass
-            try:
-                from . import quota_usage
-                quota_usage.invalidate()
-            except Exception:
-                pass
-            try:
-                from . import catalog
-                catalog.invalidate()
-            except Exception:
-                pass
+            self._evict_account_pool(prev_account)
+            self._invalidate_caches()
             return new_revision
         except BaseException:
             if conn.in_transaction:

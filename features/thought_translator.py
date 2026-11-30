@@ -840,15 +840,70 @@ def load_settings() -> dict[str, Any]:
 # ── Concurrent Ordered Streaming Translator ──────────────────────────────────────────────────
 
 
+def _update_fence_state(line: str, fence_char: str | None, fence_len: int) -> tuple[str | None, int]:
+    """Track CommonMark code fence open/close state across single lines."""
+    stripped = line.rstrip("\r\n")
+    m = _FENCE_OPEN_RE.match(stripped)
+    if not m:
+        return fence_char, fence_len
+    marker = m.group(2)
+    rest = m.group(3)
+    if fence_char is None:
+        if marker[0] == "`" and "`" in rest:
+            return None, 0
+        return marker[0], len(marker)
+    if marker[0] == fence_char and len(marker) >= fence_len and not rest.strip():
+        return None, 0
+    return fence_char, fence_len
+
+
+def _fence_spans(buf: str) -> tuple[list[tuple[int, int]], bool, list[str]]:
+    """Return ``(fence_spans, in_open_fence, outside_lines)`` for *buf*."""
+    spans: list[tuple[int, int]] = []
+    outside_lines: list[str] = []
+    fence_char: str | None = None
+    fence_len = 0
+    fence_start: int | None = None
+    offset = 0
+    for line in buf.splitlines(keepends=True):
+        prev_open = fence_char is not None
+        fence_char, fence_len = _update_fence_state(line, fence_char, fence_len)
+        next_offset = offset + len(line)
+        if not prev_open and fence_char is not None:
+            fence_start = offset
+        elif prev_open and fence_char is None and fence_start is not None:
+            spans.append((fence_start, next_offset))
+            fence_start = None
+        elif not prev_open and fence_char is None:
+            outside_lines.append(line.rstrip("\r\n"))
+        offset = next_offset
+    if fence_char is not None and fence_start is not None:
+        spans.append((fence_start, len(buf)))
+    return spans, fence_char is not None, outside_lines
+
+
+def _in_inline_code(buf: str, pos: int, spans: list[tuple[int, int]]) -> bool:
+    if "`" not in buf[:pos]:
+        return False
+    count = 0
+    cur = 0
+    for s, e in spans:
+        if s >= pos:
+            break
+        if s > cur:
+            count += buf[cur : min(s, pos)].count("`")
+        cur = e
+    if cur < pos:
+        count += buf[cur:pos].count("`")
+    return count % 2 == 1
+
+
 def _has_open_code_span(buf: str) -> bool:
-    in_fence = False
-    for line in buf.split("\n"):
-        if _FENCE_OPEN_RE.match(line):
-            in_fence = not in_fence
+    _, in_fence, outside_lines = _fence_spans(buf)
     if in_fence:
         return True
-    stripped = re.sub(r"`{3,}", "", buf)
-    return stripped.count("`") % 2 == 1
+    outside = "\n".join(outside_lines)
+    return outside.count("`") % 2 == 1
 
 
 def _find_stream_split(buf: str, *, first_chunk: bool = False) -> int:
@@ -859,35 +914,71 @@ def _find_stream_split(buf: str, *, first_chunk: bool = False) -> int:
             return 0
         cut = buf.rfind("\n", _MAX_OPEN_CODE_BUF_CHARS // 2, _MAX_OPEN_CODE_BUF_CHARS)
         return (cut + 1) if cut > 0 else _MAX_OPEN_CODE_BUF_CHARS
-    # 1. Paragraph break: always flush immediately.
-    para_idx = buf.find("\n\n")
-    if para_idx > 0:
-        end = para_idx + 2
-        while end < len(buf) and buf[end] == "\n":
-            end += 1
-        return end
+    spans, _, _ = _fence_spans(buf)
+
+    def _inside_fence(idx: int) -> bool:
+        return any(s < idx < e for s, e in spans)
+
+    # 1. Paragraph break: flush immediately, but skip blank lines inside fenced/inline code.
+    search_from = 0
+    while True:
+        para_idx = buf.find("\n\n", search_from)
+        if para_idx < 0:
+            break
+        if (
+            para_idx > 0
+            and not any(s <= para_idx + 1 < e for s, e in spans)
+            and not _in_inline_code(buf, para_idx, spans)
+        ):
+            end = para_idx + 2
+            while end < len(buf) and buf[end] == "\n":
+                end += 1
+            return end
+        search_from = para_idx + 2
     # 2. Adaptive first-sentence flush: low threshold (~50 chars) so first Chinese words appear fast.
     min_chars = _FIRST_SENTENCE_FLUSH_CHARS if first_chunk else _STREAM_SENTENCE_FLUSH_CHARS
     if len(buf) >= min_chars:
         last_split = 0
         for m in _SENTENCE_SPLIT_RE.finditer(buf):
-            if m.end() >= (32 if first_chunk else 60):
-                last_split = m.end()
+            pos = m.end()
+            if pos >= (32 if first_chunk else 60) and not _inside_fence(pos) and not _in_inline_code(buf, pos, spans):
+                last_split = pos
         if last_split > 0:
             return last_split
         if first_chunk:
             for m in _CLAUSE_SPLIT_RE.finditer(buf):
-                if m.end() >= 45:
-                    last_split = m.end()
+                pos = m.end()
+                if pos >= 45 and not _inside_fence(pos) and not _in_inline_code(buf, pos, spans):
+                    last_split = pos
             if last_split > 0:
                 return last_split
-        nl = buf.rfind("\n")
-        if nl >= (36 if first_chunk else 80):
-            return nl + 1
-    # 3. Hard cap so long run-on thoughts still stream smoothly.
+        nl_min = 36 if first_chunk else 80
+        nl_end = len(buf)
+        while nl_end > nl_min:
+            nl = buf.rfind("\n", 0, nl_end)
+            if nl < nl_min:
+                break
+            pos = nl + 1
+            if not _inside_fence(pos) and not _in_inline_code(buf, pos, spans):
+                return pos
+            nl_end = nl
+    # 3. Hard cap so long run-on thoughts still stream smoothly without chopping fenced blocks.
     if len(buf) >= _STREAM_HARD_FLUSH_CHARS:
-        sp = buf.rfind(" ", _STREAM_HARD_FLUSH_CHARS // 2)
-        return (sp + 1) if sp > 0 else len(buf)
+        sp_min = _STREAM_HARD_FLUSH_CHARS // 2
+        sp_end = len(buf)
+        while sp_end > sp_min:
+            sp = buf.rfind(" ", sp_min, sp_end)
+            if sp < sp_min:
+                break
+            pos = sp + 1
+            if not _inside_fence(pos) and not _in_inline_code(buf, pos, spans):
+                return pos
+            sp_end = sp
+        if not spans or len(buf) >= _MAX_OPEN_CODE_BUF_CHARS:
+            cut = buf.rfind("\n", _MAX_OPEN_CODE_BUF_CHARS // 2, _MAX_OPEN_CODE_BUF_CHARS)
+            if cut > 0:
+                return cut + 1
+            return min(len(buf), _MAX_OPEN_CODE_BUF_CHARS)
     return 0
 
 
@@ -921,6 +1012,8 @@ class StreamingThoughtTranslator:
         self._closed = False
         self._next_seq = 0
         self._next_emit = 0
+        self._emitted_done_seq = 0
+        self._emitting = False
         self._chunks_in_segment = 0
         self._inflight_orig: dict[int, str] = {}
         self._ready: dict[int, str] = {}
@@ -933,7 +1026,7 @@ class StreamingThoughtTranslator:
     @property
     def has_pending(self) -> bool:
         with self._cond:
-            return bool(self._buf) or self._next_emit < self._next_seq
+            return bool(self._buf) or self._emitted_done_seq < self._next_seq or self._emitting
 
     def _is_cancelled(self) -> bool:
         try:
@@ -964,22 +1057,48 @@ class StreamingThoughtTranslator:
 
         _SHARED_POOL.submit(_job)
 
-    def _drain_locked(self) -> list[str]:
-        """Collect contiguous ready outputs starting at ``self._next_emit`` (caller holds ``_cond``)."""
-        to_emit: list[str] = []
-        while self._next_emit in self._ready:
-            seq = self._next_emit
-            out = self._ready.pop(seq)
-            orig = self._inflight_orig.pop(seq, "")
-            self._next_emit += 1
-            if orig:
-                self._seg_orig.append(orig)
-                self._seg_trans.append(out)
-                if orig.strip() and not should_skip_translation(orig, self._target_lang) and out.strip() == orig.strip():
-                    self._seg_had_fallback = True
-            if out:
-                to_emit.append(out)
-        return to_emit
+    def _pump_emits(self) -> None:
+        """Emit ready chunks strictly in sequence order, advancing ``_emitted_done_seq`` after callback return."""
+        while True:
+            with self._cond:
+                if self._emitting or self._next_emit not in self._ready:
+                    return
+                self._emitting = True
+            try:
+                while True:
+                    with self._cond:
+                        if self._next_emit not in self._ready:
+                            self._emitting = False
+                            self._cond.notify_all()
+                            return
+                        seq = self._next_emit
+                        out = self._ready.pop(seq)
+                        orig = self._inflight_orig.pop(seq, "")
+                        self._next_emit += 1
+                        if orig:
+                            self._seg_orig.append(orig)
+                            self._seg_trans.append(out)
+                            if (
+                                orig.strip()
+                                and not should_skip_translation(orig, self._target_lang)
+                                and out.strip() == orig.strip()
+                            ):
+                                self._seg_had_fallback = True
+                        emit_ctx = self._ctx
+                    if out:
+                        try:
+                            emit_ctx.copy().run(self._emit, out)
+                        except Exception:
+                            logger.debug("thought-translate: emit failed", exc_info=True)
+                    with self._cond:
+                        if seq + 1 > self._emitted_done_seq:
+                            self._emitted_done_seq = seq + 1
+                        self._cond.notify_all()
+            except BaseException:
+                with self._cond:
+                    self._emitting = False
+                    self._cond.notify_all()
+                raise
 
     def _complete_seq(self, seq: int, orig: str, out: str) -> None:
         with self._cond:
@@ -987,14 +1106,8 @@ class StreamingThoughtTranslator:
                 # Already timed-out / failed-open during a prior flush: never emit late out-of-order.
                 return
             self._ready[seq] = out
-            to_emit = self._drain_locked()
-            emit_ctx = self._ctx
             self._cond.notify_all()
-        for piece in to_emit:
-            try:
-                emit_ctx.copy().run(self._emit, piece)
-            except Exception:
-                logger.debug("thought-translate: emit failed", exc_info=True)
+        self._pump_emits()
 
     def _seed_and_reset_segment_locked(self) -> None:
         if not self._seg_orig:
@@ -1074,15 +1187,24 @@ class StreamingThoughtTranslator:
 
         deadline = time.monotonic() + (0.0 if abort_wait else max(0.15, float(timeout)))
         fallback_emits: list[str] = []
+        can_emit_fallback = False
         with self._cond:
             if not abort_wait:
-                while self._next_emit < target_seq:
+                while self._emitted_done_seq < target_seq or (self._emitting and self._next_emit <= target_seq):
                     if self._is_cancelled():
                         break
                     rem = deadline - time.monotonic()
                     if rem <= 0:
                         break
                     self._cond.wait(min(0.1, rem))
+                while self._emitting and not self._is_cancelled():
+                    rem = deadline - time.monotonic()
+                    if rem <= 0:
+                        break
+                    self._cond.wait(min(0.05, rem))
+            can_emit_fallback = not self._emitting
+            if can_emit_fallback and self._next_emit < target_seq:
+                self._emitting = True
             # Fail-open for any remaining timed-out/cancelled seqs so ordering stays strict
             # and nothing is dropped or emitted late into the next tool/text phase.
             while self._next_emit < target_seq:
@@ -1101,13 +1223,25 @@ class StreamingThoughtTranslator:
                     self._seg_trans.append(out)
                 if out:
                     fallback_emits.append(out)
-            self._seed_and_reset_segment_locked()
+            emit_ctx = self._ctx
+            if not fallback_emits or not can_emit_fallback:
+                self._emitted_done_seq = max(self._emitted_done_seq, target_seq)
+                self._seed_and_reset_segment_locked()
+                self._cond.notify_all()
 
-        for piece in fallback_emits:
+        if fallback_emits and can_emit_fallback:
             try:
-                self._emit(piece)
-            except Exception:
-                logger.debug("thought-translate: flush emit failed", exc_info=True)
+                for piece in fallback_emits:
+                    try:
+                        emit_ctx.copy().run(self._emit, piece)
+                    except Exception:
+                        logger.debug("thought-translate: flush emit failed", exc_info=True)
+            finally:
+                with self._cond:
+                    self._emitted_done_seq = max(self._emitted_done_seq, target_seq)
+                    self._emitting = False
+                    self._seed_and_reset_segment_locked()
+                    self._cond.notify_all()
 
     def close(self, *, cancel: bool = False) -> None:
         abort = bool(cancel or self._is_cancelled())

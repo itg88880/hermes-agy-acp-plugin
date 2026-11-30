@@ -67,6 +67,8 @@ _DIR = Path(__file__).resolve().parent
 _PKG = 'hermes_agy_acp_login'
 #: Reentrant: transitions take it, and a caller holding it may re-enter.
 _lock = threading.RLock()
+#: In-process active ``_verify`` leases: ``(attempt_id, nonce)``.
+_verifying_in_process: set[tuple[str, str]] = set()
 
 
 class BadRequest(ValueError):
@@ -385,7 +387,56 @@ def _set_status(at: _At, meta: dict, status: str, *, detail: str = '',
     if status in ('verified', 'failed', 'cancelled', 'expired'):
         # The native CLI keeps its own log in the home; the attempt keeps only state + receipt.
         at.unlink('worker.log')
+        at.unlink('verify_receipt.json')
     return True
+
+
+def _registered_by_id(store: Any, attempt_id: str) -> Optional[dict]:
+    """Return the persisted roster row for *attempt_id* if already committed, else None."""
+    connector = getattr(store, '_connect', None)
+    if callable(connector):
+        try:
+            conn = connector(create=False)
+        except Exception:
+            conn = None
+        if conn is not None:
+            try:
+                row = conn.execute('SELECT id, label, identity FROM accounts WHERE id = ?', (attempt_id,)).fetchone()
+                return dict(row) if row is not None else None
+            except Exception:
+                return None
+            finally:
+                conn.close()
+    try:
+        for acct in store.accounts():
+            if isinstance(acct, dict) and acct.get('id') == attempt_id:
+                return dict(acct)
+    except Exception:
+        pass
+    return None
+
+
+def _valid_receipt(at: _At, fresh: dict) -> Optional[dict]:
+    receipt = at.json('result.json')
+    if receipt is None:
+        return None
+    expected = fresh.get('nonce')
+    if 'nonce' not in receipt:  # a worker started before the nonce was added to job.json
+        expected = (at.json('job.json') or {}).get('nonce')
+    if receipt.get('nonce') != expected:
+        return None  # never unlink: the live worker may already have replaced it
+    return receipt
+
+
+def _receipt_on_time(receipt: dict, deadline: int, expired: bool) -> bool:
+    if not expired:
+        return True
+    receipt_at = receipt.get('at')
+    return (
+        isinstance(receipt_at, (int, float))
+        and not isinstance(receipt_at, bool)
+        and receipt_at <= deadline
+    )
 
 
 # ── start ────────────────────────────────────────────────────────────────────────────────────
@@ -669,11 +720,17 @@ def _verify(store: Any, at: _At, meta: dict, receipt: dict) -> None:
             return
         # A duplicate identity is adopted onto the row that already owns it, never a second row.
         adopted = registered if isinstance(registered, str) and ID.fullmatch(registered) else meta['id']
+        with contextlib.suppress(OSError):
+            at.write_json(
+                'verify_receipt.json',
+                {'nonce': meta.get('nonce'), 'account_id': adopted, 'identity': email},
+            )
         if adopted != meta['id']:
             try:
                 if home != store.homes_dir / meta['id']:
                     raise ValueError('unexpected staging directory')
-                store.discard_home(meta['id'])
+                if (store.homes_dir / meta['id']).exists():
+                    store.discard_home(meta['id'])
             except (OSError, ValueError, RuntimeError):
                 _set_status(at, meta, 'failed', detail='staging_cleanup_failed', account_id=adopted,
                             only_from=('verifying',))
@@ -693,11 +750,71 @@ def _verify(store: Any, at: _At, meta: dict, receipt: dict) -> None:
         )
 
 
+def _recover_verifying_locked(store: Any, at: _At, meta: dict, fresh: dict, *, cancelled_intent: bool = False) -> tuple[bool, Optional[dict]]:
+    """Recover a ``verifying`` attempt that is not actively executing in this process.
+
+    Returns ``(should_reverify, receipt)``. Caller holds ``_lock``.
+    """
+    attempt_id = str(fresh.get('id') or '')
+    nonce = str(fresh.get('nonce') or '')
+    v_rec = at.json('verify_receipt.json')
+    if isinstance(v_rec, dict) and v_rec.get('nonce') == fresh.get('nonce'):
+        adopted = str(v_rec.get('account_id') or attempt_id)
+        email = v_rec.get('identity')
+        if cancelled_intent or at.exists('cancel.flag'):
+            detail = 'cancelled_during_verify'
+        elif adopted != attempt_id:
+            detail = 'duplicate_identity_existing_kept'
+        else:
+            detail = ''
+        _set_status(
+            at, meta, 'verified',
+            detail=detail,
+            identity=email if isinstance(email, str) else None,
+            account_id=(adopted if adopted != attempt_id else None),
+            only_from=('verifying',),
+        )
+        return False, None
+
+    reg = _registered_by_id(store, attempt_id)
+    if reg is not None:
+        email = reg.get('identity') or _identity(Path(str(fresh.get('home') or '')))
+        detail = 'cancelled_during_verify' if (cancelled_intent or at.exists('cancel.flag')) else ''
+        _set_status(
+            at, meta, 'verified',
+            detail=detail,
+            identity=email if isinstance(email, str) else None,
+            only_from=('verifying',),
+        )
+        return False, None
+
+    if cancelled_intent or at.exists('cancel.flag'):
+        _set_status(at, meta, 'cancelled', detail='cancelled_by_operator', only_from=('verifying',))
+        return False, None
+
+    deadline = int(fresh.get('expires_at') or 0)
+    expired = _now() > deadline
+    receipt = _valid_receipt(at, fresh)
+    home = Path(str(fresh.get('home') or ''))
+    if receipt is not None and home.is_dir():
+        if not _receipt_on_time(receipt, deadline, expired):
+            _set_status(at, meta, 'expired', detail='timed_out', only_from=('verifying',))
+            return False, None
+        _verifying_in_process.add((attempt_id, nonce))
+        return True, receipt
+    if expired:
+        _set_status(at, meta, 'expired', detail='timed_out', only_from=('verifying',))
+        return False, None
+    _set_status(at, meta, 'failed', detail='verify_interrupted', only_from=('verifying',))
+    return False, None
+
+
 def status(store: Any, attempt_id: str) -> dict:
     """Current snapshot; drives the one verification when the worker is done. KeyError: unknown."""
     at, meta = _meta(store, attempt_id)
     try:
         claimed = False
+        lease_key: Optional[tuple[str, str]] = None
         receipt: Optional[dict] = None
         with _lock:
             fresh = at.json('meta.json')
@@ -708,16 +825,11 @@ def status(store: Any, attempt_id: str) -> dict:
             state = fresh.get('status')
             if state not in LIVE:
                 return _view(fresh)
+            nonce = str(fresh.get('nonce') or '')
             if state == 'running':
                 deadline = int(fresh.get('expires_at') or 0)
                 expired = _now() > deadline
-                receipt = at.json('result.json')
-                if receipt is not None:
-                    expected = fresh.get('nonce')
-                    if 'nonce' not in receipt:  # a worker started before the nonce was added to job.json
-                        expected = (at.json('job.json') or {}).get('nonce')
-                    if receipt.get('nonce') != expected:
-                        receipt = None  # never unlink: the live worker may already have replaced it
+                receipt = _valid_receipt(at, fresh)
                 if at.exists('cancel.flag'):
                     _set_status(at, meta, 'cancelled', detail='cancelled_by_operator', only_from=('running',))
                 elif receipt is None:
@@ -725,19 +837,28 @@ def status(store: Any, attempt_id: str) -> dict:
                         at.flag('cancel.flag')
                         _set_status(at, meta, 'expired', detail='timed_out', only_from=('running',))
                 else:
-                    receipt_at = receipt.get('at')
-                    on_time = (not expired) or (
-                        isinstance(receipt_at, (int, float))
-                        and not isinstance(receipt_at, bool)
-                        and receipt_at <= deadline
-                    )
-                    if not on_time:
+                    if not _receipt_on_time(receipt, deadline, expired):
                         _set_status(at, meta, 'expired', detail='timed_out', only_from=('running',))
                     elif _set_status(at, meta, 'verifying', only_from=('running',)):
+                        lease_key = (attempt_id, nonce)
+                        _verifying_in_process.add(lease_key)
+                        claimed = True
+            elif state == 'verifying':
+                cand_lease = (attempt_id, nonce)
+                if cand_lease not in _verifying_in_process:
+                    reverify, rec = _recover_verifying_locked(store, at, meta, fresh)
+                    if reverify:
+                        lease_key = cand_lease
+                        receipt = rec
                         claimed = True
         if claimed:
             assert receipt is not None
-            _verify(store, at, meta, receipt)  # verification runs outside the lock
+            try:
+                _verify(store, at, meta, receipt)  # verification runs outside the lock
+            finally:
+                if lease_key is not None:
+                    with _lock:
+                        _verifying_in_process.discard(lease_key)
         latest = at.json('meta.json') or meta
         return _view(latest)
     finally:
@@ -762,13 +883,15 @@ def settle_completed(store: Any, *, limit: int = 5) -> list[dict]:
             continue
         meta_path = child / 'meta.json'
         res_path = child / 'result.json'
-        if not meta_path.is_file() or not res_path.is_file():
+        if not meta_path.is_file():
             continue
         try:
             meta = json.loads(meta_path.read_text(encoding='utf-8'))
         except Exception:
             continue
-        if not isinstance(meta, dict) or meta.get('status') != 'running':
+        if not isinstance(meta, dict) or meta.get('status') not in LIVE:
+            continue
+        if meta.get('status') == 'running' and not res_path.is_file():
             continue
         try:
             settled.append(status(store, aid))
@@ -793,8 +916,12 @@ def cancel(store: Any, attempt_id: str) -> dict:
             if fresh.get('status') == 'running':
                 _set_status(at, meta, 'cancelled', detail='cancelled_by_operator', only_from=('running',))
             else:
-                # The verifier re-checks the flag before registering; until then the state is honest.
-                _set_status(at, meta, 'verifying', detail='cancelling', only_from=('verifying',))
+                lease_key = (attempt_id, str(fresh.get('nonce') or ''))
+                if lease_key in _verifying_in_process:
+                    # The live verifier re-checks the flag before registering; until then the state is honest.
+                    _set_status(at, meta, 'verifying', detail='cancelling', only_from=('verifying',))
+                else:
+                    _recover_verifying_locked(store, at, meta, fresh, cancelled_intent=True)
             latest = at.json('meta.json') or meta
             return _view(latest)
     finally:

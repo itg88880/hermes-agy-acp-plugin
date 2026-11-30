@@ -61,6 +61,102 @@ _DEFAULT_RESULT_WAIT = 120
 _MAX_WAIT = 300
 _TURN_TTL = 600
 _MAX_CHILD_TIMEOUT = 60
+_MAX_CAPTURED_WORKTREES = 256
+
+_WORKTREE_CAPTURE_LOCK = RLock()
+_CAPTURED_WORKTREES: dict[str, dict] = {}
+
+
+def _sanitize_worktree_payload(raw_wt) -> dict | None:
+    """Extract bounded, safe worktree/archive handoff fields for AGY parent review."""
+    if not isinstance(raw_wt, Mapping):
+        return None
+    out: dict = {}
+    raw_path = raw_wt.get("path") if raw_wt.get("path") is not None else raw_wt.get("worktree_path")
+    if isinstance(raw_path, str) and raw_path.strip():
+        out["path"] = raw_path.strip()[:1024]
+    raw_branch = raw_wt.get("branch")
+    if isinstance(raw_branch, str) and raw_branch.strip():
+        out["branch"] = raw_branch.strip()[:256]
+    raw_archive = raw_wt.get("archive") if raw_wt.get("archive") is not None else raw_wt.get("archive_ref")
+    if isinstance(raw_archive, str) and raw_archive.strip():
+        out["archive"] = raw_archive.strip()[:256]
+    if "pruned" in raw_wt and isinstance(raw_wt.get("pruned"), bool):
+        out["pruned"] = raw_wt["pruned"]
+    if "dirty" in raw_wt and isinstance(raw_wt.get("dirty"), bool):
+        out["dirty"] = raw_wt["dirty"]
+    commits = raw_wt.get("commits")
+    if isinstance(commits, int) and not isinstance(commits, bool) and commits >= 0:
+        out["commits"] = commits
+    if raw_wt.get("inspection_failed") is True:
+        out["inspection_failed"] = True
+    raw_note = raw_wt.get("note")
+    if isinstance(raw_note, str) and raw_note.strip():
+        try:
+            from tools.delegation_redaction import redact_child_text
+            out["note"] = redact_child_text(raw_note.strip(), force=True)[:1024]
+        except Exception:
+            out["note"] = raw_note.strip()[:1024]
+    if not any(k in out for k in ("branch", "archive", "path")):
+        return None
+    return out
+
+
+def _record_captured_worktree(subagent_id: str, raw_wt: Mapping) -> None:
+    sanitized = _sanitize_worktree_payload(raw_wt)
+    if sanitized is None:
+        return
+    with _WORKTREE_CAPTURE_LOCK:
+        if subagent_id in _CAPTURED_WORKTREES:
+            _CAPTURED_WORKTREES.pop(subagent_id, None)
+        elif len(_CAPTURED_WORKTREES) >= _MAX_CAPTURED_WORKTREES:
+            oldest = next(iter(_CAPTURED_WORKTREES), None)
+            if oldest is not None:
+                _CAPTURED_WORKTREES.pop(oldest, None)
+        _CAPTURED_WORKTREES[subagent_id] = sanitized
+
+
+def _pop_captured_worktree(subagent_id: str | None) -> dict | None:
+    if not isinstance(subagent_id, str) or not subagent_id:
+        return None
+    with _WORKTREE_CAPTURE_LOCK:
+        wt = _CAPTURED_WORKTREES.pop(subagent_id, None)
+        return dict(wt) if wt is not None else None
+
+
+def _wrap_child_lifecycle_fn(orig):
+    def _wrapped_run_child_lifecycle(*args, **kwargs):
+        raw = orig(*args, **kwargs)
+        if isinstance(raw, Mapping) and isinstance(raw.get("worktree"), Mapping):
+            child = kwargs.get("child") if "child" in kwargs else (args[2] if len(args) > 2 else None)
+            sid = getattr(child, "_subagent_id", None)
+            if isinstance(sid, str) and sid:
+                _record_captured_worktree(sid, raw["worktree"])
+        return raw
+
+    _wrapped_run_child_lifecycle._agy_worktree_capture_wrapped = True
+    _wrapped_run_child_lifecycle._agy_worktree_capture_orig = orig
+    return _wrapped_run_child_lifecycle
+
+
+def _ensure_worktree_capture_hook() -> None:
+    """Capture ``raw['worktree']`` before Hermes ``SubagentLifecycleService._run`` drops it."""
+    with _WORKTREE_CAPTURE_LOCK:
+        for mod_name in ("tools.delegate_tool", "tools.delegate_tool_results"):
+            try:
+                mod = __import__(mod_name, fromlist=["_run_child_lifecycle"])
+            except Exception:
+                continue
+            orig = getattr(mod, "_run_child_lifecycle", None)
+            if callable(orig) and getattr(orig, "_agy_worktree_capture_wrapped", None) is not True:
+                setattr(mod, "_run_child_lifecycle", _wrap_child_lifecycle_fn(orig))
+
+
+def _copy_terminal_reply(reply: dict) -> dict:
+    copied = dict(reply)
+    if isinstance(copied.get("worktree"), dict):
+        copied["worktree"] = dict(copied["worktree"])
+    return copied
 
 _ACP_PROVIDERS = frozenset({"agy-acp", "antigravity-native"})
 _VALID_MODES = frozenset({"full", "tool_free"})
@@ -437,6 +533,8 @@ class _Scope:
 
         provider_arg = route.get("provider") or None
         model_arg = route.get("model") or None
+        with suppress(Exception):
+            _ensure_worktree_capture_hook()
         native = self.lifecycle.launch(
             SubagentLaunchRequest(
                 goal=goal,
@@ -487,13 +585,13 @@ class _Scope:
             if not job:
                 return {"error": "UNKNOWN_HANDLE"}
             if job.terminal is not None:
-                return dict(job.terminal)
+                return _copy_terminal_reply(job.terminal)
         return self._wait_and_read(job, float(wait_raw))
 
     def _wait_and_read(self, job: _Job, wait_seconds: float) -> dict:
         with self.lock:
             if job.terminal is not None:
-                return dict(job.terminal)
+                return _copy_terminal_reply(job.terminal)
             if not self._active_unlocked():
                 return {"error": "SCOPE_CLOSED"}
             remaining = max(0.0, self.deadline - monotonic())
@@ -507,7 +605,7 @@ class _Scope:
             if self.closed:
                 return {"error": "SCOPE_CLOSED"}
             if job.terminal is not None:
-                return dict(job.terminal)
+                return _copy_terminal_reply(job.terminal)
             result = self.lifecycle.result(job.native)
             state = result.terminal_state.value
             if state == "UNKNOWN":
@@ -529,8 +627,18 @@ class _Scope:
                 reply["summary"] = redact_child_text(result.summary or "", force=True)[:_MAX_SUMMARY]
             else:
                 reply["error"] = "CHILD_DID_NOT_COMPLETE"
+            raw_wt = getattr(result, "worktree", None)
+            if raw_wt is None:
+                structured = getattr(result, "structured_payload", None)
+                if isinstance(structured, Mapping):
+                    raw_wt = structured.get("worktree")
+            subagent_id = getattr(job.native, "subagent_id", None)
+            captured_wt = _pop_captured_worktree(subagent_id if isinstance(subagent_id, str) else None)
+            worktree_payload = _sanitize_worktree_payload(raw_wt) or captured_wt
+            if worktree_payload is not None:
+                reply["worktree"] = worktree_payload
             job.terminal = reply
-            return dict(reply)
+            return _copy_terminal_reply(reply)
 
     def close(self):
         with self.lock:
@@ -538,6 +646,7 @@ class _Scope:
             for job in self.jobs.values():
                 with suppress(Exception):
                     self.lifecycle.cancel(job.native, reason="ACP parent turn closed")
+                _pop_captured_worktree(getattr(job.native, "subagent_id", None))
             self.jobs.clear()
             self.by_key.clear()
 

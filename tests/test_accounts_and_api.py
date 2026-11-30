@@ -847,5 +847,494 @@ class TestSeatbeltMacOS(unittest.TestCase):
                 outside.wait(timeout=5)
 
 
+class TestAuditRegressionFixes(unittest.TestCase):
+    def setUp(self) -> None:
+        self.store_mod = _load_plugin_module("accounts", "account_store")
+        self.login_mod = _load_plugin_module("accounts", "login")
+        self.handoff_mod = _load_plugin_module("accounts", "session_handoff")
+        self.usage_mod = _load_plugin_module("accounts", "account_usage")
+        self.quota_usage = _load_plugin_module("accounts", "quota_usage")
+        self.catalog = _load_plugin_module("accounts", "catalog")
+        self.plugin_api = _load_plugin_module("dashboard", "plugin_api")
+        with self.usage_mod._lock:
+            self.usage_mod._usage_cache.clear()
+            self.usage_mod._transcript_cache.clear()
+            self.usage_mod._pricing_mem.clear()
+            self.usage_mod._fx_mem.clear()
+            self.usage_mod._refresh_attempt.clear()
+        self.quota_usage.invalidate()
+        self.catalog.invalidate()
+        with self.plugin_api._state_lock:
+            self.plugin_api._cache.clear()
+            self.plugin_api._inflight.clear()
+            self.plugin_api._generations.clear()
+
+    def _make_authed_client(self, pdir: Path) -> TestClient:
+        app = FastAPI()
+        app.state.auth_required = True
+        app.state.bound_port = 9119
+        app.state.bound_host = "127.0.0.1"
+
+        @app.middleware("http")
+        async def _inject_state(request, call_next):
+            request.state.session = types.SimpleNamespace(user="xuejian")
+            return await call_next(request)
+
+        app.include_router(self.plugin_api.router)
+        return TestClient(app)
+
+    def test_a01_interrupted_db_init_self_heals(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            pdir = Path(td).resolve()
+            store = self.store_mod.get_store(pdir)
+            store.root.mkdir(parents=True, exist_ok=True)
+            # Simulate interrupted init: 0-byte state.db file without tables
+            store.db_path.write_bytes(b"")
+            self.assertEqual(store.active(), (None, 0))
+            self.assertEqual(store.accounts(), [])
+
+            acct = "1" * 32
+            self.assertEqual(store.add_verified(acct, "First", "first@example.com"), acct)
+            self.assertEqual([a["id"] for a in store.accounts()], [acct])
+            rev = store.select(acct, 0)
+            self.assertEqual(rev, 1)
+            self.assertEqual(store.active(), (acct, 1))
+
+    def test_a02_duplicate_identity_adopts_new_home_preserving_id_and_sessions(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            pdir = Path(td).resolve()
+            store = self.store_mod.get_store(pdir)
+            acct_old = "a" * 32
+            acct_new = "b" * 32
+            home_old = store.new_home(acct_old)
+            (home_old / ".gemini").mkdir(parents=True, exist_ok=True)
+            (home_old / ".gemini" / "oauth_creds.json").write_text('{"token":"expired"}', encoding="utf-8")
+            old_sid = "11111111-1111-1111-1111-111111111111"
+            _write_conv_db(home_old, old_sid, "keep_me")
+            _write_transcript(home_old, old_sid, [{"type": "PLANNER_RESPONSE", "input_tokens": 10, "output_tokens": 5}])
+            self.assertEqual(store.add_verified(acct_old, "OldLabel", "same@example.com"), acct_old)
+
+            home_new = store.new_home(acct_new)
+            (home_new / ".gemini").mkdir(parents=True, exist_ok=True)
+            (home_new / ".gemini" / "oauth_creds.json").write_text('{"token":"fresh"}', encoding="utf-8")
+            adopted = store.add_verified(acct_new, "NewLabel", "SAME@example.com")
+
+            self.assertEqual(adopted, acct_old)
+            self.assertFalse(home_new.exists())
+            self.assertEqual(
+                json.loads((home_old / ".gemini" / "oauth_creds.json").read_text(encoding="utf-8"))["token"],
+                "fresh",
+            )
+            self.assertTrue((home_old / ".gemini" / "antigravity-cli" / "conversations" / f"{old_sid}.db").is_file())
+            self.assertEqual(store.label(acct_old), "NewLabel")
+            conn = store._connect(create=False)
+            assert conn is not None
+            try:
+                row = conn.execute("SELECT updated_at FROM accounts WHERE id = ?", (acct_old,)).fetchone()
+                self.assertIsNotNone(row["updated_at"])
+            finally:
+                conn.close()
+
+    def test_a03_verifying_recovery_after_meta_write_failure_and_cancel(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            pdir = Path(td).resolve()
+            store = self.store_mod.get_store(pdir)
+            aid = "c" * 32
+            home = store.new_home(aid)
+            (home / ".gemini").mkdir(parents=True, exist_ok=True)
+            (home / ".gemini" / "google_accounts.json").write_text(
+                json.dumps({"active": "u@example.com"}), encoding="utf-8",
+            )
+            attempt_dir = store.root / "login" / aid
+            attempt_dir.mkdir(parents=True, exist_ok=True)
+            nonce = "n1234567"
+            now = int(time.time())
+            (attempt_dir / "meta.json").write_text(json.dumps({
+                "id": aid, "status": "running", "nonce": nonce,
+                "home": str(home), "label": "U", "created_at": now, "expires_at": now + 600,
+            }), encoding="utf-8")
+            (attempt_dir / "result.json").write_text(json.dumps({
+                "state": "exited", "exit": 0, "at": now, "nonce": nonce,
+            }), encoding="utf-8")
+
+            orig_set_status = self.login_mod._set_status
+            quota_calls = 0
+
+            def _fake_quota(h):
+                nonlocal quota_calls
+                quota_calls += 1
+                return {"status": "SUCCESS", "num_turns": 0, "command": {"name": "usage"}}
+
+            def _fail_verified(at, meta, status_val, **kw):
+                if status_val == "verified":
+                    raise OSError(errno.ENOSPC, "disk full")
+                return orig_set_status(at, meta, status_val, **kw)
+
+            fake_rt = types.SimpleNamespace(quota_payload=_fake_quota)
+            with mock.patch.object(self.login_mod, "_runtime", return_value=fake_rt), \
+                 mock.patch.object(self.login_mod, "_set_status", side_effect=_fail_verified):
+                with self.assertRaises(OSError):
+                    self.login_mod.status(store, aid)
+            self.assertEqual(quota_calls, 1)
+            self.assertEqual([a["id"] for a in store.accounts()], [aid])
+
+            # After disk recovers: settle_completed & status converge to verified with 0 extra quota calls
+            with mock.patch.object(self.login_mod, "_runtime", return_value=fake_rt):
+                settled = self.login_mod.settle_completed(store)
+            self.assertEqual(len(settled), 1)
+            self.assertEqual(settled[0]["status"], "verified")
+            self.assertEqual(quota_calls, 1)
+
+            # Unregistered stuck verifying attempt -> cancel() converges straight to cancelled
+            aid2 = "d" * 32
+            d2 = store.root / "login" / aid2
+            d2.mkdir(parents=True, exist_ok=True)
+            (d2 / "meta.json").write_text(json.dumps({
+                "id": aid2, "status": "verifying", "nonce": "n9",
+                "home": str(store.new_home(aid2)), "label": "U2", "created_at": now, "expires_at": now + 600,
+            }), encoding="utf-8")
+            c_view = self.login_mod.cancel(store, aid2)
+            self.assertEqual(c_view["status"], "cancelled")
+
+    def test_a04_a05_a06_a08_a09_handoff_safety_and_atomicity(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            pdir = Path(td).resolve()
+            store = self.store_mod.get_store(pdir)
+            acct_a = "1" * 32
+            acct_b = "2" * 32
+            acct_c = "3" * 32
+            home_a = store.new_home(acct_a)
+            home_b = store.new_home(acct_b)
+            store.new_home(acct_c)
+            store.add_verified(acct_a, "A", "a@example.com")
+            store.add_verified(acct_b, "B", "b@example.com")
+            store.add_verified(acct_c, "C", "c@example.com")
+            store.select(acct_a, 0)
+
+            work_dir = pdir / "project_ok"
+            work_dir.mkdir()
+            agy_sid = "12345678-1234-1234-1234-1234567890ab"
+            _write_conv_db(home_a, agy_sid, "turn1")
+            _write_transcript(home_a, agy_sid, [
+                {"type": "PLANNER_RESPONSE", "model": "gemini-4-carbon", "input_tokens": 200, "output_tokens": 50, "created_at": "2026-11-30T10:00:00Z"},
+            ])
+            _init_state_db(pdir, [{
+                "id": "s_main",
+                "model_config": json.dumps({"agy_acp_session": {"provider": "agy-acp", "session_id": agy_sid, "account_id": acct_a, "cwd": str(work_dir)}}),
+            }])
+
+            # A04: brain stage failure leaves zero target DB in dst_base
+            with mock.patch.object(self.handoff_mod, "_copy_fd_tree", side_effect=OSError(errno.EIO, "brain EIO")):
+                with self.assertRaises(OSError):
+                    self.handoff_mod.handoff_session(pdir, "s_main", acct_b, store=store)
+            self.assertFalse((home_b / ".gemini" / "antigravity-cli" / "conversations" / f"{agy_sid}.db").exists())
+            self.assertTrue((home_a / ".gemini" / "antigravity-cli" / "conversations" / f"{agy_sid}.db").is_file())
+
+            # A06: concurrent window bumps active revision before store.select -> 409, NO state.db move, NO source delete
+            client = self._make_authed_client(pdir)
+            _, rev1 = store.active()
+            orig_select = store.select
+            raced = False
+
+            def _raced_select(account_id, expected_rev):
+                nonlocal raced
+                if not raced and account_id == acct_b:
+                    raced = True
+                    orig_select(acct_c, expected_rev)
+                return orig_select(account_id, expected_rev)
+
+            with mock.patch.object(self.plugin_api, "get_hermes_home", return_value=pdir), \
+                 mock.patch.object(self.store_mod, "get_hermes_home", return_value=pdir), \
+                 mock.patch.object(store, "select", side_effect=_raced_select):
+                resp = client.post("/accounts/select", json={
+                    "account_id": acct_b, "expected_revision": rev1, "confirmed": True, "handoff_session_id": "s_main",
+                })
+            self.assertEqual(resp.status_code, 409)
+            self.assertEqual(resp.json()["detail"]["error"], "stale_revision")
+            self.assertEqual(store.active()[0], acct_c)
+            self.assertTrue((home_a / ".gemini" / "antigravity-cli" / "conversations" / f"{agy_sid}.db").is_file())
+            self.assertFalse((home_b / ".gemini" / "antigravity-cli" / "conversations" / f"{agy_sid}.db").exists())
+            # Ensure state.db still points to acct_a
+            con = sqlite3.connect(str(pdir / "state.db"))
+            try:
+                cfg = json.loads(con.execute("SELECT model_config FROM sessions WHERE id = 's_main'").fetchone()[0])
+                self.assertEqual(cfg["agy_acp_session"]["account_id"], acct_a)
+            finally:
+                con.close()
+
+            # A06/D01: handoff fails AFTER store.select succeeded -> explicit status for both steps & source preserved
+            _, rev2 = store.active()
+            with mock.patch.object(self.plugin_api, "get_hermes_home", return_value=pdir), \
+                 mock.patch.object(self.store_mod, "get_hermes_home", return_value=pdir), \
+                 mock.patch.object(self.handoff_mod, "_install_staged_brain", side_effect=OSError(errno.EIO, "install brain fail")):
+                resp_partial = client.post("/accounts/select", json={
+                    "account_id": acct_b, "expected_revision": rev2, "confirmed": True, "handoff_session_id": "s_main",
+                })
+            self.assertEqual(resp_partial.status_code, 503)
+            detail_partial = resp_partial.json()["detail"]
+            self.assertEqual(detail_partial["error"], "handoff_failed_after_select")
+            self.assertTrue(detail_partial["select"]["applied"])
+            self.assertEqual(detail_partial["select"]["active_id"], acct_b)
+            self.assertFalse(detail_partial["handoff"]["applied"])
+            self.assertTrue(detail_partial["handoff"]["recoverable"])
+            self.assertTrue((home_a / ".gemini" / "antigravity-cli" / "conversations" / f"{agy_sid}.db").is_file())
+            self.assertFalse((home_b / ".gemini" / "antigravity-cli" / "conversations" / f"{agy_sid}.db").exists())
+
+            # A09: active turn checked out -> 409
+            acp_client = _load_plugin_module("core", "acp_client")
+            acp_client._POOL.mark_checked_out(agy_sid)
+            try:
+                with self.assertRaises(self.handoff_mod.HandoffError) as ctx:
+                    self.handoff_mod.handoff_session(pdir, "s_main", acct_b, store=store)
+                self.assertEqual(ctx.exception.status_code, 409)
+            finally:
+                acp_client._POOL.release_checked_out(agy_sid)
+
+            # A09: session rebound (c_agy_sid != agy_sid) during staging -> 409 and never deletes new c_agy_sid
+            new_agy_sid = "99999999-9999-9999-9999-999999999999"
+            _write_conv_db(home_a, new_agy_sid, "new_turn")
+
+            def _rebind_midway(*_a, **_kw):
+                c = sqlite3.connect(str(pdir / "state.db"))
+                c.execute(
+                    "UPDATE sessions SET model_config = ? WHERE id = 's_main'",
+                    (json.dumps({"agy_acp_session": {"provider": "agy-acp", "session_id": new_agy_sid, "account_id": acct_a, "cwd": str(work_dir)}}),),
+                )
+                c.commit()
+                c.close()
+
+            with self.assertRaises(self.handoff_mod.HandoffError) as ctx_rb:
+                self.handoff_mod.handoff_session(pdir, "s_main", acct_b, store=store, before_commit=_rebind_midway)
+            self.assertEqual(ctx_rb.exception.status_code, 409)
+            self.assertTrue((home_a / ".gemini" / "antigravity-cli" / "conversations" / f"{new_agy_sid}.db").is_file())
+            self.assertFalse((home_b / ".gemini" / "antigravity-cli" / "conversations" / f"{agy_sid}.db").exists())
+
+            # Restore s_main to agy_sid and test A05/B08: ledger write failure keeps source, retry reconciles
+            c = sqlite3.connect(str(pdir / "state.db"))
+            c.execute(
+                "UPDATE sessions SET model_config = ? WHERE id = 's_main'",
+                (json.dumps({"agy_acp_session": {"provider": "agy-acp", "session_id": agy_sid, "account_id": acct_a, "cwd": str(work_dir)}}),),
+            )
+            c.commit()
+            c.close()
+
+            with mock.patch.object(self.usage_mod, "_write_ledger", side_effect=OSError(errno.ENOSPC, "ledger full")):
+                with self.assertRaises(self.handoff_mod.HandoffError) as ctx_led:
+                    self.handoff_mod.handoff_session(pdir, "s_main", acct_b, store=store)
+                self.assertEqual(ctx_led.exception.status_code, 503)
+            # Source preserved on A!
+            self.assertTrue((home_a / ".gemini" / "antigravity-cli" / "conversations" / f"{agy_sid}.db").is_file())
+            self.assertTrue((home_a / ".gemini" / "antigravity-cli" / "brain" / agy_sid).is_dir())
+
+            # Retry same target acct_b -> reconciles ledger segment for acct_a and cleans source
+            retry_res = self.handoff_mod.handoff_session(pdir, "s_main", acct_b, store=store)
+            self.assertTrue(retry_res.get("reconciled_ledger"))
+            self.assertFalse((home_a / ".gemini" / "antigravity-cli" / "conversations" / f"{agy_sid}.db").exists())
+            with self.usage_mod._lock:
+                self.usage_mod._usage_cache.clear()
+            usage_res = self.usage_mod.collect_accounts_usage(pdir, store=store)
+            self.assertEqual(usage_res["by_account"][acct_a]["all"]["requests"], 1)
+            self.assertEqual(usage_res["by_account"][acct_a]["all"]["total_tokens"], 250)
+            self.assertNotIn(acct_b, usage_res["by_account"])
+
+            # A08: system session with cwd=HOME refused BEFORE touching files or state.db
+            sys_sid = "77777777-7777-7777-7777-777777777777"
+            c = sqlite3.connect(str(pdir / "state.db"))
+            c.execute(
+                "INSERT INTO sessions (id, model, model_config) VALUES (?, ?, ?)",
+                ("s_home", "gemini-4-carbon", json.dumps({"agy_acp_session": {"provider": "agy-acp", "session_id": sys_sid, "account_id": "system", "cwd": str(Path.home())}})),
+            )
+            c.commit()
+            c.close()
+            with self.assertRaises(self.handoff_mod.HandoffError) as ctx_ws:
+                self.handoff_mod.handoff_session(pdir, "s_home", acct_b, store=store)
+            self.assertEqual(ctx_ws.exception.status_code, 400)
+            self.assertIn("沙箱", str(ctx_ws.exception))
+
+    def test_a07_b03_db_only_handoff_no_double_count(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            pdir = Path(td).resolve()
+            store = self.store_mod.get_store(pdir)
+            acct_a = "1" * 32
+            acct_b = "2" * 32
+            home_a = store.new_home(acct_a)
+            store.new_home(acct_b)
+            store.add_verified(acct_a, "A", "a@example.com")
+            store.add_verified(acct_b, "B", "b@example.com")
+
+            agy_sid = "88888888-8888-8888-8888-888888888888"
+            _write_conv_db(home_a, agy_sid, "db_only")
+            _init_state_db(pdir, [{
+                "id": "s_db",
+                "model_config": json.dumps({"agy_acp_session": {"provider": "agy-acp", "session_id": agy_sid, "account_id": acct_a}}),
+                "api_call_count": 2,
+                "input_tokens": 200,
+                "output_tokens": 100,
+            }])
+
+            before = self.usage_mod.collect_accounts_usage(pdir, store=store)
+            self.assertEqual(before["by_account"][acct_a]["all"]["requests"], 2)
+            self.assertEqual(before["by_account"][acct_a]["all"]["total_tokens"], 300)
+
+            res = self.handoff_mod.handoff_session(pdir, "s_db", acct_b, store=store)
+            self.assertTrue(res["changed"])
+            self.assertFalse(res["migrated_brain"])
+
+            # Zero new turns: A keeps (2, 300), B has 0!
+            after = self.usage_mod.collect_accounts_usage(pdir, store=store)
+            self.assertEqual(after["by_account"][acct_a]["all"]["requests"], 2)
+            self.assertEqual(after["by_account"][acct_a]["all"]["total_tokens"], 300)
+            self.assertNotIn(acct_b, after["by_account"])
+
+            # One new turn on B -> B only counts the delta (1 req, 190 tokens)
+            con = sqlite3.connect(str(pdir / "state.db"))
+            con.execute("UPDATE sessions SET api_call_count = 3, input_tokens = 350, output_tokens = 140 WHERE id = 's_db'")
+            con.commit()
+            con.close()
+            with self.usage_mod._lock:
+                self.usage_mod._usage_cache.clear()
+            after_turn = self.usage_mod.collect_accounts_usage(pdir, store=store)
+            self.assertEqual(after_turn["by_account"][acct_a]["all"]["requests"], 2)
+            self.assertEqual(after_turn["by_account"][acct_a]["all"]["total_tokens"], 300)
+            self.assertEqual(after_turn["by_account"][acct_b]["all"]["requests"], 1)
+            self.assertEqual(after_turn["by_account"][acct_b]["all"]["total_tokens"], 190)
+
+    def test_b01_b02_per_request_tier_and_utc_pricing_date(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            pdir = Path(td).resolve()
+            store = self.store_mod.get_store(pdir)
+            acct = "4" * 32
+            home = store.new_home(acct)
+            store.add_verified(acct, "P", "p@example.com")
+
+            # Seed pricing cache with gemini-3.5-pro over200k tier + baseline gemini-4-carbon (until 2026-12-01)
+            rates = [
+                {
+                    "model": "gemini-3.5-pro",
+                    "input": 1.25,
+                    "output": 10.0,
+                    "cache": 0.31,
+                    "over200k": {"input": 2.50, "output": 15.0, "cache": 0.625},
+                },
+                {
+                    "model": "gemini-4-carbon",
+                    "input": 2.0,
+                    "output": 10.0,
+                    "cache": 0.1,
+                    "until": "2026-12-01",
+                    "next": {"input": 4.0, "output": 20.0, "cache": 0.2},
+                },
+            ]
+            cache_file = self.usage_mod._cache_dir(pdir) / "agy-pricing.json"
+            cache_file.parent.mkdir(parents=True, exist_ok=True)
+            cache_file.write_text(json.dumps({"rates": rates, "checkedAt": "2026-12-01T00:00:00Z"}), encoding="utf-8")
+
+            sid_b01 = "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa"
+            sid_b02 = "bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb"
+            # B01: 125k + 115k on same day -> both <=200k ($0.3000), plus one 250k >200k ($0.6250) = $0.9250
+            _write_transcript(home, sid_b01, [
+                {"type": "PLANNER_RESPONSE", "model": "gemini-3.5-pro", "input_tokens": 125_000, "output_tokens": 0, "created_at": "2026-11-30T10:00:00Z"},
+                {"type": "PLANNER_RESPONSE", "model": "gemini-3.5-pro", "input_tokens": 115_000, "output_tokens": 0, "created_at": "2026-11-30T11:00:00Z"},
+                {"type": "PLANNER_RESPONSE", "model": "gemini-3.5-pro", "input_tokens": 250_000, "output_tokens": 0, "created_at": "2026-11-30T12:00:00Z"},
+            ])
+            # B02: 2026-11-30T20:00:00Z (UTC Nov 30, Asia/Shanghai Dec 1 -> $2/M = $0.20) + 2026-12-01T02:00:00Z (UTC Dec 1 -> $4/M = $0.40)
+            _write_transcript(home, sid_b02, [
+                {"type": "PLANNER_RESPONSE", "model": "gemini-4-carbon", "input_tokens": 100_000, "output_tokens": 0, "created_at": "2026-11-30T20:00:00Z"},
+                {"type": "PLANNER_RESPONSE", "model": "gemini-4-carbon", "input_tokens": 100_000, "output_tokens": 0, "created_at": "2026-12-01T02:00:00Z"},
+            ])
+            _init_state_db(pdir, [
+                {"id": "sb1", "model_config": json.dumps({"agy_acp_session": {"provider": "agy-acp", "session_id": sid_b01, "account_id": acct}})},
+                {"id": "sb2", "model_config": json.dumps({"agy_acp_session": {"provider": "agy-acp", "session_id": sid_b02, "account_id": acct}})},
+            ])
+            # Force _local_day_str to return the same local day (2026-12-01) for both B02 timestamps (UTC+8)
+            with mock.patch.object(self.usage_mod, "_local_day_str", return_value="2026-12-01"):
+                res = self.usage_mod.collect_accounts_usage(pdir, store=store)
+            # Total expected = 0.925 (B01) + 0.60 (B02) = 1.525 USD
+            self.assertAlmostEqual(res["by_account"][acct]["all"]["cost_usd"], 1.525, places=4)
+
+    def test_b05_b06_b09_quota_note_catalog_race_and_system_switch(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            pdir = Path(td).resolve()
+            store = self.store_mod.get_store(pdir)
+            acct_a = "5" * 32
+            store.new_home(acct_a)
+            store.add_verified(acct_a, "A", "a@example.com")
+            store.select(acct_a, 0)
+
+            # B05: system-login warning must not append managed account A's quota
+            from agent.account_usage import AccountUsageSnapshot, AccountUsageWindow
+            from datetime import UTC, datetime
+            snap_a = AccountUsageSnapshot(
+                provider="agy-acp", source="agy_cli", fetched_at=datetime.now(UTC),
+                title="Antigravity quota",
+                windows=(AccountUsageWindow(label="Gemini 5h", used_percent=80.0),),
+                identity=acct_a,
+            )
+            with mock.patch("hermes_constants.get_hermes_home", return_value=pdir), \
+                 mock.patch.object(self.store_mod, "get_hermes_home", return_value=pdir):
+                note = self.quota_usage.format_picker_usage_note(snap_a, "本聊天使用系统登录，只列系统登录的型号")
+                self.assertEqual(note, "本聊天使用系统登录，只列系统登录的型号")
+                snap_sys = AccountUsageSnapshot(
+                    provider="agy-acp", source="agy_cli", fetched_at=datetime.now(UTC),
+                    title="Antigravity quota",
+                    windows=(AccountUsageWindow(label="Gemini 5h", used_percent=80.0),),
+                    identity="system",
+                )
+                note_sys = self.quota_usage.format_picker_usage_note(snap_sys, "本聊天使用系统登录，只列系统登录的型号")
+                self.assertIn("Gemini 5h 20%", note_sys or "")
+
+            # B06: slow background refresh must not overwrite newer force_refresh
+            bg_started = threading.Event()
+            bg_release = threading.Event()
+
+            def _fetch_race(binary, scope_home):
+                if not bg_started.is_set():
+                    bg_started.set()
+                    bg_release.wait(timeout=5.0)
+                    return {"carbon": "Carbon"}
+                return {"neon": "Neon"}
+
+            with mock.patch("hermes_constants.get_hermes_home", return_value=pdir), \
+                 mock.patch.object(self.store_mod, "get_hermes_home", return_value=pdir), \
+                 mock.patch.object(self.catalog, "_resolve_binary", return_value="/usr/bin/true"), \
+                 mock.patch.object(self.catalog, "_fetch_listing", side_effect=_fetch_race):
+                self.catalog.scoped_listing(None, non_blocking=True)
+                self.assertTrue(bg_started.wait(timeout=3.0))
+                ids_fresh, _ = self.catalog.scoped_listing(None, force_refresh=True)
+                self.assertEqual(ids_fresh, ["neon"])
+                bg_release.set()
+                time.sleep(0.05)
+                ids_after, _ = self.catalog.scoped_listing(None)
+                self.assertEqual(ids_after, ["neon"])
+
+            # B09: external system account switch reflects immediately on next /quota
+            store.select("system", store.active()[1])
+            client = self._make_authed_client(pdir)
+            with mock.patch.object(self.plugin_api, "get_hermes_home", return_value=pdir), \
+                 mock.patch.object(self.plugin_api, "_system_auth_fingerprint", return_value="fp1"):
+                with mock.patch.object(
+                    self.plugin_api, "_fetch",
+                    return_value=([{"name": "Gemini", "windows": [{"window": "5h", "remaining": 0.2}]}], "old@example.com"),
+                ):
+                    r1 = client.get("/quota").json()
+                self.assertEqual(r1["status"], "ok")
+                self.assertEqual(r1["account"]["email"], "old@example.com")
+
+                # Disk snapshot for system is always stale and strips email
+                snap = self.plugin_api._read_disk_snapshot(str(pdir), "system")
+                self.assertIsNotNone(snap)
+                self.assertEqual(snap["status"], "stale")
+                self.assertIsNone(snap["email"])
+
+                with mock.patch.object(
+                    self.plugin_api, "_fetch",
+                    return_value=([{"name": "Gemini", "windows": [{"window": "5h", "remaining": 0.8}]}], "new@example.com"),
+                ):
+                    r2 = client.get("/quota").json()
+                self.assertEqual(r2["status"], "ok")
+                self.assertEqual(r2["account"]["email"], "new@example.com")
+                self.assertEqual(r2["groups"][0]["windows"][0]["remaining"], 0.8)
+
+
 if __name__ == "__main__":
     unittest.main()

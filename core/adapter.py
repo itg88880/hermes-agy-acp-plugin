@@ -48,10 +48,51 @@ logger = logging.getLogger(__name__)
 
 #: ``sessions.model_config`` key holding this session's runtime handle.
 STATE_KEY = "agy_acp_session"
+BINDING_EPOCH_KEY = "agy_acp_binding_epoch"
+_MAX_RECORDED_TOOLS = 1000
+_EPOCH_UNAVAILABLE = object()
 
 #: Sessions kept in memory when the session DB is unavailable (a bare CLI chat without a db).
 _MAX_MEMORY_STATES = 64
 _memory: dict[tuple[str, str], dict[str, Any]] = {}
+
+
+def _read_binding_epoch(agent: Any, session_id: str) -> Any:
+    db = getattr(agent, "_session_db", None)
+    if db is None or not session_id:
+        return None
+    try:
+        raw = _db_get_config(db, session_id, BINDING_EPOCH_KEY)
+    except Exception:
+        return _EPOCH_UNAVAILABLE
+    if isinstance(raw, int) and not isinstance(raw, bool):
+        return raw
+    return None
+
+
+def _binding_epoch_changed(agent: Any, session_id: str, start_epoch: Any) -> bool:
+    if start_epoch is _EPOCH_UNAVAILABLE:
+        return False
+    current = _read_binding_epoch(agent, session_id)
+    if current is _EPOCH_UNAVAILABLE:
+        return False
+    return current != start_epoch
+
+
+def _extract_cancel_ack(exc: BaseException) -> tuple[bool, str]:
+    cancel_outcome = str(
+        getattr(exc, "late_outcome", None)
+        or getattr(exc, "cancel_outcome", None)
+        or ""
+    ).strip().lower()
+    raw_acked = bool(getattr(exc, "cancel_acked", getattr(exc, "cancelled_acked", False)))
+    return (raw_acked and cancel_outcome in ("", "cancelled", "cancelled_acked")), cancel_outcome
+
+
+def _format_media_notice_banner(notices: list[str]) -> str:
+    if not notices:
+        return ""
+    return f"[Attachment notice: {'; '.join(notices)}]"
 
 
 def _memory_key(session_id: str) -> tuple[str, str]:
@@ -781,6 +822,8 @@ def _build_projected_tool_messages(recorded: list[dict[str, Any]]) -> list[dict[
 def _build_projected_step_messages(
     step_groups: list[dict[str, Any]],
     recorded_tools: dict[str, dict[str, Any]],
+    *,
+    dropped_tool_count: int = 0,
 ) -> list[dict[str, Any]]:
     """Build chronologically interleaved assistant(reasoning + parallel tool_calls) + tool rows."""
     out: list[dict[str, Any]] = []
@@ -847,6 +890,15 @@ def _build_projected_step_messages(
     leftover = [v for k, v in recorded_tools.items() if k not in seen_ids]
     if leftover:
         out.extend(_build_projected_tool_messages(leftover))
+    if dropped_tool_count > 0:
+        out.append({
+            "role": "assistant",
+            "content": (
+                f"[{dropped_tool_count} additional tool call(s) omitted from persisted history "
+                f"after the {_MAX_RECORDED_TOOLS}-tool limit.]"
+            ),
+            "finish_reason": "stop",
+        })
     return out
 
 
@@ -913,6 +965,8 @@ def run_turn(agent: Any, request: Any) -> dict[str, Any]:
     from . import host_context
 
     state = _read_state(agent, request.session_id)
+    hsid_start = str(getattr(request, "session_id", "") or "")
+    start_epoch = _read_binding_epoch(agent, hsid_start)
     if (state.get("session_id") and state.get("cwd") and request.cwd
             and os.path.realpath(str(state["cwd"])) != os.path.realpath(str(request.cwd))
             and not _is_root_home_drift(state["cwd"], request.cwd)):
@@ -985,8 +1039,8 @@ def run_turn(agent: Any, request: Any) -> dict[str, Any]:
             "session_id": str(session_id), "cwd": effective_cwd,
             "provider": agent.provider, "model": request.model, "account_id": account_id,
         }
-        # Preserve cross-account handoff accounting offsets across subsequent turns.
-        for _hk in ("usage_step_offset", "handoff_splits", "handoff_child_sids"):
+        # Preserve cross-account handoff accounting offsets and binding epoch across subsequent turns.
+        for _hk in ("usage_step_offset", "handoff_splits", "handoff_child_sids", "binding_epoch"):
             if _hk in state:
                 next_state[_hk] = state[_hk]
         pending_state.clear()
@@ -996,7 +1050,7 @@ def run_turn(agent: Any, request: Any) -> dict[str, Any]:
                 subagent_watcher.set_parent_sid(str(session_id))
         # Persist immediately only when binding a brand-new AGY handle (crash/interrupt safety);
         # warm turns whose state is unchanged pay 0 mid-turn SQLite writes.
-        if state.get("session_id") != str(session_id):
+        if state.get("session_id") != str(session_id) and not _binding_epoch_changed(agent, hsid_start, start_epoch):
             _write_state(agent, request.session_id, next_state)
 
     def on_usage(used: int | None, size: int | None) -> None:
@@ -1008,6 +1062,9 @@ def run_turn(agent: Any, request: Any) -> dict[str, Any]:
     def _flush_pending_usage() -> None:
         if not pending_usage:
             return
+        if _binding_epoch_changed(agent, hsid_start, start_epoch):
+            pending_usage.clear()
+            return
         from .native_usage import _persist as _persist_usage
         _persist_usage(agent, str(getattr(request, "session_id", "") or ""), pending_usage[-1])
         pending_usage.clear()
@@ -1018,6 +1075,8 @@ def run_turn(agent: Any, request: Any) -> dict[str, Any]:
     chat_turn = _client().chat_turn
     extra: dict[str, Any] = {}
     recorded_tools: dict[str, dict[str, Any]] = {}
+    dropped_tools = [0]
+    dropped_call_ids: set[str] = set()
     step_groups: list[dict[str, Any]] = []
     current_group: list[dict[str, Any] | None] = [None]
     pending_thought: list[str] = []
@@ -1117,7 +1176,11 @@ def run_turn(agent: Any, request: Any) -> dict[str, Any]:
             return
         entry = recorded_tools.get(call_id)
         if entry is None:
-            if len(recorded_tools) >= 200:
+            if len(recorded_tools) >= _MAX_RECORDED_TOOLS:
+                if call_id not in dropped_call_ids:
+                    if len(dropped_call_ids) < 10_000:
+                        dropped_call_ids.add(call_id)
+                    dropped_tools[0] += 1
                 return
             entry = {
                 "call_id": call_id,
@@ -1400,12 +1463,13 @@ def run_turn(agent: Any, request: Any) -> dict[str, Any]:
         if subagent_watcher is not None:
             with suppress(Exception):
                 subagent_watcher.finish_turn(cancelled=True)
+            subagent_watcher = None
         _close_bridges()
         _flush_pending_usage()
         written = bool(delivery.get("prompt_sent"))
         sid_for_wm = str(pending_state.get("session_id") or _read_state(agent, request.session_id).get("session_id") or "")
-        cancel_acked = bool(getattr(exc, "cancel_acked", False))
-        if written:
+        cancel_acked, _ = _extract_cancel_ack(exc)
+        if written and not _binding_epoch_changed(agent, hsid_start, start_epoch):
             _persist_turn_watermark(
                 agent,
                 request,
@@ -1426,9 +1490,13 @@ def run_turn(agent: Any, request: Any) -> dict[str, Any]:
             stopped["partial_streamed"] = True
             with suppress(Exception):
                 agent._agy_partial_interrupted = (str(getattr(request, "session_id", "") or ""), partial)
-        projected = _build_projected_step_messages(step_groups, recorded_tools)
+        projected = _build_projected_step_messages(
+            step_groups, recorded_tools, dropped_tool_count=dropped_tools[0],
+        )
         if projected and (written or projected):
             stopped["projected_messages"] = projected
+        if dropped_tools[0] > 0:
+            stopped["truncated_tools"] = dropped_tools[0]
         if reasoning := _tail_reasoning():
             stopped["reasoning"] = reasoning
         return stopped
@@ -1444,32 +1512,44 @@ def run_turn(agent: Any, request: Any) -> dict[str, Any]:
         _close_thoughts()
         if subagent_watcher is not None:
             with suppress(Exception):
-                subagent_watcher.finish_turn(cancelled=False)
+                subagent_watcher.finish_turn(cancelled=True)
+            subagent_watcher = None
         _close_bridges()
         _flush_pending_usage()
         logger.warning("agy acp: turn failed: %s", type(exc).__name__, exc_info=True)
         written = bool(delivery.get("prompt_sent"))
         is_timed_out = isinstance(exc, getattr(_client(), "PromptTimedOut", ()))
         is_outcome_unknown = isinstance(exc, getattr(_client(), "PromptOutcomeUnknown", ()))
-        if written and (is_timed_out or is_outcome_unknown):
-            cancel_acked = bool(getattr(exc, "cancel_acked", False))
-            sid_for_wm = str(pending_state.get("session_id") or _read_state(agent, request.session_id).get("session_id") or "")
+        cancel_acked, cancel_outcome = _extract_cancel_ack(exc)
+        effective_cancel_acked = bool((is_timed_out or is_outcome_unknown) and cancel_acked)
+        if written and not _binding_epoch_changed(agent, hsid_start, start_epoch):
             _persist_turn_watermark(
                 agent,
                 request,
                 plan,
                 applied=True,
-                session_handle=sid_for_wm,
+                session_handle=str(pending_state.get("session_id") or _read_state(agent, request.session_id).get("session_id") or ""),
                 assistant_text="",
-                outcome_state="cancelled_acked" if cancel_acked else "unknown",
+                outcome_state="cancelled_acked" if effective_cancel_acked else "unknown",
                 own_assistant=False,
             )
         payload: dict[str, Any] = {"final_response": "", "error": _explain(exc),
                                    "delivery_state": "unknown" if written else "not_sent"}
         if is_timed_out:
-            payload["outcome_unknown"] = True
             payload["stop_reason"] = "timeout"
-            note = "Incomplete: agy hit the turn time limit and was asked to stop; the text above is partial."
+            if cancel_acked:
+                payload["outcome_unknown"] = False
+                if written:
+                    payload["delivery_state"] = "cancelled_acked"
+                note = "Incomplete: agy hit the turn time limit and confirmed the stop; the text above is partial."
+            else:
+                payload["outcome_unknown"] = True
+                if cancel_outcome == "completed_late":
+                    note = "Incomplete: agy hit the turn time limit and a late response arrived during cancel cleanup; outcome is uncertain."
+                elif cancel_outcome == "rpc_error":
+                    note = "Incomplete: agy hit the turn time limit and stop confirmation hit an RPC error; outcome is uncertain."
+                else:
+                    note = "Incomplete: agy hit the turn time limit and did not confirm the stop; outcome is uncertain."
         elif is_outcome_unknown:
             payload["outcome_unknown"] = True
             note = "Incomplete: the connection to agy ended before the turn finished; the text above is partial."
@@ -1480,9 +1560,13 @@ def run_turn(agent: Any, request: Any) -> dict[str, Any]:
         partial = _with_partial(note)
         if partial:
             payload["final_response"] = partial
-        projected = _build_projected_step_messages(step_groups, recorded_tools)
+        projected = _build_projected_step_messages(
+            step_groups, recorded_tools, dropped_tool_count=dropped_tools[0],
+        )
         if projected:
             payload["projected_messages"] = projected
+        if dropped_tools[0] > 0:
+            payload["truncated_tools"] = dropped_tools[0]
         if reasoning := _tail_reasoning():
             payload["reasoning"] = reasoning
         return payload
@@ -1499,6 +1583,7 @@ def run_turn(agent: Any, request: Any) -> dict[str, Any]:
         if subagent_watcher is not None:
             with suppress(Exception):
                 subagent_watcher.finish_turn(cancelled=cancelled())
+            subagent_watcher = None
         with suppress(Exception):
             if getattr(agent, "_agy_live_tps", None) is not None:
                 agent._agy_live_tps = None
@@ -1528,8 +1613,23 @@ def run_turn(agent: Any, request: Any) -> dict[str, Any]:
         else full_text
     ).lstrip("\n")
 
+    media_notices = [
+        str(n).strip()
+        for n in (result.get("media_notices") or ())
+        if str(n or "").strip()
+    ]
+    notice_banner = _format_media_notice_banner(media_notices)
+    has_skipped_media = any("(skipped:" in n for n in media_notices)
+    if notice_banner and not is_error:
+        visible_final = f"{notice_banner}\n\n{visible_final}" if visible_final else notice_banner
+
     mode = str(result.get("instructions") or "")
-    delivered = not plan.append or mode in ("meta", "text") or not append_ok
+    delivered = (
+        not plan.append
+        or mode in ("meta", "text")
+        or not append_ok
+        or (mode == "none" and plan.stable_delivered_before and not plan.repeat_text)
+    )
     sid_str = str(result.get("session_id") or "")
 
     # Coalesce state + watermark + usage into ONE SQLite write at turn end instead of 3+ fsyncs.
@@ -1562,40 +1662,52 @@ def run_turn(agent: Any, request: Any) -> dict[str, Any]:
                         views[hsid] = dict(merged)
                     pending_usage[:] = [merged]
 
+    epoch_stale = _binding_epoch_changed(agent, hsid, start_epoch)
     extra_patch: dict[str, Any] = {}
-    if pending_state and pending_state != state:
+    if epoch_stale:
+        logger.warning(
+            "agy acp: skipping stale binding/watermark writeback for %s (binding epoch changed during turn)",
+            hsid,
+        )
         if hsid:
-            key = _memory_key(hsid)
-            if key not in _memory and len(_memory) >= _MAX_MEMORY_STATES:
-                _memory.pop(next(iter(_memory)))
-            _memory[key] = dict(pending_state)
-        extra_patch[STATE_KEY] = dict(pending_state)
-    if pending_usage:
-        from .native_usage import CONFIG_KEY as USAGE_KEY
-        extra_patch[USAGE_KEY] = dict(pending_usage[-1])
-    coalesced = _persist_turn_watermark(
-        agent,
-        request,
-        plan,
-        applied=delivered,
-        session_handle=sid_str,
-        assistant_text="" if is_error else visible_final,
-        outcome_state="cancelled_acked" if stop_reason == "cancelled" else "delivered",
-        extra_patch=extra_patch,
-    )
-    if not coalesced and pending_usage:
-        from .native_usage import _persist as _persist_usage
-        _persist_usage(agent, hsid, pending_usage[-1])
+            _memory.pop(_memory_key(hsid), None)
+    else:
+        if pending_state and pending_state != state:
+            if hsid:
+                key = _memory_key(hsid)
+                if key not in _memory and len(_memory) >= _MAX_MEMORY_STATES:
+                    _memory.pop(next(iter(_memory)))
+                _memory[key] = dict(pending_state)
+            extra_patch[STATE_KEY] = dict(pending_state)
+        if pending_usage:
+            from .native_usage import CONFIG_KEY as USAGE_KEY
+            extra_patch[USAGE_KEY] = dict(pending_usage[-1])
+        coalesced = _persist_turn_watermark(
+            agent,
+            request,
+            plan,
+            applied=delivered,
+            session_handle=sid_str,
+            assistant_text="" if is_error else visible_final,
+            outcome_state="cancelled_acked" if stop_reason == "cancelled" else "delivered",
+            extra_patch=extra_patch,
+        )
+        if not coalesced and pending_usage:
+            from .native_usage import _persist as _persist_usage
+            _persist_usage(agent, hsid, pending_usage[-1])
 
+    delivery_state = "partial" if has_skipped_media else "delivered"
     if is_error:
         err = _sanitize_error_text(error_text) or f"agy could not finish the turn (stop_reason={stop_reason or 'error'})"
+        if notice_banner:
+            err = f"{err} | {notice_banner}"
         outcome: dict[str, Any] = {
             "final_response": "",
             "error": err,
             "session_id": sid_str,
             "stop_reason": stop_reason or "error",
             "interrupted": False,
-            "delivery_state": "delivered",
+            "delivery_state": delivery_state,
         }
         if result.get("upstream_stop_reason"):
             outcome["upstream_stop_reason"] = str(result["upstream_stop_reason"])
@@ -1606,7 +1718,7 @@ def run_turn(agent: Any, request: Any) -> dict[str, Any]:
             "session_id": sid_str,
             "stop_reason": stop_reason,
             "interrupted": is_interrupted,
-            "delivery_state": "delivered",
+            "delivery_state": delivery_state,
         }
         if is_interrupted and visible_final.strip():
             outcome["partial_streamed"] = True
@@ -1616,6 +1728,8 @@ def run_turn(agent: Any, request: Any) -> dict[str, Any]:
             outcome["usage"] = dict(result["turn_usage"])
             with suppress(Exception):
                 agent._agy_last_turn_usage = (hsid, dict(result["turn_usage"]), visible_final)
+    if media_notices:
+        outcome["media_notices"] = list(media_notices)
     for bucket, key in (
         ("missed", "missed_steer"),
         ("unconfirmed", "unconfirmed_steer"),
@@ -1623,9 +1737,13 @@ def run_turn(agent: Any, request: Any) -> dict[str, Any]:
     ):
         if steer[bucket]:
             outcome[key] = "\n".join(steer[bucket])
-    projected = _build_projected_step_messages(step_groups, recorded_tools)
+    projected = _build_projected_step_messages(
+        step_groups, recorded_tools, dropped_tool_count=dropped_tools[0],
+    )
     if projected:
         outcome["projected_messages"] = projected
+    if dropped_tools[0] > 0:
+        outcome["truncated_tools"] = dropped_tools[0]
     if reasoning := _tail_reasoning():
         outcome["reasoning"] = reasoning
     return outcome

@@ -56,8 +56,10 @@ _lock = threading.Lock()
 #: cached failure and the account + revision in the key keeps logs and cross-process switches apart.
 _cache: OrderedDict[str, tuple[float, Optional[dict[str, str]]]] = OrderedDict()
 _generation = 0
-#: ``entry_key -> generation`` for in-flight background refreshes.
-_inflight: dict[str, int] = {}
+#: Per-key monotonic refresh counter so a manual ``force_refresh`` supersedes stale reads.
+_key_generations: dict[str, int] = {}
+#: ``entry_key -> (global_generation, key_generation)`` for in-flight refreshes.
+_inflight: dict[str, tuple[int, int]] = {}
 
 
 def _now() -> float:
@@ -287,17 +289,19 @@ def _fetch_listing(binary: str, scope_home: Optional[str]) -> Optional[dict[str,
     return parse_listing_names(raw) or None
 
 
-def _spawn_refresh(binary: str, scope_home: Optional[str], key: str, generation: int) -> None:
-    """Warm one ``key`` in a daemon thread; caller already recorded ``_inflight[key] = generation``."""
+def _spawn_refresh(
+    binary: str, scope_home: Optional[str], key: str, generation: int, key_generation: int,
+) -> None:
+    """Warm one ``key`` in a daemon thread; caller already recorded ``_inflight[key]``."""
     def _worker() -> None:
         try:
             names = _fetch_listing(binary, scope_home)
             with _lock:
-                if generation == _generation:
+                if generation == _generation and key_generation == _key_generations.get(key, 0):
                     _remember(key, names)
         finally:
             with _lock:
-                if _inflight.get(key) == generation:
+                if _inflight.get(key) == (generation, key_generation):
                     _inflight.pop(key, None)
 
     ctx = contextvars.copy_context()
@@ -306,7 +310,7 @@ def _spawn_refresh(binary: str, scope_home: Optional[str], key: str, generation:
         thread.start()
     except Exception:
         with _lock:
-            if _inflight.get(key) == generation:
+            if _inflight.get(key) == (generation, key_generation):
                 _inflight.pop(key, None)
 
 
@@ -332,25 +336,33 @@ def _listing(
         if non_blocking and not force_refresh:
             stale = _cache.get(key)
             stale_names = dict(stale[1]) if (stale is not None and stale[1]) else None
-            if _inflight.get(key) != _generation:
-                _inflight[key] = _generation
-                _spawn_refresh(binary, scope_home, key, _generation)
+            cur_kgen = _key_generations.get(key, 0)
+            if _inflight.get(key) != (_generation, cur_kgen) or cur_kgen == 0:
+                cur_kgen += 1
+                _key_generations[key] = cur_kgen
+                _inflight[key] = (_generation, cur_kgen)
+                _spawn_refresh(binary, scope_home, key, _generation, cur_kgen)
             return stale_names
         generation = _generation
-        marked_inflight = _inflight.get(key) != generation
-        if marked_inflight:
-            _inflight[key] = generation
+        cur_kgen = _key_generations.get(key, 0)
+        if force_refresh or cur_kgen == 0 or _inflight.get(key) != (generation, cur_kgen):
+            cur_kgen += 1
+            _key_generations[key] = cur_kgen
+            _inflight[key] = (generation, cur_kgen)
+            marked_inflight = True
+        else:
+            marked_inflight = False
 
     try:
         names = _fetch_listing(binary, scope_home)
         with _lock:
-            if generation == _generation:
+            if generation == _generation and cur_kgen == _key_generations.get(key, 0):
                 _remember(key, names)
         return dict(names) if names else None
     finally:
         if marked_inflight:
             with _lock:
-                if _inflight.get(key) == generation:
+                if _inflight.get(key) == (generation, cur_kgen):
                     _inflight.pop(key, None)
 
 

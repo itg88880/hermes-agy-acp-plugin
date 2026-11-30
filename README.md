@@ -122,8 +122,11 @@ flowchart LR
 # 推荐：追踪 main 分支（桌面端「插件」页会自动检测新提交并提示一键升级）
 hermes plugins install itg88880/hermes-agy-acp-plugin
 
-# 可选：锁定指定稳定版本（加 --ref 会固定版本，不再自动提示升级）
-hermes plugins install itg88880/hermes-agy-acp-plugin --ref v0.4.1
+# 可选：锁定到指定稳定提交（Hermes v0.23.5 起 --ref 必须传入 40 位完整 commit SHA，传标签如 v0.4.2 会校验报错退出 1）
+hermes plugins install itg88880/hermes-agy-acp-plugin --ref <40位完整commit_SHA>
+
+# 查看指定版本（如 0.4.2）或 main 分支对应的 40 位 commit SHA：
+git ls-remote https://github.com/itg88880/hermes-agy-acp-plugin.git refs/tags/v0.4.2^{} refs/heads/main
 ```
 
 ### 升级与检查更新
@@ -140,10 +143,12 @@ hermes plugins update agy-acp-spike
 
 ### 启用配置与重启生效
 
-在 `~/.hermes/config.yaml` 中确认启用（使用 `hermes plugins install` 安装时会自动启用，可选参数按需添加）：
+在 `~/.hermes/config.yaml` 中确认启用（裸安装后可在交互提示中选择启用，或显式写入 `plugins.enabled` 列表；`plugins.entries.agy-acp-spike` 用于放置插件专属选项）：
 
 ```yaml
 plugins:
+  enabled:
+    - agy-acp-spike
   entries:
     agy-acp-spike:
       enabled: true

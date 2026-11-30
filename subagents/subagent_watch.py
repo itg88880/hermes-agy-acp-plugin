@@ -759,7 +759,7 @@ class AgySubagentWatcher:
         if not isinstance(entry, dict):
             return
         safe_summary = _safe_bounded_text(summary, _MAX_EMIT_SUMMARY_CHARS)
-        row_status = "ok" if status == "completed" else "error"
+        row_status = "ok" if status == "completed" else ("incomplete" if status == "incomplete" else "error")
         res_row: dict[str, Any] = {
             "status": row_status,
             "summary": safe_summary,
@@ -778,7 +778,7 @@ class AgySubagentWatcher:
         if child.hermes_child_sid:
             payload["child_session_id"] = child.hermes_child_sid
         entry["result"] = json.dumps(payload, ensure_ascii=False)
-        entry["error"] = row_status != "ok"
+        entry["error"] = status != "completed"
 
     def _init_child_mirror(self, child: _TrackedChild) -> None:
         if child.hermes_child_sid:
@@ -952,19 +952,28 @@ class AgySubagentWatcher:
                 remaining.append(sid)
         self._discovered_queue = remaining
 
-    def _complete_child(self, child: _TrackedChild, *, status: str = "completed", fallback_summary: str = "") -> None:
+    def _complete_child(
+        self,
+        child: _TrackedChild,
+        *,
+        status: str = "completed",
+        fallback_summary: str = "",
+        end_reason: str = "",
+    ) -> None:
         if child.done:
             return
         child.done = True
         duration_s = round(max(0.1, time.monotonic() - child.started_at), 1)
         summary = ""
-        if child.last_reply_text:
+        if status == "completed" and child.last_reply_text:
             summary = _clean_one_line_summary(child.last_reply_text, 120)
         if not summary:
             if fallback_summary:
                 summary = fallback_summary
-            elif status == "interrupted":
+            elif status in ("interrupted", "cancelled"):
                 summary = "已中断"
+            elif status == "incomplete":
+                summary = "主回合结束时未收到子任务完成回执"
             elif child.tool_count > 0:
                 role_part = f"{child.role} · " if child.role else ""
                 summary = f"{role_part}已完成（执行 {child.tool_count} 次工具调用）"
@@ -974,6 +983,7 @@ class AgySubagentWatcher:
 
         # Finalize mirrored child session in state.db before unregistering.
         if child.db_ready and child.hermes_child_sid:
+            pending_tool_outcome = "completed" if status == "completed" else status
             while child.pending_tool_calls:
                 tc_id, tc_name = child.pending_tool_calls.popleft()
                 _db_append_child_message(
@@ -982,9 +992,9 @@ class AgySubagentWatcher:
                     role="tool",
                     tool_call_id=tc_id,
                     tool_name=tc_name,
-                    content=json.dumps({"output": "completed"}, ensure_ascii=False),
+                    content=json.dumps({"output": pending_tool_outcome}, ensure_ascii=False),
                 )
-            if child.sent_report and not child.report_mirrored:
+            if status == "completed" and child.sent_report and not child.report_mirrored:
                 child.report_mirrored = True
                 _db_append_child_message(
                     self._db,
@@ -992,7 +1002,7 @@ class AgySubagentWatcher:
                     role="assistant",
                     content=child.sent_report,
                 )
-            elif not child.last_reply_text and not child.report_mirrored:
+            elif (status != "completed" or not child.last_reply_text) and not child.report_mirrored:
                 child.report_mirrored = True
                 _db_append_child_message(
                     self._db,
@@ -1000,7 +1010,11 @@ class AgySubagentWatcher:
                     role="assistant",
                     content=summary,
                 )
-            _db_end_child_session(self._db, child.hermes_child_sid, "completed" if status == "completed" else status)
+            _db_end_child_session(
+                self._db,
+                child.hermes_child_sid,
+                end_reason or ("completed" if status == "completed" else status),
+            )
 
         _registry_unregister(child.call_id, child.proxy)
         self._set_recorded_result(child, status=status, summary=summary, duration_s=duration_s)
@@ -1182,10 +1196,18 @@ class AgySubagentWatcher:
             pass
         with self._lock:
             remaining = [c for c in self._tracked.values() if not c.done]
-        final_status = "interrupted" if cancelled else "completed"
         for child in remaining:
-            self._complete_child(
-                child,
-                status=final_status,
-                fallback_summary="已随主回合中断" if cancelled else "已完成并随主回合结束",
-            )
+            if cancelled:
+                self._complete_child(
+                    child,
+                    status="interrupted",
+                    fallback_summary="已随主回合中断",
+                    end_reason="interrupted",
+                )
+            else:
+                self._complete_child(
+                    child,
+                    status="incomplete",
+                    fallback_summary="主回合结束时未收到子任务完成回执",
+                    end_reason="parent_turn_ended_unconfirmed",
+                )

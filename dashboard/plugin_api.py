@@ -584,6 +584,20 @@ def _locked_disk_cache(profile: str, *, create: bool = True):
             os.close(fd)
 
 
+def _system_auth_fingerprint() -> str:
+    """Stat fingerprint of the external system CLI's auth files so external sign-in changes invalidate cache."""
+    base = Path.home() / ".gemini"
+    parts = []
+    for name in ("google_accounts.json", "oauth_creds.json"):
+        p = base / name
+        try:
+            st = p.stat()
+            parts.append(f"{st.st_mtime_ns}:{st.st_size}")
+        except OSError:
+            parts.append("")
+    return "|".join(parts)
+
+
 def _read_disk_snapshot(profile: str, account_key: str) -> dict | None:
     """Best-effort read of the last good quota snapshot for cold-boot display."""
     path = _disk_cache_path(profile)
@@ -603,14 +617,21 @@ def _read_disk_snapshot(profile: str, account_key: str) -> dict | None:
             return None
         if not isinstance(checked_at, (int, float)) or (time.time() - float(checked_at)) > DISK_CACHE_MAX_AGE_S:
             return None
-        snap = {
+        if account_key == "system":
+            if entry.get("auth_fp") != _system_auth_fingerprint():
+                return None
+            # Never treat an unverified disk snapshot as a fresh system 'ok' or reuse old email.
+            return {
+                "status": "stale",
+                "groups": groups,
+                "checked_at": int(checked_at),
+                "email": None,
+            }
+        return {
             "status": "ok" if (time.time() - float(checked_at)) < TTL else "stale",
             "groups": groups,
             "checked_at": int(checked_at),
         }
-        if account_key == "system":
-            snap["email"] = entry.get("email")
-        return snap
     except Exception:
         return None
 
@@ -649,8 +670,8 @@ def _write_disk_snapshot(profile: str, account_key: str, data: dict, *, generati
                 "checked_at": checked_at,
                 "generation": generation,
             }
-            if account_key == "system" and data.get("email"):
-                record["email"] = data.get("email")
+            if account_key == "system":
+                record["auth_fp"] = _system_auth_fingerprint()
             existing[account_key] = record
             tmp = path.with_name(f".{path.name}.{os.getpid()}.{threading.get_ident()}.tmp")
             payload = json.dumps(existing, ensure_ascii=False)
@@ -676,7 +697,8 @@ def _store_cache(key: tuple[str, str], data: dict, *, expected_generation: int |
             return _versions.get(key, 0)
         version = _versions.get(key, 0) + 1
         _versions[key] = version
-        _cache[key] = (_now() + TTL, version, data)
+        if key[1] != "system":
+            _cache[key] = (_now() + TTL, version, data)
     _write_disk_snapshot(key[0], key[1], data, generation=current_gen)
     return version
 
@@ -707,17 +729,18 @@ def _probe(profile: str, account: str | None, *, expected_generation: int | None
 
 
 def _start_probe(profile: str, account: str | None) -> Future:
-    """Both surfaces share the cached value or the same in-flight read."""
+    """Managed routes share cached value or in-flight read; system route shares ONLY in-flight."""
     key = _key(profile, account)
     with _state_lock:
         pending = _inflight.get(key)
         if pending is not None:
             return pending
         pending = Future()
-        entry = _cache.get(key)
-        if entry is not None and _now() < entry[0]:
-            pending.set_result(dict(entry[2], version=entry[1]) if account is None else entry[2])
-            return pending
+        if account is not None:
+            entry = _cache.get(key)
+            if entry is not None and _now() < entry[0]:
+                pending.set_result(entry[2])
+                return pending
         probe_gen = _generations.get(key, 0)
         _inflight[key] = pending
 
@@ -886,7 +909,7 @@ def quota(request: Request = None):
     """
     _require_account_owner(request)
     profile = _profile()
-    store = get_store()
+    store = get_store(profile)
     account, revision = store.active()
     managed_only = store.managed_only
     if account is None and managed_only:
@@ -910,8 +933,7 @@ def quota(request: Request = None):
         disk_snap = _read_disk_snapshot(profile, key[1])
     if account is None:
         pending = _start_probe(profile, None)
-        wait_s = 0.0 if (disk_snap is not None and not pending.done()) else SYSTEM_WAIT_S
-        payload = dict(_system_result(pending, wait_s))
+        payload = dict(_system_result(pending, SYSTEM_WAIT_S))
         if payload.get('status') == 'pending' and disk_snap is not None:
             payload = dict(disk_snap)
         email = payload.pop('email', None)
@@ -966,10 +988,19 @@ def accounts(request: Request = None):
     """
     _require_account_owner(request)
     profile = _profile()
-    store = get_store()
+    store = get_store(profile)
     if LOGIN_ROUTES:
         try:
-            _load("login", _PLUGIN_DIR).settle_completed(store)
+            settled = _load("login", _PLUGIN_DIR).settle_completed(store)
+            for item in settled or ():
+                if isinstance(item, dict) and item.get('status') == 'verified':
+                    aid_settled = item.get('account_id') or item.get('id')
+                    if isinstance(aid_settled, str) and aid_settled:
+                        skey = _key(profile, aid_settled)
+                        with _state_lock:
+                            _generations[skey] = _generations.get(skey, 0) + 1
+                            _cache.pop(skey, None)
+                            _inflight.pop(skey, None)
         except Exception:
             pass
     try:
@@ -1031,12 +1062,9 @@ def accounts(request: Request = None):
         })
     if system is not None:
         sys_disk = _read_disk_snapshot(profile, 'system')
-        if sys_disk is not None and not system.done():
+        data = _system_result(system, deadline - _now())
+        if data.get('status') == 'pending' and sys_disk is not None:
             data = dict(sys_disk, status='stale', version=0)
-        else:
-            data = _system_result(system, deadline - _now())
-            if data.get('status') == 'pending' and sys_disk is not None:
-                data = dict(sys_disk, status='stale', version=0)
         rows.insert(0, {
             **_account(store, None, system_email=data.get('email')),
             'email': data.get('email'),
@@ -1259,7 +1287,8 @@ def select(request: Request = None, payload: dict = Body(...)):
     if isinstance(expected, bool) or not isinstance(expected, int) or expected < 0:
         raise HTTPException(status_code=400, detail="expected_revision must be a non-negative int")
 
-    store = get_store()
+    profile = _profile()
+    store = get_store(profile)
     if store.managed_only and account_id is None:
         raise HTTPException(status_code=400, detail="system route is unavailable in this managed-only profile")
 
@@ -1281,25 +1310,74 @@ def select(request: Request = None, payload: dict = Body(...)):
         if account_id is not None and store.label(account_id) is None:
             raise HTTPException(status_code=404, detail="unknown account")
         sh = _load("session_handoff", _PLUGIN_DIR)
-        try:
-            handoff_result = sh.handoff_session(_profile(), hs, account_id or 'system', store=store)
-        except sh.HandoffError as exc:
-            raise HTTPException(status_code=exc.status_code, detail=str(exc)) from None
-        except OSError as exc:
-            raise HTTPException(status_code=503, detail=str(exc)) from None
+        select_state: dict[str, object] = {'applied': False, 'revision': expected}
 
-    try:
-        revision = store.select(account_id, expected)
-    except store_mod.UnknownAccount:
-        raise HTTPException(status_code=404, detail="unknown account") from None
-    except store_mod.StaleRevision:
-        current, current_revision = store.active()
-        raise HTTPException(status_code=409, detail={
-            'error': 'stale_revision',
-            'active_id': current or (None if store.managed_only else 'system'),
-            'revision': current_revision}) from None
-    except (store_mod.InsecureState, ValueError, OSError) as exc:
-        raise HTTPException(status_code=503, detail=str(exc)) from None
+        def _do_select() -> None:
+            new_rev = store.select(account_id, expected)
+            select_state['applied'] = True
+            select_state['revision'] = new_rev
+
+        def _handoff_after_select_error(status_code: int, message: str) -> HTTPException:
+            rev_now = int(select_state['revision'])  # type: ignore[arg-type]
+            if rev_now != expected:
+                _invalidate_catalog()
+            cur_state, _exists, readable = _session_state(profile, hs)
+            return HTTPException(status_code=status_code, detail={
+                'error': 'handoff_failed_after_select',
+                'message': message,
+                'select': {
+                    'applied': True,
+                    'changed': rev_now != expected,
+                    'active_id': account_id or (None if store.managed_only else 'system'),
+                    'revision': rev_now,
+                },
+                'handoff': {
+                    'applied': False,
+                    'status': 'failed',
+                    'session_id': hs,
+                    'error': message,
+                    'recoverable': True,
+                    'session_account_id': _state_account(cur_state) if readable else None,
+                },
+            })
+
+        try:
+            handoff_result = sh.handoff_session(
+                profile, hs, account_id or 'system', store=store, before_commit=_do_select,
+            )
+            revision = int(select_state['revision'])  # type: ignore[arg-type]
+        except store_mod.UnknownAccount:
+            raise HTTPException(status_code=404, detail="unknown account") from None
+        except store_mod.StaleRevision:
+            current, current_revision = store.active()
+            cur_state, _exists, readable = _session_state(profile, hs)
+            raise HTTPException(status_code=409, detail={
+                'error': 'stale_revision',
+                'active_id': current or (None if store.managed_only else 'system'),
+                'revision': current_revision,
+                'session_account_id': _state_account(cur_state) if readable else None,
+            }) from None
+        except sh.HandoffError as exc:
+            if select_state['applied']:
+                raise _handoff_after_select_error(exc.status_code, str(exc)) from None
+            raise HTTPException(status_code=exc.status_code, detail=str(exc)) from None
+        except (store_mod.InsecureState, ValueError, OSError) as exc:
+            if select_state['applied']:
+                raise _handoff_after_select_error(503, str(exc)) from None
+            raise HTTPException(status_code=503, detail=str(exc)) from None
+    else:
+        try:
+            revision = store.select(account_id, expected)
+        except store_mod.UnknownAccount:
+            raise HTTPException(status_code=404, detail="unknown account") from None
+        except store_mod.StaleRevision:
+            current, current_revision = store.active()
+            raise HTTPException(status_code=409, detail={
+                'error': 'stale_revision',
+                'active_id': current or (None if store.managed_only else 'system'),
+                'revision': current_revision}) from None
+        except (store_mod.InsecureState, ValueError, OSError) as exc:
+            raise HTTPException(status_code=503, detail=str(exc)) from None
     # Report the decision from this CAS, not a later window's selection.
     account = account_id
     changed = revision != expected
@@ -1334,10 +1412,11 @@ def handoff(request: Request = None, payload: dict = Body(...)):
         raise HTTPException(status_code=400, detail=str(exc)) from None
     if account_id is not None and not store_mod.ID_RE.fullmatch(account_id):
         raise HTTPException(status_code=400, detail="account_id must be 32 lowercase hex or 'system'")
-    store = get_store()
+    profile = _profile()
+    store = get_store(profile)
     sh = _load("session_handoff", _PLUGIN_DIR)
     try:
-        res = sh.handoff_session(_profile(), sid, account_id or 'system', store=store)
+        res = sh.handoff_session(profile, sid, account_id or 'system', store=store)
     except sh.HandoffError as exc:
         raise HTTPException(status_code=exc.status_code, detail=str(exc)) from None
     except OSError as exc:

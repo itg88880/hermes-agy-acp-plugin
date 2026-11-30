@@ -303,6 +303,90 @@ class DelegationBridgeTests(unittest.TestCase):
                 self.assertIn("url", desc)
             self.assertEqual(closed_flags, [])
 
+    def test_delegate_run_and_result_preserve_archived_worktree_from_lifecycle(self):
+        from agent.subagent_lifecycle import SubagentLifecycleService
+
+        agent = self._fake_agent(sid="sess-wt-1")
+        cfg = self._base_cfg(mode="full", toolsets=["file"])
+        wt_payload = {
+            "path": "/tmp/repo/.worktrees/subagent-sa-wt-1",
+            "branch": "hermes-subagent/subagent-sa-wt-1",
+            "archive": "refs/hermes/archive/20261201-wt1",
+            "pruned": True,
+            "dirty": True,
+            "commits": 1,
+            "note": "Worktree archived to refs/hermes/archive/20261201-wt1 and removed; branch kept.",
+        }
+
+        def fake_build_child(**kwargs):
+            return types.SimpleNamespace(
+                _subagent_id="sa-wt-1",
+                provider="openai",
+                model=kwargs.get("model") or "gpt-4o-mini",
+                _delegate_role=kwargs.get("role") or "leaf",
+                _delegate_depth=1,
+            )
+
+        def fake_run_child_lifecycle(task_index, goal, child=None, parent_agent=None):
+            return {
+                "status": "completed",
+                "summary": "Updated the fixture note.",
+                "api_calls": 1,
+                "duration_seconds": 0.4,
+                "worktree": dict(wt_payload),
+            }
+
+        import tools.delegate_tool as dt_host
+        import tools.delegate_tool_config as dt_cfg_host
+
+        with (
+            mock.patch.object(self.db_mod, "get_active_subagent_parent", lambda: agent),
+            mock.patch.object(self.db_mod, "SubagentLifecycleService", SubagentLifecycleService),
+            mock.patch.object(self.db_mod, "_is_full_access", return_value=True),
+            mock.patch("hermes_cli.config.load_config_readonly", return_value=cfg),
+            mock.patch("gateway.hosted_room_execution_policy.current_room_execution_policy", return_value=None),
+            mock.patch("tools.hosted_tool_policy.hosted_tool_refusal", return_value=None),
+            mock.patch.object(dt_cfg_host, "_load_config", return_value=cfg["delegation"]),
+            mock.patch.object(
+                dt_cfg_host,
+                "_resolve_delegation_credentials",
+                return_value={
+                    "provider": "openai",
+                    "model": "gpt-4o-mini",
+                    "api_mode": "chat_completions",
+                    "api_key": "sk-test-key",
+                    "base_url": "https://api.openai.com/v1",
+                },
+            ),
+            mock.patch.object(dt_host, "_build_child_preserving_parent_tools", side_effect=fake_build_child),
+            mock.patch.object(dt_host, "_run_child_lifecycle", side_effect=fake_run_child_lifecycle),
+            mock.patch("agent.oneshot_footprint.agent_is_oneshot", return_value=False),
+        ):
+            scope = self.db_mod._Scope(agent, "sess-wt-1")
+            res_run = scope.call("delegate_run", {"job_key": "wt1", "goal": "update fixture"})
+            self.assertEqual(res_run.get("state"), "SUCCEEDED")
+            self.assertEqual(res_run.get("worktree"), wt_payload)
+
+            res_read1 = scope.call("delegate_result", {"handle": res_run["handle"], "wait_seconds": 0})
+            res_read2 = scope.call("delegate_result", {"handle": res_run["handle"], "wait_seconds": 0})
+            self.assertEqual(res_read1.get("worktree"), wt_payload)
+            self.assertEqual(res_read2.get("worktree"), wt_payload)
+            scope.close()
+
+        # Also verify alias normalization (worktree_path + archive_ref)
+        norm = self.db_mod._sanitize_worktree_payload({
+            "worktree_path": "/tmp/repo/.worktrees/subagent-x",
+            "branch": "hermes-subagent/subagent-x",
+            "archive_ref": "refs/hermes/archive/xyz",
+            "pruned": False,
+        })
+        self.assertEqual(norm, {
+            "path": "/tmp/repo/.worktrees/subagent-x",
+            "branch": "hermes-subagent/subagent-x",
+            "archive": "refs/hermes/archive/xyz",
+            "pruned": False,
+        })
+
 
 class ChildTransportAndWorktreeTests(unittest.TestCase):
     def setUp(self):
@@ -369,6 +453,101 @@ class ChildTransportAndWorktreeTests(unittest.TestCase):
             "toolCall": {"kind": "other", "name": "mcp_tool", "rawInput": {"serverName": "hermes_workspace", "toolName": "workspace_test"}},
             "options": opts,
         }, names), "allow-1")
+
+    def test_granted_root_validates_host_worktree_info_and_rejects_arbitrary_cwd(self):
+        from tools import subagent_worktree
+
+        with tempfile.TemporaryDirectory() as td:
+            repo = (Path(td) / "repo").resolve()
+            repo.mkdir()
+            env = {
+                "GIT_AUTHOR_NAME": "test",
+                "GIT_AUTHOR_EMAIL": "t@example.com",
+                "GIT_COMMITTER_NAME": "test",
+                "GIT_COMMITTER_EMAIL": "t@example.com",
+                "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
+            }
+            subprocess.run(["git", "init", str(repo)], env=env, check=True, capture_output=True)
+            (repo / "README.md").write_text("hi\n", encoding="utf-8")
+            subprocess.run(["git", "-C", str(repo), "add", "README.md"], env=env, check=True, capture_output=True)
+            subprocess.run(["git", "-C", str(repo), "commit", "-m", "init"], env=env, check=True, capture_output=True)
+
+            wt_info = subagent_worktree.create_subagent_worktree(str(repo), subagent_id="sa-0-wtcheck")
+            self.assertIsNotNone(wt_info)
+            agent = types.SimpleNamespace(
+                _subagent_id="sa-0-wtcheck",
+                _delegate_worktree_info=dict(wt_info),
+                session_cwd=str(repo),
+            )
+            granted = self.cw_mod.granted_root(agent)
+            self.assertEqual(granted, Path(wt_info["path"]).resolve())
+
+            # worktree_path alias is also accepted when ownership + git worktree list match
+            alias_info = {
+                "worktree_path": wt_info["path"],
+                "branch": wt_info["branch"],
+                "repo_root": wt_info["repo_root"],
+            }
+            agent_alias = types.SimpleNamespace(_subagent_id="sa-0-wtcheck", _delegate_worktree_info=alias_info)
+            self.assertEqual(self.cw_mod.granted_root(agent_alias), Path(wt_info["path"]).resolve())
+
+            # Missing _delegate_worktree_info must NEVER fall back to arbitrary cwd
+            no_grant = types.SimpleNamespace(_subagent_id="sa-0-wtcheck", session_cwd=str(repo), cwd=wt_info["path"])
+            with self.assertRaises(self.cw_mod.WorkspaceGrantError):
+                self.cw_mod.granted_root(no_grant)
+
+            # Wrong branch or unregistered directory is rejected cleanly as WorkspaceGrantError
+            bad_branch = types.SimpleNamespace(
+                _subagent_id="sa-0-wtcheck",
+                _delegate_worktree_info={**wt_info, "branch": "main"},
+            )
+            with self.assertRaises(self.cw_mod.WorkspaceGrantError):
+                self.cw_mod.granted_root(bad_branch)
+
+            missing_path = types.SimpleNamespace(
+                _subagent_id="sa-0-wtcheck",
+                _delegate_worktree_info={**wt_info, "path": str(repo / ".worktrees" / "subagent-missing")},
+            )
+            with self.assertRaises(self.cw_mod.WorkspaceGrantError):
+                self.cw_mod.granted_root(missing_path)
+
+    def test_child_sessions_boolean_delegated_children_no_unbound_local_error(self):
+        cs_mod = _load("subagents.child_sessions")
+        ct_mod = _load("subagents.child_transport")
+        acp_mod = _load("core.acp_client")
+
+        agent = types.SimpleNamespace(
+            _interrupt_requested=False,
+            _session_db=None,
+            _parent_session_id="parent-1",
+            _subagent_id="sa-bool-1",
+            _drain_pending_steer=lambda: None,
+        )
+        req = types.SimpleNamespace(session_id="child-sess-1", text="hello", model="gemini-2.5-pro")
+        seen_kwargs = {}
+
+        @contextmanager
+        def fake_child_workspace(**_kw):
+            yield "/tmp/isolated-cwd", object()
+
+        def fake_chat_turn(**kw):
+            seen_kwargs.update(kw)
+            return {"text": "plain answer", "stop_reason": "end_turn"}
+
+        with (
+            mock.patch.object(cs_mod, "_settings", return_value={"delegated_children": True}),
+            mock.patch("gateway.hosted_room_execution_policy.current_room_execution_policy", return_value=None),
+            mock.patch("tools.hosted_tool_policy.hosted_tool_refusal", return_value=None),
+            mock.patch.object(ct_mod, "child_workspace", fake_child_workspace),
+            mock.patch.object(acp_mod, "chat_turn", fake_chat_turn),
+        ):
+            res = cs_mod.run_turn(agent, req)
+
+        self.assertEqual(res.get("final_response"), "plain answer")
+        self.assertEqual(res.get("stop_reason"), "end_turn")
+        self.assertFalse(res.get("interrupted"))
+        self.assertNotIn("mcp_servers", seen_kwargs)
+        self.assertNotIn("on_permission", seen_kwargs)
 
 
 class WorkspaceCheckAndToolsTests(unittest.TestCase):
@@ -579,6 +758,101 @@ class MediaActivityWatchTranslatorTests(unittest.TestCase):
             self.assertNotIn("sk-abcdefghijklmnop", recorded[0]["content"])
             self.assertNotIn(":pw@", recorded[0]["reasoning"])
 
+    def test_subagent_watch_finish_turn_never_marks_unconfirmed_children_completed(self):
+        with tempfile.TemporaryDirectory() as td:
+            brain = (Path(td) / "brain").resolve()
+            child_uuid = "22222222-2222-2222-2222-222222222222"
+            child_dir = brain / child_uuid / ".system_generated" / "logs"
+            child_dir.mkdir(parents=True)
+            # In-progress transcript: interim reply only, NO send_message + DONE, NO parent completion notice
+            (child_dir / "transcript.jsonl").write_text(
+                json.dumps({"type": "PLANNER_RESPONSE", "content": "Still inspecting files..."}) + "\n",
+                encoding="utf-8",
+            )
+
+            ended_calls = []
+            emitted_events = []
+
+            class FakeDB:
+                def create_session(self, *a, **kw):
+                    pass
+
+                def append_message(self, *a, **kw):
+                    pass
+
+                def end_session(self, sid, end_reason):
+                    ended_calls.append((sid, end_reason))
+
+            agent = types.SimpleNamespace(
+                session_id="parent-hermes-1",
+                model="gemini-2.5-pro",
+                _session_db=FakeDB(),
+                tool_progress_callback=lambda ev, name, preview, args=None, **kw: emitted_events.append((ev, kw)),
+            )
+
+            # 1) Normal parent turn end (cancelled=False) with no completion evidence -> incomplete
+            rec_tools = {"call-unconfirmed": {"name": "delegate_task", "result": '{"status": "dispatched"}', "error": False}}
+            watcher = self.watch.AgySubagentWatcher(
+                agent, parent_agy_sid="", parent_hermes_sid="parent-hermes-1", recorded_tools=rec_tools
+            )
+            watcher._brain = brain
+            watcher.register(
+                "call-unconfirmed",
+                goal="inspect",
+                raw_output=json.dumps({"conversationId": child_uuid, "status": "dispatched"}),
+            )
+            watcher.finish_turn(cancelled=False)
+
+            entry = rec_tools["call-unconfirmed"]
+            self.assertTrue(entry["error"])
+            parsed = json.loads(entry["result"])
+            self.assertEqual(parsed["status"], "incomplete")
+            self.assertEqual(parsed["results"][0]["status"], "incomplete")
+            self.assertEqual(parsed["summary"], "主回合结束时未收到子任务完成回执")
+            self.assertNotIn("已完成并随主回合结束", entry["result"])
+            self.assertEqual(ended_calls[-1][1], "parent_turn_ended_unconfirmed")
+            comp_ev = [kw for ev, kw in emitted_events if ev == "subagent.complete"][-1]
+            self.assertEqual(comp_ev["status"], "incomplete")
+            self.assertEqual(comp_ev["summary"], "主回合结束时未收到子任务完成回执")
+
+            # 2) Cancelled parent turn (cancelled=True) with no completion evidence -> interrupted
+            rec_cancel = {"call-cancel": {"name": "delegate_task", "result": '{"status": "dispatched"}', "error": False}}
+            w_cancel = self.watch.AgySubagentWatcher(
+                agent, parent_agy_sid="", parent_hermes_sid="parent-hermes-1", recorded_tools=rec_cancel
+            )
+            w_cancel._brain = brain
+            w_cancel.register("call-cancel", goal="cancel test")
+            w_cancel.finish_turn(cancelled=True)
+            cancel_entry = rec_cancel["call-cancel"]
+            self.assertTrue(cancel_entry["error"])
+            self.assertEqual(json.loads(cancel_entry["result"])["status"], "error")
+            self.assertEqual(ended_calls[-1][1], "interrupted")
+
+            # 3) Confirmed child (send_message + DONE) -> completed / ok
+            done_uuid = "33333333-3333-3333-3333-333333333333"
+            done_dir = brain / done_uuid / ".system_generated" / "logs"
+            done_dir.mkdir(parents=True)
+            (done_dir / "transcript.jsonl").write_text(
+                json.dumps({"type": "PLANNER_RESPONSE", "tool_calls": [{"name": "send_message", "args": {"Message": "Final findings"}}]}) + "\n"
+                + json.dumps({"type": "PLANNER_RESPONSE", "content": "Done.", "status": "DONE"}) + "\n",
+                encoding="utf-8",
+            )
+            rec_done = {"call-done": {"name": "delegate_task", "result": '{"status": "dispatched"}', "error": False}}
+            w_done = self.watch.AgySubagentWatcher(
+                agent, parent_agy_sid="", parent_hermes_sid="parent-hermes-1", recorded_tools=rec_done
+            )
+            w_done._brain = brain
+            w_done.register(
+                "call-done",
+                goal="confirmed test",
+                raw_output=json.dumps({"conversationId": done_uuid, "status": "dispatched"}),
+            )
+            w_done.finish_turn(cancelled=False)
+            done_entry = rec_done["call-done"]
+            self.assertFalse(done_entry["error"])
+            self.assertEqual(json.loads(done_entry["result"])["status"], "ok")
+            self.assertEqual(ended_calls[-1][1], "completed")
+
     def test_thought_translator_redact_uri_fence_single_engine_and_fast_cancel(self):
         # Single engine by default
         with mock.patch.dict(os.environ, {"HERMES_AGY_GOOGLE_HTML_API_KEY": ""}, clear=False):
@@ -642,9 +916,11 @@ class DesktopAndMetadataTests(unittest.TestCase):
 
     def test_version_and_docs(self):
         yaml_txt = (PLUGIN_DIR / "plugin.yaml").read_text(encoding="utf-8")
-        self.assertIn("version: 0.4.1", yaml_txt)
+        self.assertIn("version: 0.4.2", yaml_txt)
         readme = (PLUGIN_DIR / "README.md").read_text(encoding="utf-8")
-        self.assertIn("--ref v0.4.1", readme)
+        self.assertIn("refs/tags/v0.4.2", readme)
+        self.assertIn("40 位完整 commit SHA", readme)
+        self.assertNotIn("--ref v0.4.2", readme)
         self.assertNotIn("cp ~/.hermes/plugins/agy-acp-spike/desktop/plugin.js", readme)
         self.assertNotIn("HERMES_AGY_DELEGATION_BRIDGE", readme)
         for env_var in (

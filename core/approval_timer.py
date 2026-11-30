@@ -200,13 +200,16 @@ class Permits:
             if started is None:
                 return True
             answered = self._now()
-            credit = min(max(0.0, answered - started), max(0.0, self.allowance - self.spent))
+            waited = max(0.0, answered - started)
+            remaining = max(0.0, self.allowance - self.spent)
+            within_allowance = waited <= remaining
+            credit = min(waited, remaining)
             self.spent += credit
             if self._sealed:
-                return (not stopped) and answered < self.deadline
+                return (not stopped) and within_allowance and answered < self.deadline
             self.deadline += credit
             self.hard_deadline += credit
-            if not stopped and answered < self.deadline:
+            if not stopped and within_allowance and answered < self.deadline:
                 if self._sliding and answered < self.hard_deadline:
                     self.deadline = min(self.hard_deadline, max(self.deadline, answered + self.idle_window))
                 return True

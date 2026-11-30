@@ -62,6 +62,7 @@ def run_turn(agent, request):
                         ws_extra['session_id'] = prior_sid
                 except (TypeError, ValueError):
                     pass
+            tools = {}
             if mode == 'workspace':
                 server, names, permission = task.enter_context(child_worktree.background_workspace(agent, settings))
                 cwd, connect = task.enter_context(child_transport.child_workspace(

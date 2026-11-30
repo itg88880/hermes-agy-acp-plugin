@@ -237,24 +237,35 @@ def transcript_step_watermark(agy_session_id: Any, managed_home: Any = None) -> 
         return -1
     try:
         size = path.stat().st_size
+        if size <= 0:
+            return -1
         with path.open("rb") as fh:
-            if size > 65536:
-                fh.seek(size - 65536)
-                fh.readline()
-            tail = fh.read().decode("utf-8", errors="replace")
-        highest = -1
-        for raw_line in tail.splitlines():
-            raw_line = raw_line.strip()
-            if not raw_line:
-                continue
-            try:
-                obj = json.loads(raw_line)
-            except Exception:
-                continue
-            idx = obj.get("step_index")
-            if isinstance(idx, int) and not isinstance(idx, bool) and idx > highest:
-                highest = idx
-        return highest
+            window = 65536
+            while True:
+                from_start = size <= window
+                if from_start:
+                    fh.seek(0)
+                else:
+                    fh.seek(size - window)
+                    fh.readline()  # discard partial leading line at the seek boundary
+                tail = fh.read().decode("utf-8", errors="replace")
+                highest = -1
+                for raw_line in tail.splitlines():
+                    raw_line = raw_line.strip()
+                    if not raw_line:
+                        continue
+                    try:
+                        obj = json.loads(raw_line)
+                    except Exception:
+                        continue
+                    if not isinstance(obj, dict):
+                        continue
+                    idx = obj.get("step_index")
+                    if isinstance(idx, int) and not isinstance(idx, bool) and idx > highest:
+                        highest = idx
+                if highest >= 0 or from_start:
+                    return highest
+                window *= 4
     except Exception:
         return -1
 

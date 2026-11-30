@@ -315,6 +315,22 @@ class TestHostContext(unittest.TestCase):
 
 class TestHostShimAndContracts(unittest.TestCase):
     def setUp(self) -> None:
+        try:
+            import hermes_bootstrap  # noqa: F401
+        except Exception:
+            pass
+        for _mod_name in (
+            "agent.transports.base",
+            "agent.conversation_loop",
+            "agent.turn_context_compaction",
+            "hermes_cli.models_validate",
+            "gateway.session_usage",
+            "gateway.session_tui_reads",
+            "gateway.session_mutations",
+            "gateway.session_mutation_model",
+            "gateway.session_mutation_compress",
+        ):
+            importlib.import_module(_mod_name)
         self.host_shim, self.hc, self.nc, self.nu, self.adapter = _load_plugin_submodules()
         self.host_shim.uninstall()
         self.host_shim._STATE["compress_cache"].clear()
@@ -645,7 +661,13 @@ class TestHostShimAndContracts(unittest.TestCase):
             },
         )
         conn = types.SimpleNamespace(
-            authority=types.SimpleNamespace(agent=lambda _ref: None)
+            actor=types.SimpleNamespace(subject="local:owner"),
+            authority=types.SimpleNamespace(
+                agent=lambda _ref: None,
+                authorize=lambda *_a: None,
+                profile_id="default",
+                sessions={"s-mg": types.SimpleNamespace(source=None)},
+            ),
         )
         acct_rt = importlib.import_module(f"{PKG_NAME}.accounts.account_runtime")
         seen_homes: list = []
@@ -966,3 +988,343 @@ class TestHostShimAndContracts(unittest.TestCase):
             self.assertIsNone(agent.client)
             self.assertEqual(agent.tools, ["minimal"])
             self.assertEqual(switched_client_calls, ["chat_completions"])
+
+    def test_context_breakdown_enforces_host_authorization_before_agy_branch(self) -> None:
+        from persistence.core.errors import AuthorityRefusal
+
+        self.host_shim.install()
+        self.host_shim.flush()
+        str_mod = sys.modules["gateway.session_tui_reads"]
+
+        breakdown_calls: list[str] = []
+
+        def fake_breakdown(agy_sid, **_kw):
+            breakdown_calls.append(str(agy_sid))
+            return {"context_source": "native_acp"}
+
+        def deny_read(_actor, _ref, cap):
+            if cap == "session:read":
+                raise AuthorityRefusal("permission_denied")
+
+        low_priv_conn = types.SimpleNamespace(
+            actor=types.SimpleNamespace(subject="guest"),
+            authority=types.SimpleNamespace(
+                agent=lambda _ref: None,
+                authorize=deny_read,
+                profile_id="default",
+                sessions={"s-1": types.SimpleNamespace(source=None)},
+            ),
+        )
+        with patch.object(self.nu, "build_agy_context_breakdown", side_effect=fake_breakdown), \
+             patch("gateway.session_persistence.authority_persistence", side_effect=AssertionError("must not read store before authorize")):
+            with self.assertRaises(AuthorityRefusal) as ctx_denied:
+                asyncio.run(str_mod.context_breakdown(low_priv_conn, types.SimpleNamespace(session_id="s-1"), {}))
+            self.assertEqual(ctx_denied.exception.reason, "permission_denied")
+            with self.assertRaises(AuthorityRefusal) as ctx_bad:
+                asyncio.run(str_mod.context_breakdown(low_priv_conn, types.SimpleNamespace(session_id="s-1"), {"bogus": 1}))
+            self.assertEqual(ctx_bad.exception.reason, "invalid_params")
+
+            missing_conn = types.SimpleNamespace(
+                actor=types.SimpleNamespace(subject="owner"),
+                authority=types.SimpleNamespace(
+                    agent=lambda _ref: None,
+                    authorize=lambda *_a: None,
+                    profile_id="default",
+                    sessions={},
+                ),
+            )
+            with self.assertRaises(AuthorityRefusal) as ctx_nf:
+                asyncio.run(str_mod.context_breakdown(missing_conn, types.SimpleNamespace(session_id="s-1"), {}))
+            self.assertEqual(ctx_nf.exception.reason, "not_found")
+        self.assertEqual(breakdown_calls, [])
+
+    def test_compress_dedup_requires_distinct_request_id_via_write_mutation_and_no_empty_id_cache(self) -> None:
+        compact_calls: list[str] = []
+
+        def fake_compact(owner, target_sid, _req):
+            idx = len(compact_calls) + 1
+            compact_calls.append(target_sid)
+            return {"status": "compacted" if idx != 2 else "skipped", "text": f"call-{idx}"}
+
+        self.host_shim.install()
+        self.host_shim.flush()
+        self.host_shim.register_native_compactor("acp_agent", fake_compact, provider="agy-acp")
+
+        smc = sys.modules["gateway.session_mutation_compress"]
+        sm = sys.modules["gateway.session_mutations"]
+
+        class _FakeLive:
+            source = types.SimpleNamespace(platform="desktop")
+            route = "agent:main:local:dedup"
+            running = False
+            settling = {}
+            compression_count = 0
+
+            class _Stream:
+                def publish(self, *_a, **_kw):
+                    pass
+
+            event_stream = _Stream()
+
+        live = _FakeLive()
+        row = types.SimpleNamespace(
+            message_count=4,
+            model="gemini-4-carbon",
+            model_config={"provider": "agy-acp", "agy_acp_usage": {"provider": "agy-acp", "used": 800, "size": 10000}},
+        )
+        store = types.SimpleNamespace(
+            sessions=types.SimpleNamespace(get=lambda _sid: row),
+            messages=types.SimpleNamespace(read_conversation=lambda _sid: []),
+        )
+        policy = types.SimpleNamespace(config=lambda _auth: {"compression": {"checkpoint_required": False}})
+        authority = types.SimpleNamespace(
+            profile_id="default",
+            runner=types.SimpleNamespace(
+                _resolve_session_agent_runtime=lambda **_kw: ("gemini-4-carbon", {"api_mode": "acp_agent", "provider": "agy-acp"}),
+                _cached_agent_for=lambda _r: None,
+            ),
+            sessions={"s-dedup": live},
+            _handle=lambda _ref: types.SimpleNamespace(execution_state="idle"),
+        )
+        # Receipt intentionally omits request_id (matching stock host prepare_only).
+        prepared = {"snapshot": {"target": "s-dedup", "target_revision": 5, "receipt": {"policy": policy}}}
+
+        async def fake_orig_write(auth, ref, params, *_a, **_kw):
+            return await smc.prepare_compress(auth, live, params.get("payload") or {}, prepared)
+
+        with patch.object(sm, "write_mutation", wraps=fake_orig_write):
+            self.host_shim._PATCHED_MODULES.discard("gateway.session_mutations")
+            # Force re-hook onto wrapped fake_orig_write on module object
+            sm.write_mutation = fake_orig_write
+            self.host_shim.flush()
+
+            import contextlib
+            with patch("gateway.session_persistence.authority_persistence", return_value=store), \
+                 patch("gateway.session_policy.restore_policy", return_value=policy), \
+                 patch("gateway.session_policy.policy_scope", side_effect=lambda *_a, **_kw: contextlib.nullcontext()), \
+                 patch("gateway.session_usage.note_compression"), \
+                 patch("gateway.session_usage.snapshot_usage", return_value={"context_used": 800}):
+                ref = types.SimpleNamespace(session_id="s-dedup")
+                r_a1 = asyncio.run(sm.write_mutation(authority, ref, {"request_id": "req-A", "payload": {}}, None))
+                r_a2 = asyncio.run(sm.write_mutation(authority, ref, {"request_id": "req-A", "payload": {}}, None))
+                r_b = asyncio.run(sm.write_mutation(authority, ref, {"request_id": "req-B", "payload": {}}, None))
+                # Empty request_id must never hit or populate cache.
+                r_no_id_1 = asyncio.run(smc.prepare_compress(authority, live, {}, prepared))
+                r_no_id_2 = asyncio.run(smc.prepare_compress(authority, live, {}, prepared))
+
+            self.assertEqual(r_a1["native_status"], "compacted")
+            self.assertEqual(r_a2["native_status"], "compacted")
+            self.assertEqual(r_b["native_status"], "skipped")
+            self.assertEqual(r_no_id_1["native_status"], "compacted")
+            self.assertEqual(r_no_id_2["native_status"], "compacted")
+            self.assertEqual(len(compact_calls), 4)
+
+    def test_picker_cold_bound_drops_default_models_and_prepare_model_sets_picker_ctx(self) -> None:
+        self.host_shim.install()
+        self.host_shim.flush()
+        mv = sys.modules["hermes_cli.models_validate"]
+        smm = sys.modules["gateway.session_mutation_model"]
+
+        # 1. D10: bound session with unreadable/cold catalog (ids=None) must NOT retain default account models.
+        class _ColdBoundProf:
+            fallback_models = ("agy",)
+
+            def scoped_catalog(self, session_ctx=None, **_kw):
+                return None, {"scope": "session", "account": "1111222233334444"}
+
+        rows = [{
+            "slug": "agy-acp",
+            "models": ["default-acct-only-model", "gemini-4-neon"],
+            "total_models": 2,
+            "model_names": {"default-acct-only-model": "Default Only"},
+            "model_efforts": {"default-acct-only-model": ["high"]},
+        }]
+        tok = self.host_shim._PICKER_SESSION_CTX.set({"session_id": "s-bound", "state": {"agy_acp_session": {"session_id": "agy-1"}}})
+        try:
+            with patch("providers.get_provider_profile", return_value=_ColdBoundProf()):
+                self.host_shim._enrich_agy_picker_rows(rows, non_blocking=True)
+        finally:
+            self.host_shim._PICKER_SESSION_CTX.reset(tok)
+        self.assertEqual(rows[0]["models"], ["agy"])
+        self.assertEqual(rows[0]["total_models"], 1)
+        self.assertNotIn("model_names", rows[0])
+        self.assertNotIn("model_efforts", rows[0])
+        self.assertIn("目录暂不可读", rows[0]["warning"])
+
+        # 2. prepare_model sets _PICKER_SESSION_CTX and validate_requested_model rejects default-only model for bound catalog.
+        seen_ctx: list = []
+
+        class _BoundProf:
+            fallback_models = ("agy",)
+
+            def scoped_catalog(self, session_ctx=None, **_kw):
+                seen_ctx.append(session_ctx)
+                return ["bound-only-model"], {"scope": "session", "account": "bbbbccccddddeeee", "raw_models": ["bound-only-model"]}
+
+        bound_row = types.SimpleNamespace(
+            model_config={"provider": "agy-acp", "agy_acp_session": {"session_id": "agy-b1", "account_id": "b" * 32}}
+        )
+        store = types.SimpleNamespace(sessions=types.SimpleNamespace(get=lambda _sid: bound_row))
+        authority = types.SimpleNamespace(profile_id="default", agent=lambda _ref: None, runner=types.SimpleNamespace())
+        live = types.SimpleNamespace(route="agent:main:local:1")
+        prepared = {"snapshot": {"target": "s-pm"}}
+
+        async def fake_prepare_model(_auth, _live, payload, _prep):
+            with patch("providers.get_provider_profile", return_value=_BoundProf()):
+                v_ok = mv.validate_requested_model("bound-only-model", "agy-acp")
+                v_bad = mv.validate_requested_model("default-acct-only-model", "agy-acp")
+            return {"ok": v_ok, "bad": v_bad, "ctx": self.host_shim._PICKER_SESSION_CTX.get()}
+
+        with patch.object(smm, "prepare_model", fake_prepare_model):
+            self.host_shim._PATCHED_MODULES.discard("gateway.session_mutation_model")
+            self.host_shim.flush()
+            with patch("gateway.session_persistence.authority_persistence", return_value=store):
+                out = asyncio.run(smm.prepare_model(authority, live, {"model": "bound-only-model"}, prepared))
+        self.assertTrue(out["ok"]["accepted"])
+        self.assertFalse(out["bad"]["accepted"])
+        self.assertEqual(seen_ctx[0]["session_id"], "s-pm")
+        self.assertEqual(seen_ctx[0]["state"]["agy_acp_session"]["account_id"], "b" * 32)
+
+    def test_cold_session_stats_recovers_agy_watermark_and_ignores_switched_provider(self) -> None:
+        self.host_shim.install()
+        self.host_shim.flush()
+        su = sys.modules["gateway.session_usage"]
+
+        row_agy = types.SimpleNamespace(
+            model="gemini-4-carbon",
+            billing_provider="agy-acp",
+            model_config={
+                "provider": "agy-acp",
+                "agy_acp_usage": {"provider": "agy-acp", "used": 4200, "size": 10000, "avg_tps": 64.5},
+            },
+        )
+        row_openai = types.SimpleNamespace(
+            model="gpt-5",
+            billing_provider="agy-acp",
+            model_config={
+                "provider": "openai",
+                "agy_acp_usage": {"provider": "agy-acp", "used": 4200, "size": 10000, "avg_tps": 64.5},
+            },
+        )
+
+        async def _resolve(*_a, **_kw):
+            return None
+
+        conn_agy = types.SimpleNamespace(
+            actor=types.SimpleNamespace(subject="owner"),
+            authority=types.SimpleNamespace(
+                resolve=_resolve,
+                agent=lambda _ref: None,
+                sessions={"s-cold": types.SimpleNamespace(compression_count=2)},
+            ),
+        )
+        with patch("gateway.session_persistence.authority_persistence", return_value=types.SimpleNamespace(sessions=types.SimpleNamespace(get=lambda _sid: row_agy))):
+            st_agy = asyncio.run(su.stats(conn_agy, types.SimpleNamespace(session_id="s-cold"), {"session_id": "s-cold"}))
+        self.assertEqual(st_agy["context_source"], "native_acp")
+        self.assertEqual(st_agy["context_tokens"], 4200)
+        self.assertEqual(st_agy["last_prompt_tokens"], 4200)
+        self.assertEqual(st_agy["context_length"], 10000)
+        self.assertEqual(st_agy["tokens_per_s"], 64.5)
+        self.assertEqual(st_agy["compression_count"], 2)
+
+        with patch("gateway.session_persistence.authority_persistence", return_value=types.SimpleNamespace(sessions=types.SimpleNamespace(get=lambda _sid: row_openai))):
+            st_openai = asyncio.run(su.stats(conn_agy, types.SimpleNamespace(session_id="s-cold"), {"session_id": "s-cold"}))
+        self.assertNotIn("native_context", st_openai)
+        self.assertIsNone(st_openai["context_source"])
+        self.assertEqual(st_openai["context_tokens"], 0)
+
+    def test_extract_user_turn_preserves_multimodal_parts_when_persist_override_is_string(self) -> None:
+        img_part = {"type": "image_url", "image_url": {"url": "data:image/png;base64,iVBORw0KGgo="}}
+        user_msg = [{"type": "text", "text": "[synthetic prefix] describe image"}, img_part]
+        text, parts = self.host_shim._extract_user_turn("describe image", user_msg)
+        self.assertEqual(text, "describe image")
+        self.assertEqual(parts, (img_part,))
+
+    def test_delete_and_rewind_collect_extra_child_sids_from_subagent_rows(self) -> None:
+        with _temp_hermes_home() as home:
+            db_path = home / "state.db"
+            parent_agy = "11111111-2222-3333-4444-555555555555"
+            child_agy = "99999999-8888-7777-6666-555555555555"
+            conn = sqlite3.connect(str(db_path))
+            try:
+                conn.execute(
+                    """
+                    CREATE TABLE sessions (
+                        id TEXT PRIMARY KEY,
+                        source TEXT,
+                        parent_session_id TEXT,
+                        model TEXT,
+                        model_config TEXT,
+                        api_call_count INTEGER DEFAULT 0,
+                        input_tokens INTEGER DEFAULT 0,
+                        cache_read_tokens INTEGER DEFAULT 0,
+                        cache_write_tokens INTEGER DEFAULT 0,
+                        output_tokens INTEGER DEFAULT 0,
+                        started_at REAL DEFAULT 1000.0,
+                        ended_at REAL,
+                        last_activity_at REAL DEFAULT 1000.0
+                    )
+                    """
+                )
+                conn.execute(
+                    "INSERT INTO sessions (id, source, model, model_config) VALUES (?, ?, ?, ?)",
+                    (
+                        "p-1",
+                        "desktop",
+                        "gemini-4-carbon",
+                        json.dumps({"provider": "agy-acp", "agy_acp_session": {"session_id": parent_agy, "account_id": "system", "provider": "agy-acp"}}),
+                    ),
+                )
+                conn.execute(
+                    "INSERT INTO sessions (id, source, parent_session_id, model, model_config) VALUES (?, ?, ?, ?, ?)",
+                    (
+                        "sub-1",
+                        "subagent",
+                        "p-1",
+                        "gemini-4-carbon",
+                        json.dumps({"agy_child_conversation_id": child_agy}),
+                    ),
+                )
+                conn.commit()
+
+                pre_map = self.host_shim._read_agy_sessions_map(home)
+                self.assertEqual(pre_map["p-1"]["extra_child_sids"], [child_agy])
+
+                rec = self.host_shim._reset_agy_session_on_rewind_conn(conn, "p-1", profile_dir=home)
+                self.assertIsNotNone(rec)
+                self.assertEqual(rec["extra_child_sids"], [child_agy])
+            finally:
+                conn.close()
+
+    def test_child_run_propagates_worktree_info_to_child_agent(self) -> None:
+        wt_info = {"path": "/tmp/repo/.worktrees/subagent-t1", "branch": "hermes-subagent/subagent-t1", "repo_root": "/tmp/repo"}
+        fake_mod = types.ModuleType("tools.delegate_tool_child_run")
+
+        class _FakeChildRun:
+            def __init__(self, child):
+                self.child = child
+                self.worktree_info = None
+
+            def seed_workspace(self):
+                self.worktree_info = dict(wt_info)
+
+            def await_child(self):
+                return {"ok": True}, None, False
+
+        fake_mod._ChildRun = _FakeChildRun
+
+        with patch.dict(sys.modules, {"tools.delegate_tool_child_run": fake_mod}):
+            self.host_shim.install()
+            self.host_shim._PATCHED_MODULES.discard("tools.delegate_tool_child_run")
+            self.host_shim.flush()
+
+            child = types.SimpleNamespace()
+            run = _FakeChildRun(child)
+            run.seed_workspace()
+            self.assertEqual(child._delegate_worktree_info, wt_info)
+
+            child2 = types.SimpleNamespace()
+            run2 = _FakeChildRun(child2)
+            run2.worktree_info = dict(wt_info)
+            run2.await_child()
+            self.assertEqual(child2._delegate_worktree_info, wt_info)

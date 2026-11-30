@@ -31,6 +31,7 @@ _ELICITATION = 'elicitation/create'
 DEFAULT_IDLE_TIMEOUT = 120.0
 DEFAULT_TURN_TIMEOUT = 600.0
 DEFAULT_POOL_IDLE_TTL = 300.0
+CANCEL_GRACE = 3.0
 _MAX_POOL_ENTRIES = 4
 _REAPER_POLL_S = 15.0
 
@@ -370,6 +371,12 @@ def _wait_readable(fd, timeout):
         return bool(sel.select(timeout))
 
 
+def _wait_writable(fd, timeout):
+    with selectors.DefaultSelector() as sel:
+        sel.register(fd, selectors.EVENT_WRITE)
+        return bool(sel.select(timeout))
+
+
 def _safe_outcome_detail(exc):
     raw = str(exc or '')
     low = raw.lower()
@@ -404,12 +411,18 @@ class PromptTimedOut(PromptOutcomeUnknown):
     """agy missed the turn deadline and Hermes sent ``session/cancel``.
 
     Still a ``PromptOutcomeUnknown`` (tools may have run, never replay), but a known cause:
-    ``cancel_acked`` says whether agy confirmed the stop within the short wait.
+    ``cancel_acked`` says whether agy confirmed the stop within the short wait, and
+    ``late_outcome`` distinguishes ``cancelled_acked`` / ``completed_late`` / ``rpc_error`` / ``unknown``.
     """
 
-    def __init__(self, message, *, cancel_acked=False):
+    def __init__(self, message, *, cancel_acked=False, late_outcome=None):
         super().__init__(message)
         self.cancel_acked = bool(cancel_acked)
+        if late_outcome is not None:
+            self.late_outcome = str(late_outcome)
+        else:
+            self.late_outcome = 'cancelled_acked' if self.cancel_acked else 'unknown'
+        self.cancel_outcome = 'cancelled' if self.late_outcome == 'cancelled_acked' else self.late_outcome
 
 
 class PromptInterrupted(InterruptedError):
@@ -436,6 +449,10 @@ class Connection:
         self._stderr_bytes = 0
         self._stderr_lock = threading.Lock()
         self._stderr_thread: threading.Thread | None = None
+        self._write_budget = None
+        self._exchange_sent_started = True
+        self._exchange_send_finished = True
+        self._last_cancel_outcome = 'unknown'
 
     def _drain_stderr(self, pipe):
         try:
@@ -640,8 +657,11 @@ class Connection:
             time.sleep(0.01)
 
     def _group_alive(self):
+        pid = getattr(self.proc, 'pid', None)
+        if not isinstance(pid, int) or pid <= 0 or pid == os.getpid():
+            return False
         try:
-            os.killpg(self.proc.pid, 0)
+            os.killpg(pid, 0)
             return True
         except (ProcessLookupError, PermissionError):
             # Empty, or (rare) the reaped pid number was re-handed to a group we do not own.
@@ -649,16 +669,97 @@ class Connection:
 
     def _signal_group(self, sig):
         """Signal every process of this session's group; nothing there is not an error."""
+        pid = getattr(self.proc, 'pid', None)
+        if not isinstance(pid, int) or pid <= 0 or pid == os.getpid():
+            return
         try:
-            os.killpg(self.proc.pid, sig)
+            os.killpg(pid, sig)
         except (ProcessLookupError, PermissionError):
             pass
+
+    def _write_payload(self, payload, *, deadline=None, should_cancel=None, on_sending=None):
+        assert self.proc.stdin is not None
+        stdin = self.proc.stdin
+        if should_cancel and should_cancel():
+            raise PromptInterrupted('cancelled before send', cancel_acked=False)
+        if deadline is not None and time.monotonic() >= deadline:
+            raise TimeoutError('ACP send deadline exceeded')
+        fd = None
+        if deadline is not None or should_cancel is not None:
+            try:
+                fileno_fn = getattr(stdin, 'fileno', None)
+                if callable(fileno_fn):
+                    candidate = fileno_fn()
+                    if isinstance(candidate, int) and candidate >= 0 and hasattr(os, 'set_blocking') and hasattr(os, 'get_blocking'):
+                        fd = candidate
+            except (OSError, ValueError, TypeError, AttributeError):
+                fd = None
+        if fd is not None:
+            try:
+                was_blocking = os.get_blocking(fd)
+                if was_blocking:
+                    os.set_blocking(fd, False)
+            except (OSError, ValueError, AttributeError):
+                fd = None
+                was_blocking = False
+        if fd is None:
+            if on_sending is not None:
+                on_sending()
+            stdin.write(payload)
+            stdin.flush()
+            return
+        offset = 0
+        total = len(payload)
+        view = memoryview(payload)
+        try:
+            stdin.flush()
+            while offset < total:
+                if should_cancel and should_cancel():
+                    if offset > 0:
+                        self.close()
+                    raise PromptInterrupted('cancelled during send' if offset > 0 else 'cancelled before send', cancel_acked=False)
+                if deadline is not None:
+                    rem = deadline - time.monotonic()
+                    if rem <= 0:
+                        if offset > 0:
+                            self.close()
+                        raise TimeoutError('ACP send deadline exceeded')
+                    slice_s = min(0.05, rem)
+                else:
+                    slice_s = 0.05
+                if not _wait_writable(fd, slice_s):
+                    continue
+                try:
+                    written = os.write(fd, view[offset:min(total, offset + 16384)])
+                except BlockingIOError:
+                    continue
+                except OSError:
+                    if offset > 0:
+                        self.close()
+                    raise
+                if written <= 0:
+                    if offset > 0:
+                        self.close()
+                    raise OSError('short write on ACP stdin')
+                if offset == 0 and on_sending is not None:
+                    on_sending()
+                offset += written
+        finally:
+            if was_blocking:
+                try:
+                    os.set_blocking(fd, True)
+                except OSError:
+                    pass
 
     def send(self, obj):
         assert self.proc.stdin is not None
         payload = json.dumps(dict(obj, jsonrpc='2.0'), ensure_ascii=False).encode('utf-8') + b'\n'
-        self.proc.stdin.write(payload)
-        self.proc.stdin.flush()
+        budget = getattr(self, '_write_budget', None)
+        if budget is not None:
+            deadline, should_cancel, on_sending = budget
+            self._write_payload(payload, deadline=deadline, should_cancel=should_cancel, on_sending=on_sending)
+        else:
+            self._write_payload(payload)
 
     def receive(self, timeout=0.04):
         line = self._pop_buffered_line()
@@ -684,16 +785,37 @@ class Connection:
                 return None
         return json.loads(line) if line.strip() else None
 
-    def start_request(self, method, params):
+    def start_request(self, method, params, *, deadline=None, should_cancel=None, on_sending=None):
         self.seq += 1
         key = self.seq
-        self.send({'id': key, 'method': method, 'params': params})
+        sent_cb_called = False
+
+        def _fire_sending():
+            nonlocal sent_cb_called
+            if not sent_cb_called:
+                sent_cb_called = True
+                if on_sending is not None:
+                    on_sending()
+
+        prev = getattr(self, '_write_budget', None)
+        if deadline is not None or should_cancel is not None or on_sending is not None:
+            self._write_budget = (deadline, should_cancel, _fire_sending)
+        else:
+            self._write_budget = None
+        try:
+            self.send({'id': key, 'method': method, 'params': params})
+        finally:
+            self._write_budget = prev
+        if not sent_cb_called and on_sending is not None:
+            _fire_sending()
         return key
 
-    def request(self, method, params, *, handle=None, tick=None, timeout=25, max_timeout=None, steering=None):
+    def request(self, method, params, *, handle=None, tick=None, timeout=25, max_timeout=None,
+                steering=None, should_cancel=None, on_sending=None):
         try:
             result = self._exchange(method, params, handle=handle, tick=tick, timeout=timeout,
-                                    max_timeout=max_timeout, steering=steering)
+                                    max_timeout=max_timeout, steering=steering,
+                                    should_cancel=should_cancel, on_sending=on_sending)
             if method == 'session/prompt' and (not isinstance(result, dict) or not isinstance(result.get('stopReason'), str)):
                 raise ValueError('no prompt completion receipt')
             return result
@@ -702,11 +824,32 @@ class Connection:
         except TimeoutError as exc:
             if method != 'session/prompt':
                 raise
+            if not getattr(self, '_exchange_sent_started', True):
+                raise PromptTimedOut(
+                    f'AGY turn timed out ({exc}); prompt was not sent.',
+                    cancel_acked=False,
+                    late_outcome='not_sent',
+                ) from None
+            if not getattr(self, '_exchange_send_finished', True):
+                raise PromptTimedOut(
+                    f'AGY turn timed out ({exc}); prompt write did not finish. Not replayed.',
+                    cancel_acked=False,
+                    late_outcome='unknown',
+                ) from None
             acked = self._cancel_after_timeout(params, handle)
-            confirm = 'agy confirmed the stop' if acked else 'agy did not confirm the stop'
+            late_outcome = getattr(self, '_last_cancel_outcome', 'cancelled_acked' if acked else 'unknown')
+            if acked:
+                confirm = 'agy confirmed the stop'
+            elif late_outcome == 'completed_late':
+                confirm = 'agy finished the turn late instead of confirming cancellation'
+            elif late_outcome == 'rpc_error':
+                confirm = 'agy returned an error instead of confirming cancellation'
+            else:
+                confirm = 'agy did not confirm the stop'
             raise PromptTimedOut(
                 f'AGY turn timed out ({exc}); Hermes sent session/cancel and {confirm}. Not replayed.',
                 cancel_acked=acked,
+                late_outcome=late_outcome,
             ) from None
         except (EOFError, OSError, ValueError, KeyError, TypeError) as exc:
             if method != 'session/prompt':
@@ -721,8 +864,9 @@ class Connection:
         """Ask agy to stop the timed-out prompt and wait briefly for its receipt.
 
         Without this the process is killed while the upstream model may still be generating.
-        Returns True only when the prompt's own reply arrived (normally ``cancelled``).
+        Returns True only when the prompt's own reply arrived with ``stopReason == 'cancelled'``.
         """
+        self._last_cancel_outcome = 'unknown'
         key = getattr(self, '_last_key', None)
         sid = params.get('sessionId') if isinstance(params, dict) else None
         if key is None or not sid:
@@ -736,7 +880,18 @@ class Connection:
                 if not msg:
                     continue
                 if msg.get('id') == key and 'method' not in msg:
-                    return True
+                    if 'error' in msg:
+                        self._last_cancel_outcome = 'rpc_error'
+                        return False
+                    res = msg.get('result')
+                    if isinstance(res, dict) and res.get('stopReason') == 'cancelled':
+                        self._last_cancel_outcome = 'cancelled_acked'
+                        return True
+                    if isinstance(res, dict) and isinstance(res.get('stopReason'), str):
+                        self._last_cancel_outcome = 'completed_late'
+                    else:
+                        self._last_cancel_outcome = 'unknown'
+                    return False
                 if 'method' not in msg:
                     continue
                 if 'id' in msg:
@@ -775,22 +930,52 @@ class Connection:
         permits.settle()
         return handled
 
-    def _exchange(self, method, params, *, handle, tick, timeout, max_timeout=None, steering=None):
-        key = self.start_request(method, params)
-        self._last_key = key
+    def _exchange(self, method, params, *, handle, tick, timeout, max_timeout=None, steering=None,
+                  should_cancel=None, on_sending=None):
+        self._exchange_sent_started = False
+        self._exchange_send_finished = False
         permits = _sibling('approval_timer').Permits(timeout, now=time.monotonic, max_timeout=max_timeout)
         owner = getattr(handle, '__self__', None)  # the ``_Events`` that writes permission answers
         if owner is not None:
             owner.permits = permits
+
+        def _mark_started():
+            self._exchange_sent_started = True
+            if on_sending is not None:
+                on_sending()
+
+        key = self.start_request(
+            method, params, deadline=permits.deadline, should_cancel=should_cancel, on_sending=_mark_started
+        )
+        self._last_key = key
+        self._exchange_send_finished = True
         primary = None
+        fallback_cancel_at = None
+
+        def _cancel_timestamp():
+            ca = getattr(owner, '_cancel_at', None) if owner is not None else None
+            return ca if ca is not None else fallback_cancel_at
+
+        def _loop_deadline():
+            dl = permits.deadline
+            if primary is None:
+                ca = _cancel_timestamp()
+                if ca is not None:
+                    dl = max(dl, ca + CANCEL_GRACE)
+            return dl
+
         try:
-            while time.monotonic() < permits.deadline:
+            while time.monotonic() < _loop_deadline():
                 # No new steer in the terminal phase: it would open work the spent budget cannot
                 # carry, and a bare steer is not the receipt this window is for.
                 buffered = self.has_buffered_line()
-                can_steer = primary is None and not permits.late and (tick is None or tick() is not False)
+                tick_ok = tick() is not False if (primary is None and tick is not None) else False
+                if primary is None and tick is not None and not tick_ok and fallback_cancel_at is None:
+                    if owner is None or getattr(owner, '_cancel_at', None) is None:
+                        fallback_cancel_at = time.monotonic()
+                can_steer = primary is None and not permits.late and tick_ok
                 if steering and can_steer and not buffered:
-                    steering.poll(self, key)
+                    steering.poll(self, key, deadline=permits.deadline, should_cancel=should_cancel)
                 try:
                     msg = self.receive()
                 except EOFError:
@@ -801,6 +986,8 @@ class Connection:
                     break  # primary is known; an outstanding steer is still unconfirmed
                 more_buffered = self.has_buffered_line()
                 if owner is not None:
+                    if not more_buffered:
+                        owner.flush_burst()
                     owner._coalescing = more_buffered
                 if msg is None and primary is None:
                     permits.suspend_idle()
@@ -855,6 +1042,10 @@ class Connection:
                 owner.flush_burst()
                 owner.permits = None
         if primary is None:
+            if _cancel_timestamp() is not None:
+                if tick is not None:
+                    tick()
+                raise PromptInterrupted('agy did not acknowledge cancellation', cancel_acked=False)
             if permits.late:
                 raise TimeoutError(f'{method}: the permission card was answered too late to use')
             if max_timeout is not None and time.monotonic() >= permits.hard_deadline:
@@ -886,7 +1077,7 @@ class _Steering:
         self.bound = bound
         self.pending = None
 
-    def poll(self, client, prompt_id):
+    def poll(self, client, prompt_id, *, deadline=None, should_cancel=None):
         if self.pending:
             return
         text = self.take()
@@ -897,7 +1088,10 @@ class _Steering:
         params = {'sessionId': self.sid, 'prompt': [{'type': 'text', 'text': text}]}
         if self.bound:
             params['_meta'] = {TURN_BOUND_STEERING: {'promptRequestId': prompt_id}}
-        client.start_request('session/prompt', params)
+        if _accepts_kw(client.start_request, 'deadline'):
+            client.start_request('session/prompt', params, deadline=deadline, should_cancel=should_cancel)
+        else:
+            client.start_request('session/prompt', params)
 
     def receipt(self, msg, prompt_id):
         if not self.pending or msg.get('id') != self.pending[0]:
@@ -1009,6 +1203,7 @@ class _Events:
         self._thought_chars = 0
         self._text_chars = 0
         self._primary_sealed = False
+        self._cancel_at = None
 
     def seal_primary(self):
         self.flush_burst()
@@ -1043,17 +1238,27 @@ class _Events:
         if not text:
             return
         if self._coalescing:
+            if self._burst_thought:
+                self.flush_burst()
             self._burst_text.append(text)
-        elif self.on_text:
-            self.on_text(text)
+        else:
+            if self._burst_thought or self._burst_text:
+                self.flush_burst()
+            if self.on_text:
+                self.on_text(text)
 
     def _emit_thought(self, text):
         if not text:
             return
         if self._coalescing:
+            if self._burst_text:
+                self.flush_burst()
             self._burst_thought.append(text)
-        elif self.on_thought:
-            self.on_thought(text)
+        else:
+            if self._burst_thought or self._burst_text:
+                self.flush_burst()
+            if self.on_thought:
+                self.on_thought(text)
 
     def _close_segment_before_tool(self):
         if self._pending_notice:
@@ -1307,19 +1512,18 @@ class _Events:
         absence is the only proof that nothing was sent: a stop answered *before* it means the turn
         cost no quota, so the caller must not record a delivery.
         """
-        cancel_at = None
+        self._cancel_at = None
 
         def tick():
-            nonlocal cancel_at
             if self._primary_sealed:
                 return False
-            if cancel_at is not None:
-                if time.monotonic() - cancel_at >= 3:
+            if self._cancel_at is not None:
+                if time.monotonic() - self._cancel_at >= CANCEL_GRACE:
                     raise PromptInterrupted('agy did not acknowledge cancellation', cancel_acked=False)
                 return False
             if cancelled and cancelled():
                 self.client.send({'method': 'session/cancel', 'params': {'sessionId': self.sid}})
-                cancel_at = time.monotonic()
+                self._cancel_at = time.monotonic()
                 return False
             return True
 
@@ -1338,13 +1542,17 @@ class _Events:
             # model was set or the blocks were built must not spend quota on a turn nobody wants.
             if cancelled and cancelled():
                 return 'cancelled'
-            if mark_sent:
-                mark_sent()
-            self._turn_started_epoch = time.time()
-            self._resume_gen_clock()
             req_kw = {'steering': steering} if steering else {}
             if max_timeout is not None and _accepts_kw(self.client.request, 'max_timeout'):
                 req_kw['max_timeout'] = max_timeout
+            if cancelled is not None and _accepts_kw(self.client.request, 'should_cancel'):
+                req_kw['should_cancel'] = cancelled
+            if mark_sent and _accepts_kw(self.client.request, 'on_sending'):
+                req_kw['on_sending'] = mark_sent
+            elif mark_sent:
+                mark_sent()
+            self._turn_started_epoch = time.time()
+            self._resume_gen_clock()
             result = self.client.request(
                 'session/prompt',
                 {'sessionId': self.sid, 'prompt': blocks},
@@ -1612,7 +1820,7 @@ class _PooledSession:
 class _SessionPool:
     """Thread-safe LRU + idle-TTL cache of live `agy acp` sessions."""
 
-    def __init__(self):
+    def __init__(self, *, prewarm=None):
         self._lock = threading.Lock()
         self._idle: dict[str, _PooledSession] = {}
         self._checked_out: set[str] = set()
@@ -1620,6 +1828,10 @@ class _SessionPool:
         self._generation: int = 0
         self._reaper: threading.Thread | None = None
         self._wake = threading.Event()
+        self._prewarm = prewarm
+
+    def _prewarm_slot(self):
+        return _PREWARM if self._prewarm is None else self._prewarm
 
     def generation(self):
         with self._lock:
@@ -1647,8 +1859,17 @@ class _SessionPool:
                 doomed.append(entry)
         return doomed
 
-    def _ensure_reaper_locked(self):
-        if not self._idle:
+    def ensure_reaper(self):
+        prewarm_due = self._prewarm_slot().next_deadline()
+        with self._lock:
+            self._ensure_reaper_locked(has_prewarm=prewarm_due is not None)
+            if self._reaper is not None and self._reaper.is_alive():
+                self._wake.set()
+
+    def _ensure_reaper_locked(self, *, has_prewarm=None):
+        if has_prewarm is None:
+            has_prewarm = bool(self._idle) or (self._prewarm_slot().next_deadline() is not None)
+        if not self._idle and not has_prewarm:
             return
         if self._reaper is not None and self._reaper.is_alive():
             return
@@ -1657,28 +1878,28 @@ class _SessionPool:
         self._reaper.start()
 
     def _reap_loop(self):
+        prewarm = self._prewarm_slot()
         while True:
             now = time.monotonic()
             with self._lock:
-                if not self._idle:
-                    self._reaper = None
-                    break
                 doomed = self._collect_expired_locked(now)
-                if not self._idle and not doomed:
-                    self._reaper = None
-                    break
-                next_due = min((e.idle_deadline for e in self._idle.values()), default=now + _REAPER_POLL_S)
-                wait_s = max(0.2, min(_REAPER_POLL_S, next_due - now))
+                idle_due = min((e.idle_deadline for e in self._idle.values()), default=None)
+                has_idle = bool(self._idle)
             for entry in doomed:
                 entry.close(close_bridges=True)
-            _PREWARM.reap_expired(now)
-            with self._lock:
-                if not self._idle:
-                    self._reaper = None
-                    return
+            prewarm.reap_expired(now)
+            prewarm_due = prewarm.next_deadline()
+            if not has_idle and prewarm_due is None:
+                with self._lock:
+                    if not self._idle and prewarm.next_deadline() is None:
+                        self._reaper = None
+                        return
+                continue
+            candidates = [d for d in (idle_due, prewarm_due) if d is not None]
+            next_due = min(candidates) if candidates else (now + _REAPER_POLL_S)
+            wait_s = max(0.05, min(_REAPER_POLL_S, next_due - now))
             self._wake.wait(wait_s)
             self._wake.clear()
-        _PREWARM.reap_expired(time.monotonic())
 
     def checkout(self, sid, *, exe, cwd, full_access, managed_home, mcp_signature,
                  elicitation_advertised, pool_scope='', sandbox=True, cloud_code_url='', proxy_sig=()):
@@ -1809,6 +2030,10 @@ class _PrewarmSlot:
         self._slot = None  # (client, hello, full_access, http_mcp, want_elicitation, sandbox, cc_url, proxy_sig, expires_at)
         self._warming = False
 
+    def next_deadline(self):
+        with self._lock:
+            return self._slot[-1] if self._slot is not None else None
+
     def close(self):
         with self._lock:
             slot = self._slot
@@ -1912,6 +2137,7 @@ class _PrewarmSlot:
                         old.close()
                     except Exception:
                         pass
+                _POOL.ensure_reaper()
                 logger.info('agy acp: pre-warmed spare ACP process ready (ttl=%.0fs)', pool_ttl)
             except Exception as exc:
                 logger.debug('agy acp: pre-warm skipped: %s', exc)

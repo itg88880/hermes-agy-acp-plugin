@@ -306,6 +306,7 @@ def estimate_cost_detail(
     date_str: Optional[str] = None,
     rates: Optional[list[dict[str, Any]]] = None,
     role: str = "",
+    force_over200k: Optional[bool] = None,
 ) -> tuple[Optional[float], float]:
     """Return ``(cost_usd | None, cache_saved_usd)`` for one request/session."""
     if not rates:
@@ -321,7 +322,8 @@ def estimate_cost_detail(
     cr = max(0, int(cache_read_tokens or 0))
     cw = max(0, int(cache_write_tokens or 0))
     out = max(0, int(output_tokens or 0))
-    tier = active["over200k"] if ((inp + cr) > 200_000 and isinstance(active.get("over200k"), dict)) else active
+    is_over = ((inp + cr) > 200_000) if force_over200k is None else bool(force_over200k)
+    tier = active["over200k"] if (is_over and isinstance(active.get("over200k"), dict)) else active
     try:
         in_p = float(tier["input"])
         out_p = float(tier["output"])
@@ -953,7 +955,30 @@ def _local_day_str(ts_ms: Optional[float]) -> str:
     return datetime.now().astimezone().strftime("%Y-%m-%d")
 
 
-def _session_days_from_source(
+def _utc_day_str(ts_ms: Optional[float]) -> str:
+    if ts_ms is not None and ts_ms > 0:
+        try:
+            return datetime.fromtimestamp(ts_ms / 1000.0, tz=timezone.utc).strftime("%Y-%m-%d")
+        except (OSError, OverflowError, ValueError):
+            pass
+    return datetime.now(tz=timezone.utc).strftime("%Y-%m-%d")
+
+
+def _extract_db_baseline(state: Any) -> dict[str, Any]:
+    if not isinstance(state, dict):
+        return {}
+    direct = state.get("db_usage_baseline")
+    if isinstance(direct, dict):
+        return direct
+    splits = state.get("handoff_splits")
+    if isinstance(splits, list):
+        for sp in reversed(splits):
+            if isinstance(sp, dict) and isinstance(sp.get("db_usage_baseline"), dict):
+                return sp["db_usage_baseline"]
+    return {}
+
+
+def _session_days_and_buckets_from_source(
     *,
     agy_sid: str,
     sess_model: str,
@@ -968,20 +993,31 @@ def _session_days_from_source(
     start_step: int = 0,
     end_step: Optional[int] = None,
     exclude_child_sids: set[str] | frozenset[str] = frozenset(),
-) -> dict[str, dict[str, list[int]]]:
-    """Build ``{YYYY-MM-DD: {display_model: [reqs, in, cr, cw, out]}}`` for one Hermes AGY session.
+    db_baseline: Optional[dict[str, Any]] = None,
+) -> tuple[dict[str, dict[str, list[int]]], dict[str, dict[str, list[int]]]]:
+    """Build ``(days, buckets)`` for one Hermes AGY session.
 
-    Includes both the parent AGY session's ``PLANNER_RESPONSE`` events and any ACP subagent
-    transcripts spawned from it (recursively deduplicated by conversation UUID). When a session
-    has been handed off across accounts, ``start_step``/``end_step`` and ``exclude_child_sids``
-    isolate each account's exact slice without double-counting.
+    ``days`` is ``{local_day: {display_model: [reqs, in, cr, cw, out]}}`` for UI summaries.
+    ``buckets`` is ``{local_day: {"utc_day|display_model|0|1": [reqs, in, cr, cw, out]}}`` so
+    per-request ``<=200k``/``>200k`` tiering and UTC rate effective dates remain exact across days.
     """
     days: dict[str, dict[str, list[int]]] = {}
+    buckets: dict[str, dict[str, list[int]]] = {}
 
-    def _accum(day: str, mk: str, reqs: int, inp: int, cr: int, cw: int, out: int) -> None:
+    def _accum(
+        local_day: str,
+        utc_day: str,
+        mk: str,
+        over200k: bool,
+        reqs: int,
+        inp: int,
+        cr: int,
+        cw: int,
+        out: int,
+    ) -> None:
         if reqs <= 0 and (inp + cr + cw + out) <= 0:
             return
-        dmap = days.setdefault(day, {})
+        dmap = days.setdefault(local_day, {})
         vec = dmap.get(mk)
         if vec is None:
             dmap[mk] = [reqs, inp, cr, cw, out]
@@ -992,13 +1028,28 @@ def _session_days_from_source(
             vec[3] += cw
             vec[4] += out
 
+        bmap = buckets.setdefault(local_day, {})
+        bkey = f"{utc_day}|{mk}|{'1' if over200k else '0'}"
+        bvec = bmap.get(bkey)
+        if bvec is None:
+            bmap[bkey] = [reqs, inp, cr, cw, out]
+        else:
+            bvec[0] += reqs
+            bvec[1] += inp
+            bvec[2] += cr
+            bvec[3] += cw
+            bvec[4] += out
+
     def _accum_events(evs: list[dict[str, Any]]) -> None:
         for ev in evs:
             model_name = ev["model"] or sess_model
             ts_ms = ev["ts_ms"] if ev["ts_ms"] is not None else session_ts_ms
+            over200k = (int(ev["in"] or 0) + int(ev["cr"] or 0)) > 200_000
             _accum(
                 _local_day_str(ts_ms),
+                _utc_day_str(ts_ms),
                 _display_model_key(model_name),
+                over200k,
                 1,
                 ev["in"],
                 ev["cr"],
@@ -1014,12 +1065,29 @@ def _session_days_from_source(
         hi = int(end_step) if end_step is not None else None
         _accum_events(parent_events[lo:hi])
     elif start_step <= 0 and end_step is None:
-        req_n = max(0, int(api_calls or 0))
-        inp = max(0, int(s_in or 0))
-        cr = max(0, int(s_cr or 0))
-        cw = max(0, int(s_cw or 0))
-        out = max(0, int(s_out or 0))
-        _accum(_local_day_str(session_ts_ms), _display_model_key(sess_model), req_n, inp, cr, cw, out)
+        base = db_baseline if isinstance(db_baseline, dict) else {}
+        base_api = max(0, int(base.get("api_call_count") or 0))
+        base_in = max(0, int(base.get("input_tokens") or 0))
+        base_cr = max(0, int(base.get("cache_read_tokens") or 0))
+        base_cw = max(0, int(base.get("cache_write_tokens") or 0))
+        base_out = max(0, int(base.get("output_tokens") or 0))
+        req_n = max(0, int(api_calls or 0) - base_api)
+        inp = max(0, int(s_in or 0) - base_in)
+        cr = max(0, int(s_cr or 0) - base_cr)
+        cw = max(0, int(s_cw or 0) - base_cw)
+        out = max(0, int(s_out or 0) - base_out)
+        over200k = (req_n > 0) and ((inp + cr) > 200_000 * req_n)
+        _accum(
+            _local_day_str(session_ts_ms),
+            _utc_day_str(session_ts_ms),
+            _display_model_key(sess_model),
+            over200k,
+            req_n,
+            inp,
+            cr,
+            cw,
+            out,
+        )
 
     if exclude_child_sids and descendant_sids:
         excl = {str(c).lower() for c in exclude_child_sids}
@@ -1033,6 +1101,43 @@ def _session_days_from_source(
                         _accum_events(kevs)
     elif child_events:
         _accum_events(child_events)
+    return days, buckets
+
+
+def _session_days_from_source(
+    *,
+    agy_sid: str,
+    sess_model: str,
+    api_calls: int,
+    s_in: int,
+    s_cr: int,
+    s_cw: int,
+    s_out: int,
+    session_ts_ms: Optional[int],
+    managed_home: Optional[Path],
+    extra_child_sids: tuple[str, ...] | list[str] = (),
+    start_step: int = 0,
+    end_step: Optional[int] = None,
+    exclude_child_sids: set[str] | frozenset[str] = frozenset(),
+    db_baseline: Optional[dict[str, Any]] = None,
+) -> dict[str, dict[str, list[int]]]:
+    """Build ``{YYYY-MM-DD: {display_model: [reqs, in, cr, cw, out]}}`` for one Hermes AGY session."""
+    days, _ = _session_days_and_buckets_from_source(
+        agy_sid=agy_sid,
+        sess_model=sess_model,
+        api_calls=api_calls,
+        s_in=s_in,
+        s_cr=s_cr,
+        s_cw=s_cw,
+        s_out=s_out,
+        session_ts_ms=session_ts_ms,
+        managed_home=managed_home,
+        extra_child_sids=extra_child_sids,
+        start_step=start_step,
+        end_step=end_step,
+        exclude_child_sids=exclude_child_sids,
+        db_baseline=db_baseline,
+    )
     return days
 
 
@@ -1172,6 +1277,7 @@ def _merge_ledger_entry(
     agy_sid: str,
     hermes_sid: str,
     days: dict[str, dict[str, list[int]]],
+    buckets: Optional[dict[str, dict[str, list[int]]]] = None,
     mark_deleted: bool = False,
     entry_key: Optional[str] = None,
     current_account: Optional[str] = None,
@@ -1192,7 +1298,7 @@ def _merge_ledger_entry(
     if not isinstance(existing, dict):
         if not days:
             return False
-        sessions[key] = {
+        record: dict[str, Any] = {
             "account_id": account_id,
             "agy_sid": agy_sid,
             "hermes_sid": hermes_sid,
@@ -1200,6 +1306,9 @@ def _merge_ledger_entry(
             "updated_at": int(time.time()),
             "days": days,
         }
+        if buckets:
+            record["buckets"] = buckets
+        sessions[key] = record
         return True
 
     old_days = existing.get("days") if isinstance(existing.get("days"), dict) else {}
@@ -1208,6 +1317,12 @@ def _merge_ledger_entry(
     # partial/deleted transcript reads overwriting a complete snapshot).
     if days and (new_reqs > old_reqs or new_toks > old_toks or (new_reqs == old_reqs and new_toks == old_toks and days != old_days)):
         existing["days"] = days
+        if buckets:
+            existing["buckets"] = buckets
+        existing["updated_at"] = int(time.time())
+        changed = True
+    elif buckets and (new_reqs == old_reqs and new_toks == old_toks) and existing.get("buckets") != buckets:
+        existing["buckets"] = buckets
         existing["updated_at"] = int(time.time())
         changed = True
     if hermes_sid and existing.get("hermes_sid") != hermes_sid:
@@ -1237,10 +1352,13 @@ def snapshot_handoff_segment(
     start_step: int = 0,
     end_step: Optional[int] = None,
     exclude_child_sids: set[str] | frozenset[str] = frozenset(),
+    db_baseline: Optional[dict[str, Any]] = None,
+    seg_key_override: Optional[str] = None,
+    fallback_home: Optional[Path] = None,
 ) -> bool:
     """Lock a pre-handoff usage slice into ``agy-usage-ledger.json`` under a disjoint key."""
     profile_path = Path(profile_dir).resolve()
-    days = _session_days_from_source(
+    days, buckets = _session_days_and_buckets_from_source(
         agy_sid=agy_sid,
         sess_model=sess_model,
         api_calls=api_calls,
@@ -1253,10 +1371,29 @@ def snapshot_handoff_segment(
         start_step=start_step,
         end_step=end_step,
         exclude_child_sids=exclude_child_sids,
+        db_baseline=db_baseline,
     )
+    if not days and fallback_home is not None and fallback_home != managed_home:
+        days, buckets = _session_days_and_buckets_from_source(
+            agy_sid=agy_sid,
+            sess_model=sess_model,
+            api_calls=api_calls,
+            s_in=s_in,
+            s_cr=s_cr,
+            s_cw=s_cw,
+            s_out=s_out,
+            session_ts_ms=session_ts_ms,
+            managed_home=fallback_home,
+            start_step=start_step,
+            end_step=end_step,
+            exclude_child_sids=exclude_child_sids,
+            db_baseline=db_baseline,
+        )
     if not days:
         return False
-    seg_key = f"{account_id}:{agy_sid}:handoff:{max(0, int(start_step))}:{end_step if end_step is not None else 'all'}"
+    seg_key = seg_key_override or (
+        f"{account_id}:{agy_sid}:handoff:{max(0, int(start_step))}:{end_step if end_step is not None else 'all'}"
+    )
     with _locked_ledger(profile_path, create=True):
         ledger = _read_ledger(profile_path)
         sessions = ledger.setdefault("sessions", {})
@@ -1270,6 +1407,7 @@ def snapshot_handoff_segment(
             agy_sid=agy_sid,
             hermes_sid=hermes_sid,
             days=days,
+            buckets=buckets,
             mark_deleted=False,
             entry_key=seg_key,
         )
@@ -1332,7 +1470,7 @@ def snapshot_sessions_before_delete(
                     for c in (rec.get("handoff_child_sids") or ())
                     if isinstance(c, str) and c.strip()
                 )
-                days = _session_days_from_source(
+                days, buckets = _session_days_and_buckets_from_source(
                     agy_sid=agy_sid,
                     sess_model=str(rec.get("model") or ""),
                     api_calls=int(rec.get("api_calls") or 0),
@@ -1345,6 +1483,7 @@ def snapshot_sessions_before_delete(
                     extra_child_sids=list(extra_kids) if isinstance(extra_kids, (list, tuple, set)) else (),
                     start_step=step_offset,
                     exclude_child_sids=billed_kids,
+                    db_baseline=_extract_db_baseline(rec),
                 )
                 if _merge_ledger_entry(
                     sessions,
@@ -1352,6 +1491,7 @@ def snapshot_sessions_before_delete(
                     agy_sid=agy_sid,
                     hermes_sid=hermes_sid,
                     days=days,
+                    buckets=buckets,
                     mark_deleted=mark_deleted,
                 ):
                     dirty = True
@@ -1577,7 +1717,9 @@ def collect_accounts_usage(profile_dir: str | Path, *, store: Any = None) -> dic
             rows = []
 
     homes_dir = getattr(store, "homes_dir", None) if store is not None else (profile_path / "agy-accounts" / "homes")
-    live_updates: list[tuple[str, str, str, dict[str, dict[str, list[int]]], int, int]] = []
+    homes_dir_path = Path(homes_dir) if homes_dir is not None else None
+    live_updates: list[tuple[str, str, str, dict[str, dict[str, list[int]]], dict[str, dict[str, list[int]]], int, int]] = []
+    pending_segments: list[tuple[dict[str, Any], Optional[Path]]] = []
     watched_paths: list[Path] = []
     for row in rows:
         try:
@@ -1597,7 +1739,7 @@ def collect_accounts_usage(profile_dir: str | Path, *, store: Any = None) -> dic
             if acct is None:
                 continue
             agy_sid = str(state.get("session_id") or "")
-            managed_home = _resolve_managed_home(profile_path, acct, homes_dir=Path(homes_dir) if homes_dir is not None else None)
+            managed_home = _resolve_managed_home(profile_path, acct, homes_dir=homes_dir_path)
             tpath = _transcript_path_ro(agy_sid, managed_home)
             if tpath is not None:
                 watched_paths.append(tpath)
@@ -1610,7 +1752,10 @@ def collect_accounts_usage(profile_dir: str | Path, *, store: Any = None) -> dic
                 for c in (state.get("handoff_child_sids") or [])
                 if isinstance(c, str) and c.strip()
             )
-            days = _session_days_from_source(
+            for sp in (state.get("handoff_splits") or ()):
+                if isinstance(sp, dict) and sp.get("ledger_persisted") is False and isinstance(sp.get("pending_ledger"), dict):
+                    pending_segments.append((dict(sp["pending_ledger"]), managed_home))
+            days, buckets = _session_days_and_buckets_from_source(
                 agy_sid=agy_sid,
                 sess_model=str(sess_model or ""),
                 api_calls=int(api_calls or 0),
@@ -1623,8 +1768,9 @@ def collect_accounts_usage(profile_dir: str | Path, *, store: Any = None) -> dic
                 extra_child_sids=children_by_parent.get(str(sid or ""), ()),
                 start_step=step_offset,
                 exclude_child_sids=billed_kids,
+                db_baseline=_extract_db_baseline(state),
             )
-            live_updates.append((acct, agy_sid, str(sid or ""), days, step_offset, binding_epoch))
+            live_updates.append((acct, agy_sid, str(sid or ""), days, buckets, step_offset, binding_epoch))
         except Exception:
             logger.warning(
                 "agy usage: skipping corrupted session row (%s)",
@@ -1635,16 +1781,79 @@ def collect_accounts_usage(profile_dir: str | Path, *, store: Any = None) -> dic
     with _locked_ledger(profile_path, create=profile_path.exists()):
         ledger = _read_ledger(profile_path)
         sessions = ledger.setdefault("sessions", {})
+        dirty = False
+        for seg, fallback_home in pending_segments:
+            try:
+                p_acct = str(seg.get("account_id") or "").strip()
+                p_agy_sid = str(seg.get("agy_sid") or "").strip()
+                p_hermes_sid = str(seg.get("hermes_sid") or "").strip()
+                p_seg_key = str(seg.get("seg_key") or "").strip()
+                if not p_acct or not p_agy_sid or not p_seg_key or p_seg_key in sessions:
+                    continue
+                p_home = _resolve_managed_home(profile_path, p_acct, homes_dir=homes_dir_path)
+                p_excl = frozenset(
+                    str(c).strip().lower()
+                    for c in (seg.get("exclude_child_sids") or ())
+                    if isinstance(c, str) and c.strip()
+                )
+                p_days, p_buckets = _session_days_and_buckets_from_source(
+                    agy_sid=p_agy_sid,
+                    sess_model=str(seg.get("sess_model") or ""),
+                    api_calls=int(seg.get("api_calls") or 0),
+                    s_in=int(seg.get("s_in") or 0),
+                    s_cr=int(seg.get("s_cr") or 0),
+                    s_cw=int(seg.get("s_cw") or 0),
+                    s_out=int(seg.get("s_out") or 0),
+                    session_ts_ms=seg.get("ts_ms"),
+                    managed_home=p_home,
+                    start_step=int(seg.get("start_step") or 0),
+                    end_step=seg.get("end_step"),
+                    exclude_child_sids=p_excl,
+                    db_baseline=seg.get("db_baseline") if isinstance(seg.get("db_baseline"), dict) else None,
+                )
+                if not p_days and fallback_home is not None and fallback_home != p_home:
+                    p_days, p_buckets = _session_days_and_buckets_from_source(
+                        agy_sid=p_agy_sid,
+                        sess_model=str(seg.get("sess_model") or ""),
+                        api_calls=int(seg.get("api_calls") or 0),
+                        s_in=int(seg.get("s_in") or 0),
+                        s_cr=int(seg.get("s_cr") or 0),
+                        s_cw=int(seg.get("s_cw") or 0),
+                        s_out=int(seg.get("s_out") or 0),
+                        session_ts_ms=seg.get("ts_ms"),
+                        managed_home=fallback_home,
+                        start_step=int(seg.get("start_step") or 0),
+                        end_step=seg.get("end_step"),
+                        exclude_child_sids=p_excl,
+                        db_baseline=seg.get("db_baseline") if isinstance(seg.get("db_baseline"), dict) else None,
+                    )
+                if p_days:
+                    plain_key = f"{p_acct}:{p_agy_sid}"
+                    if sessions.pop(plain_key, None) is not None:
+                        dirty = True
+                    if _merge_ledger_entry(
+                        sessions,
+                        account_id=p_acct,
+                        agy_sid=p_agy_sid,
+                        hermes_sid=p_hermes_sid,
+                        days=p_days,
+                        buckets=p_buckets,
+                        mark_deleted=False,
+                        entry_key=p_seg_key,
+                    ):
+                        dirty = True
+            except Exception:
+                logger.warning("agy usage: failed to reconcile pending handoff segment", exc_info=True)
+
         handoff_suspect_sids = [
             hermes_sid
-            for acct, agy_sid, hermes_sid, _days, _off, _ep in live_updates
+            for acct, agy_sid, hermes_sid, _days, _bkts, _off, _ep in live_updates
             if hermes_sid and agy_sid and any(
                 isinstance(k, str) and f":{agy_sid}:handoff:" in k for k in sessions
             )
         ]
         current_bindings = _current_session_bindings(db_path, handoff_suspect_sids)
-        dirty = False
-        for acct, agy_sid, hermes_sid, days, snap_offset, snap_epoch in live_updates:
+        for acct, agy_sid, hermes_sid, days, buckets, snap_offset, snap_epoch in live_updates:
             cur_acct: Optional[str] = None
             if hermes_sid in current_bindings:
                 cur_acct, cur_offset, cur_epoch = current_bindings[hermes_sid]
@@ -1662,6 +1871,7 @@ def collect_accounts_usage(profile_dir: str | Path, *, store: Any = None) -> dic
                 agy_sid=agy_sid,
                 hermes_sid=hermes_sid,
                 days=days,
+                buckets=buckets,
                 mark_deleted=False,
                 current_account=cur_acct,
             ):
@@ -1714,7 +1924,9 @@ def collect_accounts_usage(profile_dir: str | Path, *, store: Any = None) -> dic
         try:
             acct = entry.get("account_id")
             days = entry.get("days")
-            if not isinstance(acct, str) or not acct or not isinstance(days, dict) or not days:
+            buckets = entry.get("buckets")
+            has_buckets = isinstance(buckets, dict) and bool(buckets)
+            if not isinstance(acct, str) or not acct or (not has_buckets and (not isinstance(days, dict) or not days)):
                 continue
             b_all = acc_all.setdefault(acct, _new_bucket())
             b_today = acc_today.setdefault(acct, _new_bucket())
@@ -1726,45 +1938,78 @@ def collect_accounts_usage(profile_dir: str | Path, *, store: Any = None) -> dic
             saw_any = False
             saw_today = False
             saw_week = False
-            for day_str, model_map in days.items():
-                if not isinstance(day_str, str) or not isinstance(model_map, dict):
-                    continue
-                in_today = day_str == today_str
-                in_week = day_str >= week_cutoff_str
-                for mk, vec in model_map.items():
-                    if not isinstance(vec, list) or len(vec) < 5:
-                        continue
-                    reqs = max(0, int(vec[0] or 0))
-                    inp = max(0, int(vec[1] or 0))
-                    cr = max(0, int(vec[2] or 0))
-                    cw = max(0, int(vec[3] or 0))
-                    out = max(0, int(vec[4] or 0))
-                    total_tok = inp + cr + cw + out
-                    if reqs <= 0 and total_tok <= 0:
-                        continue
-                    saw_any = True
-                    cost, saved = estimate_cost_detail(
-                        mk, inp, cr, out, cache_write_tokens=cw, date_str=day_str, rates=rates,
-                    )
+
+            def _apply_bucket_row(
+                local_day: str,
+                utc_day: str,
+                mk: str,
+                vec: Any,
+                force_over: Optional[bool],
+            ) -> None:
+                nonlocal saw_any, saw_today, saw_week
+                if not isinstance(vec, list) or len(vec) < 5:
+                    return
+                reqs = max(0, int(vec[0] or 0))
+                inp = max(0, int(vec[1] or 0))
+                cr = max(0, int(vec[2] or 0))
+                cw = max(0, int(vec[3] or 0))
+                out = max(0, int(vec[4] or 0))
+                total_tok = inp + cr + cw + out
+                if reqs <= 0 and total_tok <= 0:
+                    return
+                saw_any = True
+                cost, saved = estimate_cost_detail(
+                    mk,
+                    inp,
+                    cr,
+                    out,
+                    cache_write_tokens=cw,
+                    date_str=utc_day,
+                    rates=rates,
+                    force_over200k=force_over,
+                )
+                _add_event(
+                    b_all, requests=reqs, inp=inp, cr=cr, cw=cw, out=out,
+                    cost=cost, saved=saved,
+                )
+                _add_model_stat(m_map, mk, reqs, total_tok, cost)
+                if local_day == today_str:
+                    saw_today = True
                     _add_event(
-                        b_all, requests=reqs, inp=inp, cr=cr, cw=cw, out=out,
+                        b_today, requests=reqs, inp=inp, cr=cr, cw=cw, out=out,
                         cost=cost, saved=saved,
                     )
-                    _add_model_stat(m_map, mk, reqs, total_tok, cost)
-                    if in_today:
-                        saw_today = True
-                        _add_event(
-                            b_today, requests=reqs, inp=inp, cr=cr, cw=cw, out=out,
-                            cost=cost, saved=saved,
-                        )
-                        _add_model_stat(m_map_today, mk, reqs, total_tok, cost)
-                    if in_week:
-                        saw_week = True
-                        _add_event(
-                            b_week, requests=reqs, inp=inp, cr=cr, cw=cw, out=out,
-                            cost=cost, saved=saved,
-                        )
-                        _add_model_stat(m_map_week, mk, reqs, total_tok, cost)
+                    _add_model_stat(m_map_today, mk, reqs, total_tok, cost)
+                if local_day >= week_cutoff_str:
+                    saw_week = True
+                    _add_event(
+                        b_week, requests=reqs, inp=inp, cr=cr, cw=cw, out=out,
+                        cost=cost, saved=saved,
+                    )
+                    _add_model_stat(m_map_week, mk, reqs, total_tok, cost)
+
+            if has_buckets:
+                for local_day, bmap in buckets.items():
+                    if not isinstance(local_day, str) or not isinstance(bmap, dict):
+                        continue
+                    for bkey, vec in bmap.items():
+                        if not isinstance(bkey, str) or bkey.count("|") < 2:
+                            continue
+                        utc_day, mk, tier_flag = bkey.rsplit("|", 2)
+                        _apply_bucket_row(local_day, utc_day, mk, vec, tier_flag == "1")
+            else:
+                assert isinstance(days, dict)
+                for day_str, model_map in days.items():
+                    if not isinstance(day_str, str) or not isinstance(model_map, dict):
+                        continue
+                    for mk, vec in model_map.items():
+                        if not isinstance(vec, list) or len(vec) < 5:
+                            continue
+                        reqs = max(0, int(vec[0] or 0))
+                        inp = max(0, int(vec[1] or 0))
+                        cr = max(0, int(vec[2] or 0))
+                        force_over = (reqs > 0) and ((inp + cr) > 200_000 * reqs)
+                        _apply_bucket_row(day_str, day_str, mk, vec, force_over)
             if saw_any:
                 b_all["sessions"] += 1
             if saw_today:

@@ -257,6 +257,14 @@ def format_picker_usage_note(
     if "本聊天绑定账号" in base:
         if not ident or ident == "system" or ident[:8] not in base:
             return base
+    elif "本聊天使用系统登录" in base:
+        if ident != "system":
+            return base
+    elif "未知" in base:
+        return base
+    elif "新聊天默认账号" in base and "（" in base:
+        if not ident or ident == "system" or ident[:8] not in base:
+            return base
     elif ident:
         try:
             from . import account_store
