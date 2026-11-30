@@ -22,12 +22,73 @@ cap is reached. What the cap does is refuse the answer that arrives after it, wh
 refusal — unlike a wait — is never extended and never reopened.
 """
 
+from __future__ import annotations
+
+from contextlib import contextmanager
+import contextvars
+import threading
+
 #: Used only when ``approvals.timeout`` cannot be read (and for ``0``/negative values).
 FALLBACK_WINDOW_S = 300.0
 #: Hard ceiling on all credited wait in one exchange, whatever the configured gate window says.
 MAX_CREDIT_S = 900.0
 #: Reading window for the agent's own receipt after an answer that had to be refused as too late.
 LATE_GRACE_S = 3.0
+
+_HOST_WAIT_SCOPE: contextvars.ContextVar[str] = contextvars.ContextVar("agy_host_wait_scope", default="")
+_HOST_WAIT_LOCK = threading.Lock()
+_HOST_WAIT_COUNTS: dict[str, int] = {}
+_HOST_WAIT_TOTAL = 0
+
+
+def current_host_wait_scope() -> str:
+    return _HOST_WAIT_SCOPE.get()
+
+
+@contextmanager
+def host_wait_scope(scope_key: str):
+    token = _HOST_WAIT_SCOPE.set(str(scope_key or ""))
+    try:
+        yield
+    finally:
+        _HOST_WAIT_SCOPE.reset(token)
+
+
+def begin_host_wait(scope_key: str = "") -> None:
+    global _HOST_WAIT_TOTAL
+    key = str(scope_key or "")
+    with _HOST_WAIT_LOCK:
+        _HOST_WAIT_TOTAL += 1
+        _HOST_WAIT_COUNTS[key] = _HOST_WAIT_COUNTS.get(key, 0) + 1
+
+
+def end_host_wait(scope_key: str = "") -> None:
+    global _HOST_WAIT_TOTAL
+    key = str(scope_key or "")
+    with _HOST_WAIT_LOCK:
+        _HOST_WAIT_TOTAL = max(0, _HOST_WAIT_TOTAL - 1)
+        count = _HOST_WAIT_COUNTS.get(key, 0)
+        if count <= 1:
+            _HOST_WAIT_COUNTS.pop(key, None)
+        else:
+            _HOST_WAIT_COUNTS[key] = count - 1
+
+
+def host_wait_active(scope_key: str = "") -> bool:
+    key = str(scope_key or "")
+    with _HOST_WAIT_LOCK:
+        if key:
+            return _HOST_WAIT_COUNTS.get(key, 0) > 0
+        return _HOST_WAIT_TOTAL > 0
+
+
+@contextmanager
+def host_wait(scope_key: str = ""):
+    begin_host_wait(scope_key)
+    try:
+        yield
+    finally:
+        end_host_wait(scope_key)
 
 
 def window() -> float:
@@ -57,7 +118,10 @@ class Permits:
         now,
         allowance: float | None = None,
         max_timeout: float | None = None,
+        host_wait_key: str | None = None,
+        host_wait_probe=None,
     ):
+        self._lock = threading.RLock()
         self._now = now
         self.idle_window = float(timeout)
         started_at = now()
@@ -72,19 +136,53 @@ class Permits:
         self.spent = 0.0
         self.waiting_since: float | None = None
         self.late = False
+        self._sealed = False
+        self._host_wait_key = str(
+            current_host_wait_scope() if host_wait_key is None else host_wait_key
+        )
+        self._host_wait_probe = host_wait_probe
 
     def touch(self) -> None:
         """Slide the idle deadline forward on live upstream progress, up to ``hard_deadline``."""
-        if not self._sliding or self.late or self.waiting_since is not None:
-            return
-        current = self._now()
-        if current < self.hard_deadline:
-            self.deadline = min(self.hard_deadline, max(self.deadline, current + self.idle_window))
+        with self._lock:
+            if not self._sliding or self.late or self._sealed or self.waiting_since is not None:
+                return
+            current = self._now()
+            if current < self.hard_deadline:
+                self.deadline = min(self.hard_deadline, max(self.deadline, current + self.idle_window))
+
+    def is_host_wait_active(self) -> bool:
+        if callable(self._host_wait_probe):
+            try:
+                return bool(self._host_wait_probe())
+            except Exception:
+                return False
+        return host_wait_active(self._host_wait_key)
+
+    def suspend_idle(self) -> bool:
+        """Keep the idle window alive while a host tool call is executing, capped by ``hard_deadline``."""
+        with self._lock:
+            if self.late or self._sealed or self.waiting_since is not None:
+                return False
+            if not self.is_host_wait_active():
+                return False
+            if self._sliding:
+                current = self._now()
+                if current < self.hard_deadline:
+                    self.deadline = min(self.hard_deadline, max(self.deadline, current + self.idle_window))
+            return True
+
+    def seal_primary(self, grace_s: float = 3.0) -> None:
+        """Seal the primary turn deadline once the primary reply has arrived."""
+        with self._lock:
+            self._sealed = True
+            self.deadline = min(self.deadline, self._now() + max(0.0, float(grace_s)))
 
     def waiting(self) -> None:
         """Mark that a card is now with the human."""
-        self.waiting_since = self._now()
-        self.late = False
+        with self._lock:
+            self.waiting_since = self._now()
+            self.late = False
 
     def settle(self, *, stopped: bool = False) -> bool:
         """End the open wait; ``True`` only when a positive answer may still be written.
@@ -97,18 +195,21 @@ class Permits:
         without a human and without touching the deadline, so the readiness window is never
         reopened.
         """
-        started, self.waiting_since = self.waiting_since, None
-        if started is None:
-            return True
-        answered = self._now()
-        credit = min(max(0.0, answered - started), max(0.0, self.allowance - self.spent))
-        self.spent += credit
-        self.deadline += credit
-        self.hard_deadline += credit
-        if not stopped and answered < self.deadline:
-            if self._sliding and answered < self.hard_deadline:
-                self.deadline = min(self.hard_deadline, max(self.deadline, answered + self.idle_window))
-            return True
-        self.late = True
-        self.deadline = max(self.deadline, answered + LATE_GRACE_S)
-        return False
+        with self._lock:
+            started, self.waiting_since = self.waiting_since, None
+            if started is None:
+                return True
+            answered = self._now()
+            credit = min(max(0.0, answered - started), max(0.0, self.allowance - self.spent))
+            self.spent += credit
+            if self._sealed:
+                return (not stopped) and answered < self.deadline
+            self.deadline += credit
+            self.hard_deadline += credit
+            if not stopped and answered < self.deadline:
+                if self._sliding and answered < self.hard_deadline:
+                    self.deadline = min(self.hard_deadline, max(self.deadline, answered + self.idle_window))
+                return True
+            self.late = True
+            self.deadline = max(self.deadline, answered + LATE_GRACE_S)
+            return False

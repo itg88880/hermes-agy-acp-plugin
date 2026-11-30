@@ -51,8 +51,11 @@ def command(home, argv, *, workspace=None):
         work = Path(workspace).resolve(strict=True)
         for userhome in {Path.home().resolve(), Path(pwd.getpwuid(os.getuid()).pw_dir).resolve()}:
             private = [home.parent.parent, userhome/'.gemini', userhome/'.hermes', userhome/'Library',
-                       userhome/'.ssh', userhome/'.config', userhome/'.aws', Path('/Library/Keychains')]
-            if not work.is_dir() or any(_overlaps(work, p) for p in private):
+                       userhome/'.ssh', userhome/'.config', userhome/'.aws',
+                       userhome/'.gnupg', userhome/'.kube', userhome/'.docker',
+                       userhome/'.netrc', userhome/'.npmrc', userhome/'.pypirc',
+                       Path('/Library/Keychains')]
+            if not work.is_dir() or 'agy-accounts' in work.parts or any(_overlaps(work, p) for p in private):
                 raise ValueError('Choose a project folder separate from AGY credentials and Hermes profiles')
         roots.append(work)
     # Use -D parameters rather than interpolating user paths in the sandbox language. No
@@ -61,7 +64,8 @@ def command(home, argv, *, workspace=None):
     areas = ' '.join('(subpath (param "ROOT%d"))' % i for i in range(len(roots)))
     profile = '''(version 1)
 (deny default)
-(allow mach-bootstrap syscall* process-exec process-fork sysctl-read signal)
+(allow mach-bootstrap syscall* process-exec process-fork sysctl-read)
+(allow signal (target same-sandbox))
 (allow file-read-metadata file-test-existence)
 (allow file-read-data (literal "/") (literal "/private/var/db/DarwinDirectory/local/recordStore.data"))
 (allow file-read* file-map-executable (subpath "/System") (subpath "/usr/lib") (subpath "/usr/share") (subpath "/usr/bin") (subpath "/bin") (subpath "/sbin") (subpath "/Library/Apple") (literal (param "EXE")) %s)

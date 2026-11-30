@@ -31,6 +31,8 @@ import urllib.parse
 import urllib.request
 from typing import Any, Callable, Optional
 
+from .activity import redact_secrets
+
 logger = logging.getLogger(__name__)
 
 _DEFAULT_BROWSER_UA = (
@@ -59,6 +61,7 @@ _BATCH_MAX_CHARS = 4500
 _FIRST_SENTENCE_FLUSH_CHARS = 50
 _STREAM_SENTENCE_FLUSH_CHARS = 120
 _STREAM_HARD_FLUSH_CHARS = 420
+_MAX_OPEN_CODE_BUF_CHARS = 4096
 
 _LANG_MAP: dict[str, dict[str, str]] = {
     "zh-CN": {"lang": "zh-CN", "google": "zh-CN", "edge": "zh-Hans"},
@@ -76,7 +79,7 @@ _LANG_MAP: dict[str, dict[str, str]] = {
 _HR_LINE_RE = re.compile(r"^[ \t]*(?:(?:\*[ \t]*){3,}|(?:-[ \t]*){3,}|(?:_[ \t]*){3,})[ \t]*$")
 _FENCE_OPEN_RE = re.compile(r"^([ \t]*)(`{3,}|~{3,})([^\n]*)$")
 _INLINE_CODE_RE = re.compile(r"(`+)([^\n]*?)\1")
-_URL_RE = re.compile(r"https?://[^\s<>\"'`\])]+")
+_URL_RE = re.compile(r"[a-zA-Z][a-zA-Z0-9+.-]*://[^\s<>\"'`\])]+")
 _WIN_PATH_RE = re.compile(
     r"\b[A-Za-z]:\\(?:[^\s\"'`<>|*?]+\\)*[^\s\"'`<>|*?]+|"
     r"\b[A-Za-z]:/(?:[^\s\"'`<>|*?]+/)+[^\s\"'`<>|*?]+"
@@ -122,24 +125,58 @@ def _google_html_api_key() -> str:
     return str(os.environ.get(_GOOGLE_HTML_API_KEY_ENV) or "").strip()
 
 
-def resolve_transport_chain(engine: str | None) -> tuple[str, ...]:
-    """Ordered transport chain: optional Google HTML (if key configured) -> Edge (batch) -> Google GTX."""
-    raw = str(engine or "google/edge").strip().lower()
+def _cross_provider_fallback_enabled() -> bool:
+    env_val = os.environ.get("HERMES_AGY_THOUGHT_TRANSLATE_FALLBACK")
+    if env_val is not None:
+        return _parse_bool(env_val, default=False)
+    try:
+        from hermes_cli.config import load_config_readonly
+        cfg = load_config_readonly() or {}
+        entries = ((cfg.get("plugins") or {}).get("entries") or {})
+        raw = entries.get("agy-acp-spike") if isinstance(entries, dict) else {}
+        if isinstance(raw, dict):
+            return _parse_bool(raw.get("thought_translate_fallback"), default=False)
+    except Exception:
+        pass
+    return False
+
+
+def resolve_transport_chain(engine: str | None, *, allow_fallback: bool | None = None) -> tuple[str, ...]:
+    """Ordered transport chain: defaults to a single configured engine unless cross-provider fallback is enabled."""
+    raw = str(engine or "google").strip().lower()
     has_html_key = bool(_google_html_api_key())
-    if raw in ("", "auto", "free", "google/edge", "google-edge", "google_edge"):
-        return ("google-html", "edge", "google-gtx") if has_html_key else ("edge", "google-gtx")
+    fallback = _cross_provider_fallback_enabled() if allow_fallback is None else bool(allow_fallback)
+    primary_google = "google-html" if has_html_key else "google-gtx"
+
+    if raw in ("", "auto", "free"):
+        if fallback:
+            return ("google-html", "edge", "google-gtx") if has_html_key else ("edge", "google-gtx")
+        return (primary_google,)
+    if raw in ("google/edge", "google-edge", "google_edge"):
+        if allow_fallback is False:
+            return (primary_google,)
+        return ("google-html", "edge", "google-gtx") if has_html_key else ("google-gtx", "edge")
     if raw in ("edge/google", "edge-google", "edge_google"):
+        if allow_fallback is False:
+            return ("edge",)
         return ("edge", "google-html", "google-gtx") if has_html_key else ("edge", "google-gtx")
     if raw == "google":
-        return ("google-html", "google-gtx") if has_html_key else ("google-gtx",)
+        if fallback and has_html_key:
+            return ("google-html", "google-gtx")
+        return (primary_google,)
     if raw in ("google-html", "google_html"):
+        if fallback:
+            return ("google-html", "edge", "google-gtx") if has_html_key else ("google-gtx", "edge")
         return ("google-html",) if has_html_key else ("google-gtx",)
-        return ("google-html", "edge", "google-gtx")
     if raw in ("google-gtx", "google_gtx", "gtx"):
-        return ("google-gtx", "google-html", "edge")
+        if fallback:
+            return ("google-gtx", "google-html", "edge") if has_html_key else ("google-gtx", "edge")
+        return ("google-gtx",)
     if raw in ("edge", "microsoft", "bing"):
-        return ("edge", "google-html", "google-gtx")
-    return ("google-html", "edge", "google-gtx")
+        if fallback:
+            return ("edge", "google-html", "google-gtx") if has_html_key else ("edge", "google-gtx")
+        return ("edge",)
+    return (primary_google,)
 
 
 # ── Keep-Alive HTTPS Connection Pool ──────────────────────────────────────────────────────────
@@ -516,12 +553,12 @@ def seed_translation_cache(
     original: str,
     translated: str,
     *,
-    engine: str = "google/edge",
+    engine: str = "google",
     target_lang: str = "zh-CN",
     bilingual: bool = False,
 ) -> None:
     """Seed the LRU cache with a completed streamed segment so persistence hits in 0 ms."""
-    core_orig = str(original or "").strip()
+    core_orig = redact_secrets(str(original or "").strip())
     core_trans = str(translated or "").strip()
     if not core_orig or not core_trans or core_orig == core_trans:
         return
@@ -533,11 +570,11 @@ def seed_translation_cache(
 def lookup_cached_translation(
     text: str,
     *,
-    engine: str = "google/edge",
+    engine: str = "google",
     target_lang: str = "zh-CN",
     bilingual: bool = False,
 ) -> Optional[str]:
-    core = str(text or "").strip()
+    core = redact_secrets(str(text or "").strip())
     if not core:
         return text
     lang = map_target_lang(target_lang)["lang"]
@@ -592,17 +629,18 @@ def _run_batch_transport(
 ) -> Optional[list[str]]:
     if not masked_list:
         return []
+    safe_list = [redact_secrets(item) for item in masked_list]
     for transport in _ordered_transports(chain):
         fn = _BATCH_FNS.get(transport)
         if fn is None:
             continue
         try:
-            res = fn(masked_list, lang, timeout_s)
-            if isinstance(res, list) and len(res) == len(masked_list):
+            res = fn(safe_list, lang, timeout_s)
+            if isinstance(res, list) and len(res) == len(safe_list):
                 _mark_sticky(chain, transport)
                 return res
         except Exception as exc:
-            logger.debug("thought-translate: %s batch(%d) failed: %s", transport, len(masked_list), exc)
+            logger.debug("thought-translate: %s batch(%d) failed: %s", transport, len(safe_list), exc)
             continue
     return None
 
@@ -610,16 +648,17 @@ def _run_batch_transport(
 def translate_batch(
     texts: list[str],
     *,
-    engine: str = "google/edge",
+    engine: str = "google",
     target_lang: str = "zh-CN",
     bilingual: bool = False,
     timeout_s: float = _DEFAULT_TIMEOUT_S,
+    allow_fallback: bool | None = None,
 ) -> list[str]:
     """Translate a list of texts using cache hits first and batched Keep-Alive POSTs for misses."""
     if not texts:
         return []
     lang = map_target_lang(target_lang)["lang"]
-    chain = resolve_transport_chain(engine)
+    chain = resolve_transport_chain(engine, allow_fallback=allow_fallback)
     results: list[Optional[str]] = [None] * len(texts)
     # Pending items: (orig_index, lead, core, trail, ckey, masked_parts, tokens)
     pending: list[tuple[int, str, str, str, str, list[str], list[tuple[int, str]]]] = []
@@ -633,7 +672,7 @@ def translate_batch(
         trail_len = len(raw) - len(raw.rstrip())
         lead = raw[:lead_len]
         trail = raw[len(raw) - trail_len:] if trail_len > 0 else ""
-        core = raw[lead_len: len(raw) - trail_len if trail_len > 0 else len(raw)]
+        core = redact_secrets(raw[lead_len: len(raw) - trail_len if trail_len > 0 else len(raw)])
         ckey = _cache_key(lang, chain, bilingual, core)
         cached = _cache_get(ckey)
         if cached is not None:
@@ -704,10 +743,11 @@ def translate_batch(
 def translate_text(
     text: str,
     *,
-    engine: str = "google/edge",
+    engine: str = "google",
     target_lang: str = "zh-CN",
     bilingual: bool = False,
     timeout_s: float = _DEFAULT_TIMEOUT_S,
+    allow_fallback: bool | None = None,
 ) -> str:
     raw = str(text or "")
     if not raw.strip() or should_skip_translation(raw, target_lang):
@@ -718,6 +758,7 @@ def translate_text(
         target_lang=target_lang,
         bilingual=bilingual,
         timeout_s=timeout_s,
+        allow_fallback=allow_fallback,
     )[0]
 
 
@@ -766,7 +807,7 @@ def load_settings() -> dict[str, Any]:
     engine = str(
         os.environ.get("HERMES_AGY_THOUGHT_TRANSLATE_ENGINE")
         or entry.get("thought_translate_engine")
-        or "google/edge"
+        or "google"
     ).strip()
     target = str(
         os.environ.get("HERMES_AGY_THOUGHT_TRANSLATE_TARGET")
@@ -779,11 +820,18 @@ def load_settings() -> dict[str, Any]:
         else entry.get("thought_translate_bilingual"),
         default=False,
     )
+    fallback = _parse_bool(
+        os.environ.get("HERMES_AGY_THOUGHT_TRANSLATE_FALLBACK")
+        if os.environ.get("HERMES_AGY_THOUGHT_TRANSLATE_FALLBACK") is not None
+        else entry.get("thought_translate_fallback"),
+        default=False,
+    )
     res = {
         "enabled": enabled,
-        "engine": engine or "google/edge",
+        "engine": engine or "google",
         "target_lang": target or "zh-CN",
         "bilingual": bilingual,
+        "fallback": fallback,
     }
     _SETTINGS_CACHE = (now, res)
     return res
@@ -804,8 +852,13 @@ def _has_open_code_span(buf: str) -> bool:
 
 
 def _find_stream_split(buf: str, *, first_chunk: bool = False) -> int:
-    if not buf or _has_open_code_span(buf):
+    if not buf:
         return 0
+    if _has_open_code_span(buf):
+        if len(buf) < _MAX_OPEN_CODE_BUF_CHARS:
+            return 0
+        cut = buf.rfind("\n", _MAX_OPEN_CODE_BUF_CHARS // 2, _MAX_OPEN_CODE_BUF_CHARS)
+        return (cut + 1) if cut > 0 else _MAX_OPEN_CODE_BUF_CHARS
     # 1. Paragraph break: always flush immediately.
     para_idx = buf.find("\n\n")
     if para_idx > 0:
@@ -850,7 +903,7 @@ class StreamingThoughtTranslator:
         self,
         emit_fn: Callable[[str], None],
         *,
-        engine: str = "google/edge",
+        engine: str = "google",
         target_lang: str = "zh-CN",
         bilingual: bool = False,
         cancelled: Optional[Callable[[], bool]] = None,
@@ -998,9 +1051,10 @@ class StreamingThoughtTranslator:
         for seq, piece in jobs:
             self._submit_chunk(seq, piece)
 
-    def flush(self, *, wait: bool = True, timeout: float = _DEFAULT_FLUSH_TIMEOUT_S) -> None:
+    def flush(self, *, wait: bool = True, timeout: float = _DEFAULT_FLUSH_TIMEOUT_S, cancel: bool = False) -> None:
         caller_ctx = contextvars.copy_context()
         tail_job: Optional[tuple[int, str]] = None
+        abort_wait = bool(cancel or self._is_cancelled())
         with self._cond:
             self._ctx = caller_ctx
             if self._buf:
@@ -1010,23 +1064,25 @@ class StreamingThoughtTranslator:
                 self._next_seq += 1
                 self._chunks_in_segment += 1
                 self._inflight_orig[seq] = piece
-                tail_job = (seq, piece)
+                if not abort_wait and wait:
+                    tail_job = (seq, piece)
             target_seq = self._next_seq
         if tail_job is not None:
             self._submit_chunk(tail_job[0], tail_job[1])
-        if not wait:
+        if not wait and not abort_wait:
             return
 
-        deadline = time.monotonic() + max(0.15, float(timeout))
+        deadline = time.monotonic() + (0.0 if abort_wait else max(0.15, float(timeout)))
         fallback_emits: list[str] = []
         with self._cond:
-            while self._next_emit < target_seq:
-                if self._is_cancelled():
-                    break
-                rem = deadline - time.monotonic()
-                if rem <= 0:
-                    break
-                self._cond.wait(min(0.1, rem))
+            if not abort_wait:
+                while self._next_emit < target_seq:
+                    if self._is_cancelled():
+                        break
+                    rem = deadline - time.monotonic()
+                    if rem <= 0:
+                        break
+                    self._cond.wait(min(0.1, rem))
             # Fail-open for any remaining timed-out/cancelled seqs so ordering stays strict
             # and nothing is dropped or emitted late into the next tool/text phase.
             while self._next_emit < target_seq:
@@ -1053,10 +1109,11 @@ class StreamingThoughtTranslator:
             except Exception:
                 logger.debug("thought-translate: flush emit failed", exc_info=True)
 
-    def close(self) -> None:
-        self.flush(wait=True, timeout=_DEFAULT_FLUSH_TIMEOUT_S)
+    def close(self, *, cancel: bool = False) -> None:
+        abort = bool(cancel or self._is_cancelled())
         with self._cond:
             self._closed = True
+        self.flush(wait=not abort, timeout=0.0 if abort else _DEFAULT_FLUSH_TIMEOUT_S, cancel=abort)
 
 
 __all__ = [

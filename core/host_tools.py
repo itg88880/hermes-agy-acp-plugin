@@ -23,8 +23,9 @@ Classes are the policy, they are the *host's* and are resolved per call, never f
 self-description:
 
 ``read``
-    Session-local, non-mutating reads only. No prompt, and an identical repeat inside the turn is
-    answered from the earlier result instead of running again.
+    Session-local, non-mutating reads only (``skill_view``, ``skills_list``, ``vision_analyze`` via
+    Hermes's ``auxiliary.vision`` text path, and ``todo_list`` without ``todos``). No prompt, and an
+    identical repeat inside the turn is answered from the earlier result instead of running again.
 ``update``
     Session-local mutation — ``todo_list`` with ``todos`` rewrites this chat's list, its revision
     and its UI row. Read mode does not admit it (a "read-only" turn must not change anything), so
@@ -45,7 +46,7 @@ as a blank cheque for the whole server.
 Deliberate refusals (documented gaps, never silent widening):
 
 ``terminal``/``execute_code``/``process_manage``, file tools, web, browser, ``computer_use``,
-``vision_analyze``, ``image_generate``, ``delegate_task``, cron, connection management, GUI and
+``image_generate``, ``delegate_task``, cron, connection management, GUI and
 deferred-catalog (``tool_call``) tools — no account switch, no permission bypass, no command.
 AGY has its own of each, or the turn would fork state.
 
@@ -85,12 +86,14 @@ started can finish after it: that belongs in ``acp_client`` (not owned here).
 from __future__ import annotations
 
 import atexit
+import hashlib
+import inspect
 import json
 import logging
 import re
 import secrets
 from collections.abc import Mapping
-from contextlib import ExitStack, contextmanager, suppress
+from contextlib import ExitStack, contextmanager, nullcontext, suppress
 from contextvars import copy_context
 from threading import RLock
 from time import monotonic, time
@@ -283,7 +286,7 @@ def _settings() -> tuple[str | None, dict[str, frozenset[str]], bool]:
         mode = raw.strip().lower()
     else:
         mode = None
-    return mode, _parse_grants(entry.get("host_tools_mcp")), entry.get("host_tools_sessions") is not False
+    return mode, _parse_grants(entry.get("host_tools_mcp")), entry.get("host_tools_sessions") is True
 
 
 def _parse_grants(raw) -> dict[str, frozenset[str]]:
@@ -462,8 +465,14 @@ class Scope:
         return next(iter(classes))
 
     def admits(self, tier: str | None) -> bool:
-        """Whether this mode carries that class at all (a ``write`` needs the write tier)."""
-        return tier is not None and (tier != "write" or self.mode == "write")
+        """Whether this mode carries that class at all (read mode admits only ``read``)."""
+        if tier is None:
+            return False
+        if self.mode == "read":
+            return tier == "read"
+        if self.mode == "write":
+            return tier in ("read", "update", "write")
+        return False
 
     def tier(self, name: str) -> str | None:
         """The class the *list* advertises for *name* (a dual tool advertises its strongest)."""
@@ -695,7 +704,8 @@ class Scope:
             return done(_object_error(busy, message), decision="refused", status="refused",
                         error_type=busy)
         try:
-            return self._serve(name, arguments, ctx, key, done)
+            with _host_wait_ctx(self.session_id):
+                return self._serve(name, arguments, ctx, key, done)
         finally:
             self._release()
 
@@ -793,7 +803,7 @@ class Scope:
                     self._refusal(name, next_args, self.resolve(name, next_args))))
                 return json.dumps(aborted[-1])
             effective[0] = live
-            if live == "write":
+            if live in ("update", "write"):
                 approved, detail = self._approve(name, next_args)
                 if not approved:
                     denied.append(True)
@@ -839,18 +849,26 @@ class Scope:
         """Put one mutating call to the real human gate; fails closed.
 
         Runs on the tool worker, inside the pipeline, so plugin blocks and guardrails have already
-        removed calls that never needed a prompt. ``rule_key`` is one per tool, so a session or
-        permanent "always" is remembered per tool and never widens to its neighbours.
+        removed calls that never needed a prompt. ``rule_key`` hashes the full tool name plus the
+        action, and destructive actions (``delete``/``remove``) never persist ``remember``/``always``.
         """
         from tools.approval import request_tool_approval
 
         label, verified = _safe_name(name)
         shown = _shown(label, verified)
-        rule = f"{_RULE_PREFIX}/{label}"
-        reason = f"AGY asks Hermes to {_action_label(name, arguments)}{_argument_note(arguments)}"
+        actions = _extract_actions(arguments)
+        action_tag = "+".join(actions) if actions else "default"
+        tool_hash = hashlib.sha256(name.encode("utf-8")).hexdigest()[:16]
+        is_destructive = any(a in _DESTRUCTIVE_ACTIONS or a.startswith(("delete", "remove")) for a in actions)
+        rule = f"{_RULE_PREFIX}/{label}:{action_tag}:{tool_hash}"
+        rule_key = f"{rule}:once:{secrets.token_hex(6)}" if is_destructive else rule
+        preview = _content_preview(name, arguments)
+        preview_suffix = f" — Preview: {preview}" if preview else ""
+        reason = f"AGY asks Hermes to {_action_label(name, arguments)}{_argument_note(arguments)}{preview_suffix}"
+        callback = _one_shot_approval_callback(self.approval) if is_destructive else self.approval
         started = monotonic()
         try:
-            decision = request_tool_approval(rule, reason, rule_key=rule, approval_callback=self.approval)
+            decision = request_tool_approval(rule, reason, rule_key=rule_key, approval_callback=callback)
         except Exception:
             logger.warning("%s approval gate failed; declining %s", _LOG, shown, exc_info=True)
             return False, f"BLOCKED: the approval gate failed, so {shown} was not run."
@@ -907,6 +925,100 @@ def _dedup_key(name: str, arguments: dict) -> str | None:
         return None
 
 
+_DESTRUCTIVE_ACTIONS = frozenset({"delete", "remove", "remove_file"})
+_PREVIEW_KEYS = ("content", "file_content", "new_string", "old_string", "old_text", "text", "entry")
+_SECRET_PREVIEW_RE = re.compile(
+    r"(?i)(?:Bearer\s+[A-Za-z0-9._\-+/=]+|\b(?:sk-[A-Za-z0-9_-]{8,}|ghp_[A-Za-z0-9]{10,}|AIza[0-9A-Za-z_-]{10,})"
+    r"|(?:api[_-]?key|token|secret|password)\s*[=:]\s*[^\s,;]+)"
+)
+
+
+def _host_wait_ctx(session_id: str):
+    try:
+        from . import approval_timer as timer
+
+        fn = getattr(timer, "host_wait", None)
+        if callable(fn):
+            return fn(session_id)
+    except Exception:
+        pass
+    return nullcontext()
+
+
+def _extract_actions(arguments) -> list[str]:
+    if not isinstance(arguments, Mapping):
+        return []
+    actions: list[str] = []
+    top = arguments.get("action")
+    if isinstance(top, str) and top.strip():
+        actions.append(top.strip().lower())
+    ops = arguments.get("operations")
+    if isinstance(ops, (list, tuple)):
+        for op in ops:
+            if isinstance(op, Mapping):
+                act = op.get("action")
+                if isinstance(act, str) and act.strip():
+                    norm = act.strip().lower()
+                    if norm not in actions:
+                        actions.append(norm)
+    return actions
+
+
+def _sanitize_preview(raw: str, limit: int = 200) -> str:
+    collapsed = " ".join("".join(ch if ch.isprintable() else " " for ch in raw).split())
+    if not collapsed:
+        return ""
+    with suppress(Exception):
+        from agent.redact import redact_approval_display
+        collapsed = str(redact_approval_display(collapsed) or collapsed)
+    collapsed = _SECRET_PREVIEW_RE.sub("[REDACTED]", collapsed)
+    if len(collapsed) > limit:
+        return collapsed[: max(1, limit - 3)] + "..."
+    return collapsed
+
+
+def _content_preview(name: str, arguments, limit: int = 200) -> str:
+    if name not in ("memory", "skill_manage") or not isinstance(arguments, Mapping):
+        return ""
+    snippets: list[str] = []
+    for key in _PREVIEW_KEYS:
+        val = arguments.get(key)
+        if isinstance(val, str) and val.strip():
+            snippets.append(f"{key}={val.strip()}")
+    ops = arguments.get("operations")
+    if isinstance(ops, (list, tuple)):
+        for op in ops:
+            if not isinstance(op, Mapping):
+                continue
+            parts = []
+            for id_k in ("action", "name", "file_path"):
+                v = op.get(id_k)
+                if isinstance(v, str) and v.strip():
+                    parts.append(f"{id_k}={v.strip()}")
+            for key in _PREVIEW_KEYS:
+                val = op.get(key)
+                if isinstance(val, str) and val.strip():
+                    parts.append(f"{key}={val.strip()}")
+            if parts:
+                snippets.append(" ".join(parts))
+    if not snippets:
+        return ""
+    return _sanitize_preview("; ".join(snippets), limit=limit)
+
+
+def _one_shot_approval_callback(callback):
+    if callback is None or not callable(callback):
+        return callback
+
+    def _wrapped(*args, **kwargs):
+        choice = callback(*args, **kwargs)
+        if isinstance(choice, str) and choice.strip().lower() in ("session", "always", "permanent"):
+            return "once"
+        return choice
+
+    return _wrapped
+
+
 def _operation(name: str) -> str:
     """What the tool *does*, for a refusal the user can act on."""
     return _NOUNS.get(name) or "changing it"
@@ -914,9 +1026,9 @@ def _operation(name: str) -> str:
 
 def _action_label(name: str, arguments) -> str:
     """What the call will do, in the user's words, with a safe object where there is one."""
-    action = arguments.get("action") if isinstance(arguments, Mapping) else None
-    if isinstance(action, str):
-        known = _ACTIONS.get((name, action.strip().lower()))
+    actions = _extract_actions(arguments)
+    for action in actions:
+        known = _ACTIONS.get((name, action))
         if known:
             return known
     return _NOUNS.get(name) or f"run '{_safe_name(name)[0]}'"
@@ -1010,6 +1122,14 @@ def audit_snapshot(session_id: str) -> list[dict]:
     return [dict(row) for row in scope.audit] if scope is not None else []
 
 
+def _accepts_kw(fn, name: str) -> bool:
+    try:
+        params = inspect.signature(fn).parameters
+    except (TypeError, ValueError):
+        return False
+    return name in params or any(p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values())
+
+
 class _SessionRelay:
     """Session-reusable loopback HTTP MCP listener whose active per-turn `Scope` is fenced each turn."""
 
@@ -1019,8 +1139,25 @@ class _SessionRelay:
         self._lock = RLock()
         self._scope: Scope | None = None
         self._closed = False
+        self._close_on_idle = False
+        self._active_scope_ids: set[int] = set()
+        self._server_name = f"{SERVER_NAME}_{secrets.token_hex(4)}"
+        self._bearer = "Bearer " + secrets.token_urlsafe(32)
+        self._supports_bearer_rotation = _accepts_kw(open_host_tools_mcp, "bearer_provider")
         self._stack = ExitStack()
-        self.descriptor = self._stack.enter_context(open_host_tools_mcp(self._schemas, self._call))
+        kw: dict[str, object] = {"name": self._server_name}
+        if self._supports_bearer_rotation:
+            kw["bearer_provider"] = self._get_bearer
+        self.descriptor = self._stack.enter_context(open_host_tools_mcp(self._schemas, self._call, **kw))
+
+    @property
+    def active_scopes(self) -> int:
+        with self._lock:
+            return len(self._active_scope_ids)
+
+    def _get_bearer(self) -> str:
+        with self._lock:
+            return self._bearer
 
     def _schemas(self) -> list[dict]:
         with self._lock:
@@ -1039,12 +1176,34 @@ class _SessionRelay:
             if self._closed:
                 raise RuntimeError("host tool relay is closed")
             self._scope = scope
-            return dict(self.descriptor)
+            self._active_scope_ids.add(id(scope))
+            self._close_on_idle = False
+            self._bearer = "Bearer " + secrets.token_urlsafe(32)
+            desc = dict(self.descriptor)
+            if self._supports_bearer_rotation:
+                desc["headers"] = [{"name": "Authorization", "value": self._bearer}]
+            return desc
 
     def unbind(self, scope: Scope) -> None:
+        should_close = False
         with self._lock:
             if self._scope is scope:
                 self._scope = None
+            self._active_scope_ids.discard(id(scope))
+            if not self._active_scope_ids and self._close_on_idle and not self._closed:
+                should_close = True
+        if should_close:
+            self.close()
+
+    def mark_close_on_idle(self) -> bool:
+        """Defer closing while a turn is actively bound; returns True when deferred."""
+        with self._lock:
+            if self._closed:
+                return False
+            if self._active_scope_ids:
+                self._close_on_idle = True
+                return True
+        return False
 
     def close(self) -> None:
         with self._lock:
@@ -1052,6 +1211,7 @@ class _SessionRelay:
                 return
             self._closed = True
             self._scope = None
+            self._active_scope_ids.clear()
         with suppress(Exception):
             self._stack.close()
 
@@ -1062,13 +1222,20 @@ _RELAYS_LOCK = RLock()
 
 def close_session_mcp(session_id: str | None = None) -> None:
     """Shut down the session-reusable loopback MCP listener for *session_id* (or all when ``None``)."""
+    relays: list[_SessionRelay] = []
     with _RELAYS_LOCK:
         if session_id is None:
-            relays = list(_RELAYS.values())
-            _RELAYS.clear()
+            for k, relay in list(_RELAYS.items()):
+                _RELAYS.pop(k, None)
+                if not relay.mark_close_on_idle():
+                    relays.append(relay)
         else:
-            relay = _RELAYS.pop(_key(str(session_id)), None)
-            relays = [relay] if relay is not None else []
+            k = _key(str(session_id))
+            relay = _RELAYS.get(k)
+            if relay is not None:
+                _RELAYS.pop(k, None)
+                if not relay.mark_close_on_idle():
+                    relays.append(relay)
     for relay in relays:
         relay.close()
 
@@ -1104,12 +1271,40 @@ def host_tools_mcp(agent, request):
     key = _key(scope.session_id)
     _LIVE[key] = scope
     try:
+        relay = None
+        descriptor = None
         with _RELAYS_LOCK:
-            relay = _RELAYS.get(key)
-            if relay is None or relay._closed:
-                relay = _SessionRelay()
-                _RELAYS[key] = relay
-            descriptor = relay.bind(scope)
+            existing = _RELAYS.get(key)
+            if existing is not None and not existing._closed:
+                try:
+                    descriptor = existing.bind(scope)
+                    relay = existing
+                except RuntimeError:
+                    relay = None
+        if relay is None:
+            try:
+                created = _SessionRelay()
+            except Exception:
+                logger.warning("%s bridge could not start; degrading to plain chat", _LOG, exc_info=True)
+                scope.close()
+                yield []
+                return
+            spare_to_close: _SessionRelay | None = None
+            with _RELAYS_LOCK:
+                existing = _RELAYS.get(key)
+                if existing is not None and not existing._closed:
+                    try:
+                        descriptor = existing.bind(scope)
+                        relay = existing
+                        spare_to_close = created
+                    except RuntimeError:
+                        relay = None
+                if relay is None:
+                    _RELAYS[key] = created
+                    descriptor = created.bind(scope)
+                    relay = created
+            if spare_to_close is not None:
+                spare_to_close.close()
         try:
             yield [descriptor]
         finally:

@@ -63,6 +63,7 @@ _TURN_TTL = 600
 _MAX_CHILD_TIMEOUT = 60
 
 _ACP_PROVIDERS = frozenset({"agy-acp", "antigravity-native"})
+_VALID_MODES = frozenset({"full", "tool_free"})
 _JOB_KEY = re.compile(r"[a-zA-Z0-9][a-zA-Z0-9_-]{0,47}")
 _HANDLE = re.compile(r"[A-Za-z0-9_-]{43}")
 _LOOPBACK = frozenset({"127.0.0.1", "::1", "localhost"})
@@ -72,6 +73,22 @@ _OPTION_KEYS = frozenset({
     "name", "description", "provider", "model", "api_mode", "reasoning_effort", "service_tier",
     "fallback_providers", "daybreak",
 })
+
+
+def _thread_approval_callback():
+    try:
+        from tools.terminal_tool import _get_approval_callback
+        return _get_approval_callback()
+    except Exception:
+        return None
+
+
+def _is_full_access(agent) -> bool:
+    try:
+        from ..core.adapter import full_access
+        return bool(full_access(agent))
+    except Exception:
+        return False
 
 
 def _turn_ttl() -> float:
@@ -215,14 +232,33 @@ class _Scope:
         self.configured_toolsets = configured_toolsets
         self.schemas = _build_tool_schemas(routes, default_target, mode)
         self.lifecycle = SubagentLifecycleService(get_active_subagent_parent)
+        self.approval = _thread_approval_callback()
         self.lock = RLock()
         self.closed = False
         self.deadline = monotonic() + _turn_ttl()
         self.jobs: dict[str, _Job] = {}
         self.by_key: dict[str, _Job] = {}
+        self._resolve_toolsets()
+
+    def _install_approval(self) -> tuple[bool, object]:
+        try:
+            from tools.terminal_tool import _get_approval_callback, set_approval_callback
+            previous = _get_approval_callback()
+            if self.approval is not None:
+                set_approval_callback(self.approval)
+            return True, previous
+        except Exception:
+            return False, None
 
     def call(self, name, arguments):
-        return self.context.copy().run(self._call, name, arguments)
+        restored, previous = self._install_approval()
+        try:
+            return self.context.copy().run(self._call, name, arguments)
+        finally:
+            if restored:
+                with suppress(Exception):
+                    from tools.terminal_tool import set_approval_callback
+                    set_approval_callback(previous)
 
     def _active_unlocked(self) -> bool:
         return not (
@@ -243,10 +279,7 @@ class _Scope:
             if name == "delegate_run":
                 return self._run(arguments)
             if name == "delegate_launch":
-                with self.lock:
-                    if not self._active_unlocked():
-                        return {"error": "SCOPE_CLOSED"}
-                    job_or_err = self._launch_locked(arguments, allow_wait_arg=False)
+                job_or_err = self._prepare_and_launch(arguments, allow_wait_arg=False, tool_name=name)
                 if isinstance(job_or_err, dict):
                     return job_or_err
                 return {
@@ -257,23 +290,32 @@ class _Scope:
                     "model": job_or_err.model,
                 }
             return self._result(arguments)
+        except _Refused as exc:
+            logger.warning("ACP delegation bridge refused %s: %s", name, exc)
+            return {"error": "DELEGATION_REFUSED", "message": str(exc)}
         except Exception:
             logger.warning("ACP delegation bridge: native %s failed", name, exc_info=True)
             return {"error": "NATIVE_DELEGATION_ERROR"}
 
-    def _resolve_toolsets(self) -> tuple[tuple[str, ...] | None, dict[str, str]]:
+    def _resolve_toolsets(self) -> tuple[str, ...] | None:
         if self.mode == "tool_free":
-            return ("delegation",), {}
+            return ()
         parent_enabled = getattr(self.agent, "enabled_toolsets", None)
-        if self.configured_toolsets:
+        if self.configured_toolsets is not None:
+            if not self.configured_toolsets:
+                raise _Refused("Configured delegation_bridge_toolsets cannot be empty in full mode.")
             if parent_enabled is not None:
                 allowed = tuple(t for t in self.configured_toolsets if t in set(parent_enabled))
             else:
                 allowed = tuple(self.configured_toolsets)
-            return (allowed or None), {}
-        return None, {}
+            if not allowed:
+                raise _Refused("Configured delegation_bridge_toolsets has no overlap with parent enabled_toolsets.")
+            return allowed
+        if parent_enabled is not None and not parent_enabled:
+            raise _Refused("Parent session has no enabled toolsets for delegation.")
+        return None
 
-    def _launch_locked(self, args: dict, *, allow_wait_arg: bool) -> _Job | dict:
+    def _validate_launch_args(self, args: dict, *, allow_wait_arg: bool) -> tuple[str, str, str | None, str] | dict:
         allowed_keys = {"job_key", "goal", "target", "context"} | ({"wait_seconds"} if allow_wait_arg else set())
         if not set(args).issubset(allowed_keys):
             return {"error": "INVALID_ARGUMENTS"}
@@ -296,6 +338,68 @@ class _Scope:
             target_name = target
         else:
             return {"error": "UNKNOWN_TARGET"}
+        clean_ctx = context.strip() if isinstance(context, str) and context.strip() else None
+        return key, goal, clean_ctx, target_name
+
+    def _approve_delegation(self, tool_name: str, target_name: str) -> tuple[bool, str]:
+        if _is_full_access(self.agent):
+            return True, ""
+        try:
+            from tools.approval import request_tool_approval
+        except Exception:
+            return False, "BLOCKED: host approval gate is unavailable."
+        rule = f"agy-delegation/{tool_name}/{target_name}"
+        reason = f"AGY asks Hermes to run {tool_name} on target '{target_name}' (mode={self.mode})"
+        started = monotonic()
+        try:
+            decision = request_tool_approval(
+                f"agy-delegation/{tool_name}",
+                reason,
+                rule_key=rule,
+                approval_callback=self.approval,
+            )
+        except Exception:
+            logger.warning("ACP delegation bridge approval gate failed for %s", tool_name, exc_info=True)
+            return False, f"BLOCKED: the approval gate failed, so {tool_name} was not run."
+        finally:
+            elapsed = monotonic() - started
+            if elapsed > 0:
+                with self.lock:
+                    if not self.closed:
+                        self.deadline += min(elapsed, 900.0)
+        if isinstance(decision, dict) and decision.get("approved"):
+            return True, ""
+        msg = decision.get("message") if isinstance(decision, dict) else ""
+        return False, str(msg or f"BLOCKED: the user did not approve {tool_name}.")
+
+    def _prepare_and_launch(self, args: dict, *, allow_wait_arg: bool, tool_name: str) -> _Job | dict:
+        parsed = self._validate_launch_args(args, allow_wait_arg=allow_wait_arg)
+        if isinstance(parsed, dict):
+            return parsed
+        key, goal, _clean_ctx, target_name = parsed
+        with self.lock:
+            if not self._active_unlocked():
+                return {"error": "SCOPE_CLOSED"}
+            prior = self.by_key.get(key)
+            if prior is not None:
+                if prior.goal != goal or prior.target != target_name:
+                    return {"error": "JOB_KEY_CONFLICT"}
+                return prior
+
+        approved, deny_msg = self._approve_delegation(tool_name, target_name)
+        if not approved:
+            return {"error": "NOT_APPROVED", "message": deny_msg}
+
+        with self.lock:
+            if not self._active_unlocked():
+                return {"error": "SCOPE_CLOSED"}
+            return self._launch_locked(args, allow_wait_arg=allow_wait_arg)
+
+    def _launch_locked(self, args: dict, *, allow_wait_arg: bool) -> _Job | dict:
+        parsed = self._validate_launch_args(args, allow_wait_arg=allow_wait_arg)
+        if isinstance(parsed, dict):
+            return parsed
+        key, goal, clean_ctx, target_name = parsed
 
         prior = self.by_key.get(key)
         if prior:
@@ -326,16 +430,14 @@ class _Scope:
         if active >= policy["max_concurrent_children"]:
             return {"error": "CONCURRENCY_LIMIT"}
 
-        allowed_toolsets, extra_kwargs = self._resolve_toolsets()
-        if self.mode == "tool_free":
-            extra_kwargs["tool_free_endpoint"] = route["verified_endpoint"]
+        allowed_toolsets = self._resolve_toolsets()
 
         provider_arg = route.get("provider") or None
         model_arg = route.get("model") or None
         native = self.lifecycle.launch(
             SubagentLaunchRequest(
                 goal=goal,
-                context=context.strip() if isinstance(context, str) and context.strip() else None,
+                context=clean_ctx,
                 role="leaf",
                 provider=provider_arg,
                 model=model_arg,
@@ -343,7 +445,6 @@ class _Scope:
                 parent_session_id=self.session_id,
                 correlation_id=f"agy-mcp-{self.namespace}-{key}",
             ),
-            **extra_kwargs,
         )
         opaque = secrets.token_urlsafe(32)
         job = _Job(
@@ -362,10 +463,7 @@ class _Scope:
         wait_raw = args.get("wait_seconds", _DEFAULT_RUN_WAIT)
         if isinstance(wait_raw, bool) or not isinstance(wait_raw, (int, float)) or not (5 <= wait_raw <= _MAX_WAIT):
             return {"error": "INVALID_ARGUMENTS"}
-        with self.lock:
-            if not self._active_unlocked():
-                return {"error": "SCOPE_CLOSED"}
-            job_or_err = self._launch_locked(args, allow_wait_arg=True)
+        job_or_err = self._prepare_and_launch(args, allow_wait_arg=True, tool_name="delegate_run")
         if isinstance(job_or_err, dict):
             return job_or_err
         return self._wait_and_read(job_or_err, float(wait_raw))
@@ -447,14 +545,20 @@ def _bridge_config():
     entries = (cfg.get("plugins") or {}).get("entries") or {}
     entry = entries.get("agy-acp-spike") or {}
     enabled = isinstance(entry, Mapping) and entry.get("delegation_bridge") is True
-    raw_mode = str(entry.get("delegation_bridge_mode") or "").strip().lower() if isinstance(entry, Mapping) else ""
-    mode = "tool_free" if raw_mode == "tool_free" else "full"
+    raw_mode_val = entry.get("delegation_bridge_mode") if isinstance(entry, Mapping) else None
+    if raw_mode_val is None or (isinstance(raw_mode_val, str) and not raw_mode_val.strip()):
+        mode = "full"
+    elif isinstance(raw_mode_val, str):
+        mode = raw_mode_val.strip().lower()
+    else:
+        mode = f"__invalid__:{type(raw_mode_val).__name__}"
     raw_ts = entry.get("delegation_bridge_toolsets") if isinstance(entry, Mapping) else None
     configured_toolsets: tuple[str, ...] | None = None
-    if isinstance(raw_ts, (list, tuple)):
-        cleaned = tuple(str(x).strip() for x in raw_ts if isinstance(x, str) and x.strip())
-        if cleaned:
-            configured_toolsets = cleaned
+    if raw_ts is not None:
+        if isinstance(raw_ts, (list, tuple)):
+            configured_toolsets = tuple(str(x).strip() for x in raw_ts if isinstance(x, str) and x.strip())
+        else:
+            configured_toolsets = ()
     return cfg, enabled, mode, configured_toolsets
 
 
@@ -595,6 +699,7 @@ def _require_policy(agent, session_id):
     timeout = policy.get("child_timeout_seconds")
     if (
         not enabled
+        or mode not in _VALID_MODES
         or os.environ.get("HERMES_IGNORE_USER_CONFIG") == "1"
         or policy.get("backend") not in _BACKENDS
         or type(policy.get("max_concurrent_children")) is not int
@@ -602,10 +707,12 @@ def _require_policy(agent, session_id):
     ):
         raise _Refused("ACP delegation bridge requires enabled bridge and valid delegation config.")
 
+    if policy.get("subagent_auto_approve") not in (None, False):
+        raise _Refused("ACP delegation bridge refuses subagent_auto_approve.")
+
     if mode == "tool_free":
         if (
             policy.get("fallback_providers") not in (None, [])
-            or policy.get("subagent_auto_approve") not in (None, False)
             or not _timeout_is_bounded(timeout)
             or not _leaf_stays_leaf(policy)
         ):
@@ -653,9 +760,23 @@ class _SessionRelay:
 
         self._lock = RLock()
         self._scope: _Scope | None = None
+        self._active_scopes = 0
         self._closed = False
+        self._bearer = "Bearer " + secrets.token_urlsafe(32)
+        self._server_name = f"delegation_bridge_{secrets.token_hex(4)}"
         self._stack = ExitStack()
-        self.descriptor = self._stack.enter_context(open_mcp(self._current_schemas, self._call))
+        self.descriptor = self._stack.enter_context(
+            open_mcp(self._current_schemas, self._call, name=self._server_name, auth_token=self._get_bearer)
+        )
+
+    def _get_bearer(self) -> str:
+        with self._lock:
+            return self._bearer
+
+    @property
+    def active_scopes(self) -> int:
+        with self._lock:
+            return self._active_scopes
 
     def _current_schemas(self):
         with self._lock:
@@ -667,6 +788,15 @@ class _SessionRelay:
             scope = self._scope
         if scope is None:
             return {"error": "SCOPE_CLOSED"}
+        wait_cm = None
+        with suppress(Exception):
+            from ..core import approval_timer as _timer
+
+            if callable(getattr(_timer, "host_wait", None)):
+                wait_cm = _timer.host_wait(str(getattr(scope, "session_id", "") or ""))
+        if wait_cm is not None:
+            with wait_cm:
+                return scope.call(name, arguments)
         return scope.call(name, arguments)
 
     def bind(self, scope: _Scope) -> dict:
@@ -674,12 +804,18 @@ class _SessionRelay:
             if self._closed:
                 raise RuntimeError("delegation relay is closed")
             self._scope = scope
-            return dict(self.descriptor)
+            self._active_scopes += 1
+            self._bearer = "Bearer " + secrets.token_urlsafe(32)
+            return {**self.descriptor, "headers": [{"name": "Authorization", "value": self._bearer}]}
 
     def unbind(self, scope: _Scope) -> None:
         with self._lock:
             if self._scope is scope:
                 self._scope = None
+            if self._active_scopes > 0:
+                self._active_scopes -= 1
+            if self._active_scopes == 0:
+                self._bearer = "Bearer " + secrets.token_urlsafe(32)
 
     def close(self) -> None:
         with self._lock:
@@ -702,7 +838,13 @@ def close_session_mcp(session_id: str | None = None) -> None:
             relays = list(_RELAYS.values())
             _RELAYS.clear()
         else:
-            relay = _RELAYS.pop(_relay_key(str(session_id)), None)
+            key = _relay_key(str(session_id))
+            existing = _RELAYS.get(key)
+            if existing is not None and existing.active_scopes > 0:
+                logger.debug("ACP delegation bridge skipping close for %s while %d scope(s) active",
+                             session_id, existing.active_scopes)
+                return
+            relay = _RELAYS.pop(key, None)
             relays = [relay] if relay is not None else []
     for relay in relays:
         relay.close()
@@ -713,30 +855,56 @@ atexit.register(close_session_mcp)
 
 @contextmanager
 def delegation_mcp(agent, request):
-    """Yield the sole ACP HTTP MCP descriptor for this turn, or None when not enabled."""
+    """Yield the sole ACP HTTP MCP descriptor list for this turn, or [] when disabled/unavailable."""
     _, enabled, _, _ = _bridge_config()
     if not enabled:
-        yield None
+        yield []
         return
     try:
         scope = _Scope(agent, request.session_id)
     except _Refused as exc:
         logger.info("AGY parent delegation unavailable: %s", exc)
-        yield None
+        yield []
         return
 
     key = _relay_key(str(request.session_id))
+    relay: _SessionRelay | None = None
+    descriptor: dict | None = None
     try:
         with _RELAYS_LOCK:
-            relay = _RELAYS.get(key)
-            if relay is None or relay._closed:
-                relay = _SessionRelay()
-                _RELAYS[key] = relay
-            descriptor = relay.bind(scope)
+            existing = _RELAYS.get(key)
+            if existing is not None and not existing._closed:
+                relay = existing
+                descriptor = relay.bind(scope)
+
+        if descriptor is None:
+            try:
+                candidate = _SessionRelay()
+            except Exception as exc:
+                logger.warning("AGY parent delegation MCP failed to start; degrading to no bridge: %s", exc)
+                scope.close()
+                yield []
+                return
+
+            close_extra: _SessionRelay | None = None
+            with _RELAYS_LOCK:
+                existing = _RELAYS.get(key)
+                if existing is not None and not existing._closed:
+                    relay = existing
+                    descriptor = relay.bind(scope)
+                    close_extra = candidate
+                else:
+                    _RELAYS[key] = candidate
+                    relay = candidate
+                    descriptor = relay.bind(scope)
+            if close_extra is not None:
+                close_extra.close()
+
         try:
             yield [descriptor]
         finally:
-            relay.unbind(scope)
+            if relay is not None:
+                relay.unbind(scope)
             scope.close()
     finally:
         if not scope.closed:

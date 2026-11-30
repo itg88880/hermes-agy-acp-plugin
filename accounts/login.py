@@ -192,6 +192,22 @@ def _read_path(path: Path, cap: int = READ_CAP) -> Optional[bytes]:
         os.close(fd)
 
 
+def _tail_fd(fd: int, cap: int = LOG_TAIL) -> Optional[bytes]:
+    """The last *cap* bytes of an owned regular file fd, read by pread (never the whole log)."""
+    info = os.fstat(fd)
+    if not _owned(info, False):
+        return None
+    offset, left, chunks = max(0, info.st_size - cap), min(cap, info.st_size), []
+    while left > 0:
+        block = os.pread(fd, min(left, 65536), offset)
+        if not block:
+            break
+        chunks.append(block)
+        offset += len(block)
+        left -= len(block)
+    return b''.join(chunks)
+
+
 def _tail_path(path: Path, cap: int = LOG_TAIL) -> Optional[bytes]:
     """The last *cap* bytes of an owned regular file, read by pread (never the whole log)."""
     try:
@@ -199,18 +215,7 @@ def _tail_path(path: Path, cap: int = LOG_TAIL) -> Optional[bytes]:
     except OSError:
         return None
     try:
-        info = os.fstat(fd)
-        if not _owned(info, False):
-            return None
-        offset, left, chunks = max(0, info.st_size - cap), min(cap, info.st_size), []
-        while left > 0:
-            block = os.pread(fd, min(left, 65536), offset)
-            if not block:
-                break
-            chunks.append(block)
-            offset += len(block)
-            left -= len(block)
-        return b''.join(chunks)
+        return _tail_fd(fd, cap)
     finally:
         os.close(fd)
 
@@ -461,8 +466,8 @@ def _start_locked(store: Any, at: _At, directory: Path, attempt_id: str, label: 
     """Materialise one attempt: home, job, trusted command, then the Terminal window."""
     try:
         home = Path(store.account_home(attempt_id, allow_unregistered=True))
-    except Exception as exc:
-        raise Unsupported(f'account home failed: {exc}') from None
+    except Exception:
+        raise Unsupported('account home unavailable') from None
     now = _now()
     deadline = now + TTL
     nonce = secrets.token_hex(8)
@@ -524,27 +529,42 @@ def _log_dirs(home: Path) -> list[Path]:
 
 def _log_identity(home: Path) -> Optional[str]:
     """Last fixed sign-in line of the newest native log; bounded names, bytes and lines."""
-    newest, newest_at = None, -1.0
+    newest_raw: Optional[bytes] = None
+    newest_at = -1.0
+    o_dir = getattr(os, 'O_DIRECTORY', 0)
+    o_nofollow = getattr(os, 'O_NOFOLLOW', _NOFOLLOW)
     for log_dir in _log_dirs(home):
         try:
-            names = sorted(name for name in os.listdir(log_dir) if name.endswith('.log'))[:20]
+            dir_fd = os.open(log_dir, os.O_RDONLY | o_nofollow | o_dir)
         except OSError:
             continue
-        for name in names:
-            path = log_dir / name
-            try:
-                info = path.stat()  # the tail read enforces regular + owner
-            except OSError:
+        try:
+            if not _owned(os.fstat(dir_fd), True):
                 continue
-            if info.st_mtime > newest_at:
-                newest, newest_at = path, info.st_mtime
-    if newest is None:
-        return None
-    raw = _tail_path(newest)
-    if raw is None:
+            names = sorted(name for name in os.listdir(dir_fd) if name.endswith('.log'))[:20]
+            for name in names:
+                try:
+                    fd = os.open(name, os.O_RDONLY | o_nofollow | os.O_NONBLOCK, dir_fd=dir_fd)
+                except OSError:
+                    continue
+                try:
+                    info = os.fstat(fd)
+                    if not _owned(info, False):
+                        continue
+                    if info.st_mtime > newest_at:
+                        raw = _tail_fd(fd)
+                        if raw is not None:
+                            newest_raw, newest_at = raw, info.st_mtime
+                finally:
+                    os.close(fd)
+        except OSError:
+            continue
+        finally:
+            os.close(dir_fd)
+    if newest_raw is None:
         return None
     found = None
-    for line in raw.decode('utf-8', 'replace').splitlines()[-LOG_LINES:]:
+    for line in newest_raw.decode('utf-8', 'replace').splitlines()[-LOG_LINES:]:
         for pattern in (r'applyAuthResult: email=([^\s,]+)', r'authenticated successfully as (\S+)'):
             match = re.search(pattern, line)
             candidate = _valid_email(match.group(1)) if match else None

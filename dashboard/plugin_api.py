@@ -46,7 +46,9 @@ re-lists the new login's models on the next read, with no upstream call here.
 from __future__ import annotations
 
 from concurrent.futures import Future, TimeoutError as FutureTimeout
+import contextlib
 from contextvars import copy_context
+import fcntl
 import importlib
 import importlib.util
 import json
@@ -58,6 +60,7 @@ import sys
 import threading
 import time
 import types
+import urllib.parse
 
 from fastapi import APIRouter, Body, Depends, HTTPException, Request, Response
 from hermes_constants import get_hermes_home
@@ -82,7 +85,9 @@ _PKG = "_hermes_agy_acp_spike_runtime"
 #: isolated import can clear it. ``account_key`` is the account id or ``"system"``.
 _cache: dict = {}
 _state_lock = threading.Lock()
+_disk_cache_lock = threading.Lock()
 _versions: dict = {}
+_generations: dict = {}
 _inflight: dict = {}
 _slots = threading.BoundedSemaphore(MAX_PROBES)
 #: Max age (seconds) for serving a disk-cached quota snapshot as ``stale`` on cold boot
@@ -279,20 +284,164 @@ def _purpose_capabilities() -> dict:
         return dict(_NATIVE_CAPABILITIES)
 
 
-def _principal_grant(request: Request | None) -> dict:
-    """The verified local native grant on the request, or 401.
+def _parse_http_origin(value: str) -> tuple[str, str, int | None] | None:
+    """Parse an HTTP(S) Origin header strictly; returns ``(scheme, host, port)`` or None."""
+    if not isinstance(value, str) or not value:
+        return None
+    if value.strip().lower() == "null":
+        return None
+    if any(ord(c) <= 32 or ord(c) >= 127 or c in "\\,?#%" for c in value):
+        return None
+    try:
+        parsed = urllib.parse.urlsplit(value)
+    except ValueError:
+        return None
+    if (
+        parsed.scheme not in {"http", "https"}
+        or not parsed.hostname
+        or parsed.username is not None
+        or parsed.password is not None
+        or parsed.path
+        or parsed.query
+        or parsed.fragment
+        or parsed.netloc.endswith(":")
+    ):
+        return None
+    return parsed.scheme.lower(), parsed.hostname.lower(), parsed.port
 
-    ``request.state.native_http_principal`` is stamped by the dashboard's
-    ``authenticate_native_http`` seam after the socket peer, one-use ticket, served profile and
-    purpose→capability table have all been checked there. This is the second, local check: the
-    grant must be the SHAPE that seam emits — an object, a non-empty profile, a purpose the host
-    still knows, the capability that purpose implies, and a profile-level scope. Anything else is
-    refused before a handler touches a row, so a truthy-but-empty value is not authority.
 
-    Only the local profile is readable here: the host has no room/user granularity for plugin
-    HTTP, so a request that names any other profile is a 403 scope mismatch, not a hint.
-    """
-    if request is None:  # a direct unit call is trusted
+def _parse_host_authority(value: str) -> tuple[str, int | None] | None:
+    """Parse an HTTP Host / X-Forwarded-Host authority into ``(hostname, port)``."""
+    raw = (value or "").strip()
+    if not raw or "://" in raw or any(c in raw for c in '"\'<> \n\r\t/?#@'):
+        return None
+    if raw.startswith("["):
+        close = raw.find("]")
+        if close == -1:
+            return None
+        hostname = raw[1:close]
+        if ":" not in hostname:
+            return None
+        suffix = raw[close + 1:]
+        if suffix:
+            if not re.fullmatch(r":\d+", suffix):
+                return None
+            return hostname.lower(), int(suffix[1:])
+        return hostname.lower(), None
+    if raw.count(":") > 1:
+        return None
+    if ":" in raw:
+        hostname, port = raw.rsplit(":", 1)
+        if not hostname or not port.isdigit():
+            return None
+        return hostname.lower(), int(port)
+    return raw.lower(), None
+
+
+def _origin_matches_authority(
+    o_scheme: str,
+    o_host: str,
+    o_port: int | None,
+    authority: tuple[str, int | None],
+) -> bool:
+    h_host, h_port = authority
+    if o_host != h_host:
+        return False
+    o_eff_port = o_port if o_port is not None else (443 if o_scheme == "https" else 80)
+    if h_port is not None:
+        return o_eff_port == h_port
+    return o_port is None or o_port == (443 if o_scheme == "https" else 80)
+
+
+def _validate_web_origin(request: Request) -> None:
+    """Enforce same-origin / trusted-origin policy on authenticated Web / Conduit requests."""
+    headers = getattr(request, "headers", None)
+    if headers is None or "origin" not in headers:
+        return
+    origin_vals = headers.getlist("origin") if hasattr(headers, "getlist") else [headers["origin"]]
+    if len(origin_vals) != 1:
+        raise HTTPException(status_code=403, detail="Origin not allowed")
+    raw_origin = origin_vals[0]
+    parsed_origin = _parse_http_origin(raw_origin)
+    if parsed_origin is None:
+        raise HTTPException(status_code=403, detail="Origin not allowed")
+    o_scheme, o_host, o_port = parsed_origin
+    o_eff_port = o_port if o_port is not None else (443 if o_scheme == "https" else 80)
+
+    app_state = getattr(getattr(request, "app", None), "state", None)
+    if app_state is not None:
+        for entry in (getattr(app_state, "trusted_public_origins", None) or ()):
+            if isinstance(entry, tuple) and len(entry) == 3:
+                if (o_scheme, o_host, o_eff_port) == (str(entry[0]).lower(), str(entry[1]).lower(), entry[2]):
+                    return
+            elif isinstance(entry, str):
+                pe = _parse_http_origin(entry)
+                if pe is not None:
+                    pe_port = pe[2] if pe[2] is not None else (443 if pe[0] == "https" else 80)
+                    if (o_scheme, o_host, o_eff_port) == (pe[0], pe[1], pe_port):
+                        return
+        try:
+            from hermes_cli.web_server_boundary import is_trusted_local_origin
+
+            if is_trusted_local_origin(raw_origin, app_state):
+                return
+        except Exception:
+            pass
+
+    host_auth = _parse_host_authority(headers.get("host", ""))
+    if host_auth is not None and _origin_matches_authority(o_scheme, o_host, o_port, host_auth):
+        return
+
+    trusted_hosts = getattr(app_state, "trusted_public_hosts", None) if app_state is not None else None
+    xf_raw = (headers.get("x-forwarded-host", "") or "").split(",", 1)[0].strip()
+    xf_auth = _parse_host_authority(xf_raw) if xf_raw else None
+    if xf_auth is not None and _origin_matches_authority(o_scheme, o_host, o_port, xf_auth):
+        if trusted_hosts:
+            if xf_auth[0] in trusted_hosts:
+                return
+        elif getattr(app_state, "bound_host", None) is None:
+            return
+
+    if trusted_hosts and o_host in trusted_hosts:
+        return
+
+    # Hosted plugin IPC strips the outer Host header and replaces it with ``plugin-host``.
+    req_state = getattr(request, "state", None)
+    if (
+        getattr(req_state, "hosted_http_authenticated", None) is True
+        and host_auth is not None
+        and host_auth[0] == "plugin-host"
+    ):
+        try:
+            from hermes_cli.dashboard_auth.prefix import resolve_public_url
+            from hermes_cli.web_server_boundary import _LOOPBACK_HOST_VALUES, public_url_hosts
+
+            if o_host in _LOOPBACK_HOST_VALUES or o_host in public_url_hosts(resolve_public_url()):
+                return
+        except Exception:
+            if o_host in {"localhost", "127.0.0.1", "::1"}:
+                return
+
+    raise HTTPException(status_code=403, detail="Origin not allowed")
+
+
+def _validate_profile_selectors(request: Request, home: Path, payload: Any = None) -> None:
+    getlist = getattr(getattr(request, "query_params", None), "getlist", None)
+    selectors = list(getlist("profile")) if callable(getlist) else []
+    if isinstance(payload, dict) and "profile" in payload:
+        selectors.append(payload["profile"])
+    for value in selectors:
+        if not isinstance(value, str) or (
+            value.strip()
+            and value.strip().lower() != "current"
+            and not _selector_is_home(value, home)
+        ):
+            raise HTTPException(status_code=403, detail="profile_scope_mismatch")
+
+
+def _principal_grant(request: Request | None, *, expected_profile: Path | None = None) -> dict:
+    """The verified local native grant on the request, or 401/403."""
+    if request is None:
         return {}
     grant = getattr(getattr(request, "state", None), "native_http_principal", None)
     if not isinstance(grant, dict):
@@ -310,50 +459,73 @@ def _principal_grant(request: Request | None) -> dict:
     if capabilities is not None:
         if not isinstance(capabilities, (set, frozenset)):
             raise HTTPException(status_code=401, detail="Unauthorized")
-        # A declared set must BE the purpose's set: a wider or narrowed claim is not the host's.
         if frozenset(capabilities) != required:
             raise HTTPException(status_code=401, detail="Unauthorized")
     scope = grant.get("scope")
     if scope is not None and scope not in _SCOPE_KINDS:
         raise HTTPException(status_code=401, detail="Unauthorized")
+    target_home = expected_profile.resolve() if expected_profile is not None else Path(get_hermes_home()).resolve()
     try:
-        if Path(profile_id).resolve() != Path(get_hermes_home()).resolve():
+        if Path(profile_id).resolve() != target_home:
             raise HTTPException(status_code=403, detail="profile_scope_mismatch")
-    except OSError:  # pragma: no cover - unresolvable grant home
+    except OSError:
         raise HTTPException(status_code=403, detail="profile_scope_mismatch") from None
     return grant
 
 
-def require_principal(request: Request | None):
-    """Any verified local native grant for this profile (quota/roster/login routes)."""
-    return _principal_grant(request)
+def _authorize_request(
+    request: Request | None,
+    payload: Any = None,
+    *,
+    expected_profile: Path | None = None,
+    require_http_owner: bool = True,
+) -> dict:
+    """Unified auth guard for Electron native tickets AND authenticated Conduit/Dashboard Web sessions."""
+    if request is None:
+        return {}
+    home = expected_profile.resolve() if expected_profile is not None else Path(get_hermes_home()).resolve()
+    raw_native = getattr(getattr(request, "state", None), "native_http_principal", None)
+    if raw_native is not None:
+        headers = getattr(request, "headers", None)
+        if headers is not None and "origin" in headers:
+            raise HTTPException(status_code=401, detail="Unauthorized")
+        grant = _principal_grant(request, expected_profile=home)
+        if grant.get("purpose") != "native-http":
+            raise HTTPException(status_code=401, detail="Unauthorized")
+        if require_http_owner and "http:owner" not in (grant.get("capabilities") or frozenset()):
+            required = _purpose_capabilities().get(str(grant.get("purpose")))
+            if not required or "http:owner" not in required:
+                raise HTTPException(status_code=401, detail="Unauthorized")
+        if "instance_id" in grant:
+            instance_id = grant.get("instance_id")
+            if not isinstance(instance_id, str) or not instance_id.strip():
+                raise HTTPException(status_code=401, detail="Unauthorized")
+        if "subject" in grant:
+            if os.name != "posix" or grant.get("subject") != f"uid:{os.getuid()}":
+                raise HTTPException(status_code=403, detail="owner_identity_mismatch")
+        _validate_profile_selectors(request, home, payload=payload)
+        return grant
+
+    # Branch 2: Dashboard Web / Conduit authenticated session (fail closed if host guard is missing).
+    try:
+        from hermes_cli.plugin_host_http_auth import admitted_for_sensitive_route
+    except ImportError:
+        raise HTTPException(status_code=401, detail="Unauthorized") from None
+    if not admitted_for_sensitive_route(request):
+        raise HTTPException(status_code=401, detail="Unauthorized")
+    _validate_web_origin(request)
+    _validate_profile_selectors(request, home, payload=payload)
+    return {}
+
+
+def require_principal(request: Request | None, *, expected_profile: Path | None = None):
+    """Unified principal guard across Electron native tickets and Web/Conduit sessions."""
+    return _authorize_request(request, expected_profile=expected_profile)
 
 
 def require_session_principal(request: Request | None):
-    """The grant a SESSION-scoped read needs, or 401/403.
-
-    Beyond :func:`require_principal`, the ticket must carry the session permission the host
-    models for a plugin HTTP call (``http:owner``). This plugin cannot verify a room or user on
-    its own and never pretends to: a grant without that capability is an unsupported entry and
-    fails closed. A ``?profile=`` selector must also resolve to this very home, because the row
-    is read from the profile's own database.
-    """
-    grant = _principal_grant(request)
-    if not grant:
-        return grant
-    if "http:owner" not in (grant.get("capabilities") or frozenset()):
-        required = _purpose_capabilities().get(str(grant.get("purpose")))
-        if not required or "http:owner" not in required:
-            raise HTTPException(status_code=401, detail="Unauthorized")
-    params = getattr(getattr(request, "query_params", None), "getlist", None)
-    if params is not None:
-        home = Path(get_hermes_home()).resolve()
-        for value in params("profile"):
-            if not isinstance(value, str) or not value.strip() or value.strip().lower() == "current":
-                continue
-            if not _selector_is_home(value, home):
-                raise HTTPException(status_code=403, detail="profile_scope_mismatch")
-    return grant
+    """Session-scoped read guard (same unified auth + profile selector enforcement)."""
+    return _authorize_request(request, require_http_owner=True)
 
 
 def _selector_is_home(value: str, home: Path) -> bool:
@@ -378,31 +550,8 @@ def _profile() -> str:
 
 
 def _require_account_owner(request: Request | None, payload=None) -> None:
-    """Require an actual native owner grant before exposing any account identity."""
-    if request is None:
-        return
-    headers = getattr(request, 'headers', None)
-    if headers is not None and 'origin' in headers:
-        raise HTTPException(status_code=401, detail="Unauthorized")
-    grant = _principal_grant(request)
-    if grant.get('purpose') != 'native-http':
-        raise HTTPException(status_code=401, detail="Unauthorized")
-    if 'instance_id' in grant:
-        instance_id = grant.get('instance_id')
-        if not isinstance(instance_id, str) or not instance_id.strip():
-            raise HTTPException(status_code=401, detail="Unauthorized")
-    if 'subject' in grant:
-        if os.name != 'posix' or grant.get('subject') != f'uid:{os.getuid()}':
-            raise HTTPException(status_code=403, detail="owner_identity_mismatch")
-    home = Path(get_hermes_home()).resolve()
-    getlist = getattr(getattr(request, 'query_params', None), 'getlist', None)
-    selectors = list(getlist('profile')) if callable(getlist) else []
-    if isinstance(payload, dict) and 'profile' in payload:
-        selectors.append(payload['profile'])
-    for value in selectors:
-        if not isinstance(value, str) or (value.strip() and value.strip().lower() != 'current'
-                                         and not _selector_is_home(value, home)):
-            raise HTTPException(status_code=403, detail="profile_scope_mismatch")
+    """Require an authenticated owner principal (Electron native ticket or Conduit/Web session)."""
+    _authorize_request(request, payload=payload, require_http_owner=True)
 
 
 # --- cache -------------------------------------------------------------------
@@ -415,13 +564,34 @@ def _disk_cache_path(profile: str) -> Path:
     return Path(profile) / "cache" / "agy-quota-cache.json"
 
 
+@contextlib.contextmanager
+def _locked_disk_cache(profile: str, *, create: bool = True):
+    lock_path = _disk_cache_path(profile).with_name(".agy-quota-cache.lock")
+    with _disk_cache_lock:
+        if not create and not lock_path.parent.exists():
+            yield
+            return
+        lock_path.parent.mkdir(parents=True, exist_ok=True)
+        fd = os.open(lock_path, os.O_CREAT | os.O_RDWR, 0o600)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX)
+            try:
+                yield
+            finally:
+                with contextlib.suppress(OSError):
+                    fcntl.flock(fd, fcntl.LOCK_UN)
+        finally:
+            os.close(fd)
+
+
 def _read_disk_snapshot(profile: str, account_key: str) -> dict | None:
     """Best-effort read of the last good quota snapshot for cold-boot display."""
     path = _disk_cache_path(profile)
     try:
-        if not path.is_file():
-            return None
-        raw = json.loads(path.read_text(encoding="utf-8"))
+        with _locked_disk_cache(profile, create=False):
+            if not path.is_file():
+                return None
+            raw = json.loads(path.read_text(encoding="utf-8"))
         if not isinstance(raw, dict):
             return None
         entry = raw.get(account_key)
@@ -445,49 +615,73 @@ def _read_disk_snapshot(profile: str, account_key: str) -> dict | None:
         return None
 
 
-def _write_disk_snapshot(profile: str, account_key: str, data: dict) -> None:
+def _write_disk_snapshot(profile: str, account_key: str, data: dict, *, generation: int = 0) -> None:
     """Persist a successful quota reading under ``<profile>/cache/`` (never touches agy-accounts)."""
     if data.get("status") != "ok" or not data.get("groups"):
         return
     path = _disk_cache_path(profile)
     try:
-        path.parent.mkdir(parents=True, exist_ok=True)
-        existing: dict = {}
-        if path.is_file():
+        with _locked_disk_cache(profile, create=True):
+            existing: dict = {}
+            if path.is_file():
+                try:
+                    loaded = json.loads(path.read_text(encoding="utf-8"))
+                    if isinstance(loaded, dict):
+                        existing = loaded
+                except Exception:
+                    existing = {}
+            prev = existing.get(account_key)
+            checked_at = int(data.get("checked_at") or time.time())
+            if isinstance(prev, dict):
+                prev_checked = prev.get("checked_at")
+                prev_gen = prev.get("generation")
+                if isinstance(prev_checked, (int, float)) and int(prev_checked) > checked_at:
+                    return
+                if (
+                    isinstance(prev_checked, (int, float))
+                    and int(prev_checked) == checked_at
+                    and isinstance(prev_gen, int)
+                    and prev_gen > generation
+                ):
+                    return
+            record: dict = {
+                "groups": data["groups"],
+                "checked_at": checked_at,
+                "generation": generation,
+            }
+            if account_key == "system" and data.get("email"):
+                record["email"] = data.get("email")
+            existing[account_key] = record
+            tmp = path.with_name(f".{path.name}.{os.getpid()}.{threading.get_ident()}.tmp")
+            payload = json.dumps(existing, ensure_ascii=False)
+            fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
             try:
-                loaded = json.loads(path.read_text(encoding="utf-8"))
-                if isinstance(loaded, dict):
-                    existing = loaded
-            except Exception:
-                existing = {}
-        record = {
-            "groups": data["groups"],
-            "checked_at": int(data.get("checked_at") or time.time()),
-        }
-        if account_key == "system" and data.get("email"):
-            record["email"] = data.get("email")
-        existing[account_key] = record
-        tmp = path.with_name(f".{path.name}.{os.getpid()}.{threading.get_ident()}.tmp")
-        tmp.write_text(json.dumps(existing, ensure_ascii=False), encoding="utf-8")
-        try:
-            os.chmod(tmp, 0o600)
-        except OSError:
-            pass
-        os.replace(tmp, path)
+                with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                    fh.write(payload)
+                    fh.flush()
+                    os.fsync(fh.fileno())
+            except BaseException:
+                with contextlib.suppress(OSError):
+                    tmp.unlink()
+                raise
+            os.replace(tmp, path)
     except Exception:
         pass
 
 
-def _store_cache(key: tuple[str, str], data: dict) -> int:
+def _store_cache(key: tuple[str, str], data: dict, *, expected_generation: int | None = None) -> int:
     with _state_lock:
+        current_gen = _generations.get(key, 0)
+        if expected_generation is not None and current_gen != expected_generation:
+            return _versions.get(key, 0)
         version = _versions.get(key, 0) + 1
         _versions[key] = version
         _cache[key] = (_now() + TTL, version, data)
-    _write_disk_snapshot(key[0], key[1], data)
+    _write_disk_snapshot(key[0], key[1], data, generation=current_gen)
     return version
 
 
-def _probe(profile: str, account: str | None) -> dict:
+def _probe(profile: str, account: str | None, *, expected_generation: int | None = None) -> dict:
     """Read one route's quota and cache it, failures included. Never raises."""
     key = _key(profile, account)
     email = None
@@ -508,7 +702,7 @@ def _probe(profile: str, account: str | None) -> dict:
             if account is None:
                 data['email'] = None
     data['checked_at'] = int(time.time())
-    version = _store_cache(key, data)
+    version = _store_cache(key, data, expected_generation=expected_generation)
     return dict(data, version=version) if account is None else data
 
 
@@ -524,18 +718,21 @@ def _start_probe(profile: str, account: str | None) -> Future:
         if entry is not None and _now() < entry[0]:
             pending.set_result(dict(entry[2], version=entry[1]) if account is None else entry[2])
             return pending
+        probe_gen = _generations.get(key, 0)
         _inflight[key] = pending
 
     def run():
         try:
-            data = _probe(profile, account)
+            data = _probe(profile, account, expected_generation=probe_gen)
         except Exception as exc:
             with _state_lock:
-                _inflight.pop(key, None)
+                if _inflight.get(key) is pending:
+                    _inflight.pop(key, None)
             pending.set_exception(exc)
         else:
             with _state_lock:
-                _inflight.pop(key, None)
+                if _inflight.get(key) is pending:
+                    _inflight.pop(key, None)
             pending.set_result(data)
 
     threading.Thread(target=copy_context().run, args=(run,), daemon=True, name='agy-quota-probe').start()
@@ -755,6 +952,7 @@ def quota(request: Request = None):
         'root': str(store.root),
         'usage': usage_bundle['by_account'].get(aid) or _empty_account_usage(usage_bundle),
         'pricing': usage_bundle.get('pricing'),
+        'server_now_ms': int(time.time() * 1000),
     })
     return payload
 
@@ -871,6 +1069,7 @@ def accounts(request: Request = None):
         'pricing': usage_bundle.get('pricing'),
         'subagent_mode': subagent_mode,
         'account_tiers': account_tiers,
+        'server_now_ms': int(time.time() * 1000),
     }
 
 
@@ -974,6 +1173,7 @@ def session_account(request: Request = None, session_id: str = ''):
         'account_id': None,
         'label': None,
         'missing': False,
+        'server_now_ms': int(time.time() * 1000),
     }
     if not readable:
         return payload
@@ -1062,6 +1262,32 @@ def select(request: Request = None, payload: dict = Body(...)):
     store = get_store()
     if store.managed_only and account_id is None:
         raise HTTPException(status_code=400, detail="system route is unavailable in this managed-only profile")
+
+    handoff_result = None
+    raw_handoff_sid = payload.get('handoff_session_id')
+    hs = raw_handoff_sid.strip() if isinstance(raw_handoff_sid, str) and raw_handoff_sid.strip() else None
+    if hs is not None:
+        if not SESSION_ID_RE.fullmatch(hs):
+            raise HTTPException(status_code=400, detail="handoff_session_id must be a stored session id")
+        try:
+            current, current_revision = store.active()
+        except (store_mod.InsecureState, ValueError, OSError) as exc:
+            raise HTTPException(status_code=503, detail=str(exc)) from None
+        if (current, current_revision) != (account_id, expected) and current_revision != expected:
+            raise HTTPException(status_code=409, detail={
+                'error': 'stale_revision',
+                'active_id': current or (None if store.managed_only else 'system'),
+                'revision': current_revision})
+        if account_id is not None and store.label(account_id) is None:
+            raise HTTPException(status_code=404, detail="unknown account")
+        sh = _load("session_handoff", _PLUGIN_DIR)
+        try:
+            handoff_result = sh.handoff_session(_profile(), hs, account_id or 'system', store=store)
+        except sh.HandoffError as exc:
+            raise HTTPException(status_code=exc.status_code, detail=str(exc)) from None
+        except OSError as exc:
+            raise HTTPException(status_code=503, detail=str(exc)) from None
+
     try:
         revision = store.select(account_id, expected)
     except store_mod.UnknownAccount:
@@ -1077,21 +1303,8 @@ def select(request: Request = None, payload: dict = Body(...)):
     # Report the decision from this CAS, not a later window's selection.
     account = account_id
     changed = revision != expected
-    if changed:
+    if changed or (handoff_result and handoff_result.get('changed')):
         _invalidate_catalog()
-    handoff_result = None
-    raw_handoff_sid = payload.get('handoff_session_id')
-    if isinstance(raw_handoff_sid, str) and raw_handoff_sid.strip():
-        hs = raw_handoff_sid.strip()
-        if not SESSION_ID_RE.fullmatch(hs):
-            raise HTTPException(status_code=400, detail="handoff_session_id must be a stored session id")
-        sh = _load("session_handoff", _PLUGIN_DIR)
-        try:
-            handoff_result = sh.handoff_session(_profile(), hs, account or 'system', store=store)
-        except sh.HandoffError as exc:
-            raise HTTPException(status_code=exc.status_code, detail=str(exc)) from None
-        except OSError as exc:
-            raise HTTPException(status_code=503, detail=str(exc)) from None
     out = {
         'status': 'ok',
         'changed': changed,
@@ -1165,27 +1378,31 @@ def update_settings(request: Request = None, payload: dict = Body(default={})):
     return {'status': 'ok', 'subagent_mode': saved, 'account_tiers': tiers}
 
 
-@router.post('/accounts/refresh')
+@router.post('/accounts/refresh', dependencies=[Depends(_private_response)])
 def refresh(request: Request = None, payload: dict = Body(default={})):
     """Invalidate the cache of one account (or all of them) so the next read re-probes."""
     _require_account_owner(request, payload)
     account_id = (payload.get('account_id') or None) if isinstance(payload, dict) else None
     profile = _profile()
     with _state_lock:
-        for key in [k for k in _cache if k[0] == profile and (account_id is None or k[1] == account_id)]:
+        target_keys = [
+            k for k in set(_cache) | set(_inflight) | set(_generations)
+            if k[0] == profile and (account_id is None or k[1] == account_id)
+        ]
+        if account_id is not None:
+            ak = _key(profile, account_id)
+            if ak not in target_keys:
+                target_keys.append(ak)
+        for key in target_keys:
+            _generations[key] = _generations.get(key, 0) + 1
             _cache.pop(key, None)
+            _inflight.pop(key, None)
     try:
         mod = _load("account_usage", _PLUGIN_DIR)
-        threading.Thread(
-            target=mod.refresh_pricing,
-            args=(profile,),
-            kwargs={'include_fx': True},
-            daemon=True,
-            name='agy-pricing-refresh',
-        ).start()
+        mod._schedule_bg_refresh(profile)
     except Exception:
         pass
-    return {'status': 'ok', 'cleared': account_id or 'all'}
+    return {'status': 'ok', 'cleared': account_id or 'all', 'server_now_ms': int(time.time() * 1000)}
 
 
 def _install_login_routes() -> bool:

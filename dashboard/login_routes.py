@@ -58,50 +58,76 @@ def login_module():
     return module
 
 
-def _principal(request: Request) -> dict:
-    """The verified native grant, or raise 401/403 (plugin_api owns the rule)."""
+def _principal(request: Request, *, expected_profile: Path | None = None) -> dict:
+    """Verify either Electron native grant or Conduit/Dashboard Web session (fail-closed)."""
     if request is None:  # a direct unit call
         return {}
     try:
         from . import plugin_api  # the shared namespace package plugin_api loads us in
-    except ImportError:  # a standalone load (unit call): the same check, kept local
-        grant = getattr(request.state, 'native_http_principal', None)
-        if not isinstance(grant, dict) or not grant.get('profile_id'):
-            raise HTTPException(status_code=401, detail='Unauthorized') from None
-        return grant
-    grant = plugin_api.require_principal(request)
-    if grant is None:
+    except ImportError:
+        plugin_api = None
+    if plugin_api is not None:
+        return plugin_api.require_principal(request, expected_profile=expected_profile)
+
+    # Standalone load without plugin_api: mirror Branch 1 (native ticket) and Branch 2 (Web/Conduit), fail-closed.
+    raw_native = getattr(getattr(request, 'state', None), 'native_http_principal', None)
+    if raw_native is not None:
+        headers = getattr(request, 'headers', None)
+        if headers is not None and 'origin' in headers:
+            raise HTTPException(status_code=401, detail='Unauthorized')
+        if not isinstance(raw_native, dict) or not raw_native.get('profile_id'):
+            raise HTTPException(status_code=401, detail='Unauthorized')
+        if expected_profile is not None:
+            try:
+                if Path(str(raw_native['profile_id'])).resolve() != expected_profile.resolve():
+                    raise HTTPException(status_code=403, detail='profile_scope_mismatch')
+            except OSError:
+                raise HTTPException(status_code=403, detail='profile_scope_mismatch') from None
+        return raw_native
+
+    try:
+        from hermes_cli.plugin_host_http_auth import admitted_for_sensitive_route
+    except ImportError:
+        raise HTTPException(status_code=401, detail='Unauthorized') from None
+    if not admitted_for_sensitive_route(request):
         raise HTTPException(status_code=401, detail='Unauthorized')
-    return grant
+    headers = getattr(request, 'headers', None)
+    if headers is not None and 'origin' in headers:
+        raw_origin = headers.get('origin', '')
+        if not raw_origin or raw_origin.strip().lower() == 'null':
+            raise HTTPException(status_code=403, detail='Origin not allowed')
+    return {}
 
 
 def _guard(request: Request, store: Any) -> None:
-    """401 without a native grant, 403 for another profile, 401 again if the host refuses."""
-    grant = _principal(request)
-    try:
-        principal = Path(str(grant['profile_id'])).resolve()
-        profile = Path(str(getattr(store, 'profile', None) or store.root)).resolve()
-    except (OSError, KeyError, TypeError, ValueError):
-        raise HTTPException(status_code=401, detail='Unauthorized') from None
-    if principal != profile:
-        raise HTTPException(status_code=403, detail='profile_scope_mismatch')
-    try:
-        from hermes_cli.plugin_host_http_auth import admitted_for_sensitive_route
-    except ImportError:  # outside a gateway: the grant above is the whole gate
+    """Unified owner guard for both Electron native tickets and Web/Conduit sessions."""
+    if request is None:
         return
-    if not admitted_for_sensitive_route(request):
-        raise HTTPException(status_code=401, detail='Unauthorized')
+    try:
+        profile = Path(str(getattr(store, 'profile', None) or store.root)).resolve()
+    except (OSError, AttributeError, TypeError, ValueError):
+        raise HTTPException(status_code=401, detail='Unauthorized') from None
+    _principal(request, expected_profile=profile)
+
+
+def _safe_note(raw: str) -> str:
+    text = str(raw or '').strip()
+    if not text or '/' in text or '\\' in text or len(text) > 120:
+        return 'login_unavailable'
+    return text
 
 
 def _error(exc: Exception) -> JSONResponse:
+    if isinstance(exc, HTTPException):
+        raise exc
     if isinstance(exc, KeyError):
         return JSONResponse({'detail': 'unknown_attempt'}, status_code=404)
     login = login_module()
     if isinstance(exc, login.Unsupported):
-        return JSONResponse({'detail': 'unsupported', 'note': str(exc)}, status_code=503)
+        return JSONResponse({'detail': 'unsupported', 'note': _safe_note(str(exc))}, status_code=503)
     if isinstance(exc, login.BadRequest):
-        return JSONResponse({'detail': str(exc)}, status_code=400)
-    if isinstance(exc, (OSError, ValueError)):
+        return JSONResponse({'detail': _safe_note(str(exc))}, status_code=400)
+    if isinstance(exc, (OSError, ValueError, RuntimeError)):
         return JSONResponse({'detail': 'login_failed'}, status_code=500)
     raise exc
 

@@ -1,5 +1,5 @@
 name: agy-acp-spike
 kind: model-provider
-version: 0.3.0
+version: 0.4.0
 description: Zero-host-patch Antigravity CLI (agy acp) whole-turn provider for Hermes Agent with multi-account sandbox isolation, quota/cost/cache-heat UI, and ACP/Hermes dual subagent engine
 author: itg88880

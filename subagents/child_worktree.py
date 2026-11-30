@@ -1,6 +1,7 @@
 """Auto-approve a narrow set of operations on a host-issued task worktree, never on the parent's cwd."""
 from contextlib import contextmanager
 from contextvars import copy_context
+import json
 import os
 from pathlib import Path
 import re
@@ -12,6 +13,7 @@ from .delegation_transport import open_mcp
 WIRE_PREFIX = 'Run mcp_hermes_workspace_'
 TOOLS = {'workspace_list': 'read_file', 'workspace_read': 'read_file',
          'workspace_write': 'write_file', 'workspace_test': 'terminal'}
+_AUTO_APPROVE_TOOLS = frozenset({'workspace_list', 'workspace_read', 'workspace_write'})
 
 
 class WorkspaceGrantError(ValueError):
@@ -48,12 +50,39 @@ def allowed_tools(agent):
     return set(getattr(parent, 'valid_tool_names', ()) or ()) & set(getattr(agent, 'valid_tool_names', ()) or ())
 
 
+def _mcp_tool_args(call):
+    raw = call.get('rawInput')
+    if raw is None:
+        raw = call.get('args')
+    if raw is None:
+        raw = call.get('arguments')
+    if isinstance(raw, str):
+        try:
+            raw = json.loads(raw)
+        except ValueError:
+            return None
+    return raw if isinstance(raw, dict) else None
+
+
 def choose_once(params, names):
     call = params.get('toolCall')
-    if not isinstance(call, dict) or call.get('kind') != 'other':
+    if not isinstance(call, dict):
         return None
-    if not any(call.get('title') == WIRE_PREFIX + name
-               and call.get('name') == 'mcp_hermes_workspace_' + name for name in names if name in TOOLS):
+    eligible = {name for name in names if name in _AUTO_APPROVE_TOOLS}
+    if not eligible:
+        return None
+    legacy_match = (
+        call.get('kind') == 'other'
+        and any(call.get('title') == WIRE_PREFIX + name
+                and call.get('name') == 'mcp_hermes_workspace_' + name for name in eligible)
+    )
+    mcp_tool_match = False
+    if not legacy_match and call.get('name') == 'mcp_tool':
+        args = _mcp_tool_args(call)
+        if isinstance(args, dict) and args.get('serverName') == 'hermes_workspace':
+            tool_name = args.get('toolName') or args.get('ToolName') or args.get('name') or args.get('tool')
+            mcp_tool_match = isinstance(tool_name, str) and tool_name in eligible
+    if not (legacy_match or mcp_tool_match):
         return None
     return next((opt['optionId'] for opt in params.get('options', ()) if isinstance(opt, dict)
                  and opt.get('kind') == 'allow_once' and isinstance(opt.get('optionId'), str)), None)
@@ -73,7 +102,8 @@ def background_workspace(agent, settings):
         from .workspace_check import make_check
 
         check = make_check(root, settings['child_test_argv'], cancelled=lambda: finished.is_set() or agent._interrupt_requested)
-    with workspace_service(root, allow_read=True, allow_write='write_file' in capabilities, test_callback=check) as (schemas, handler):
+    with workspace_service(root, allow_read=True, allow_write='write_file' in capabilities,
+                           test_callback=check, repo_root=root.parent.parent) as (schemas, handler):
         if set(schemas) - TOOLS.keys():
             raise WorkspaceGrantError('Unexpected AGY workspace tool registered.')
         scope = copy_context()

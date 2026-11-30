@@ -51,7 +51,9 @@ _WORKSPACE_OPERATIONS = ('list', 'read', 'write', 'test')
 _WORKSPACE_TOOLS = frozenset(f'mcp_hermes_workspace_workspace_{name}' for name in _WORKSPACE_OPERATIONS)
 _WORKSPACE_URL = re.compile(r'http://127\.0\.0\.1:([1-9][0-9]{3,4})/mcp\Z')
 _ACP_ARGS = ('acp', f'--agent={_AGENT}', '--include-default-customizations=false',
-             '--disable-telemetry', '--sandbox')
+             '--disable-telemetry')
+_ALLOWED_PROMPT_META_KEYS = frozenset({'antigravity', 'hermes.agent/turnBoundSteering'})
+_CONFIG_ID_RE = re.compile(r'[A-Za-z0-9_.-]{1,64}\Z')
 _AGENT_CONFIG = f'''---
 name: {_AGENT}
 description: Plain text only
@@ -371,11 +373,30 @@ def _relay(api_key, allowed=frozenset(), catalog_checked=None):
             thread.join()
 
 
+def _valid_prompt_meta(meta):
+    if not isinstance(meta, dict) or not meta or not set(meta).issubset(_ALLOWED_PROMPT_META_KEYS):
+        return False
+    for key, val in meta.items():
+        if not isinstance(val, dict):
+            return False
+        if key == 'hermes.agent/turnBoundSteering':
+            if set(val) != {'promptRequestId'} or type(val.get('promptRequestId')) is not int:
+                return False
+    return True
+
+
+def _valid_resume_meta(meta):
+    return isinstance(meta, dict) and bool(meta) and set(meta).issubset({'antigravity'}) and all(
+        isinstance(v, dict) for v in meta.values()
+    )
+
+
 class _ChildConnection(Connection):
-    def __init__(self, cwd, workspace_server, catalog_checked):
+    def __init__(self, cwd, workspace_server, catalog_checked, *, expected_session_id=None):
         super().__init__(cwd)
         self._workspace = workspace_server
         self._catalog_checked = catalog_checked
+        self._expected_session_id = expected_session_id
         self._session_id = None
         self._tools = {}
         self._session_started = False
@@ -436,6 +457,12 @@ class _ChildConnection(Connection):
             reply = super().request(method, params, **kwargs)
             if method == 'session/new':
                 self._session_id = reply['sessionId']
+            elif method == 'session/resume':
+                req_sid = params.get('sessionId') if isinstance(params, dict) else None
+                resumed_sid = reply.get('sessionId', req_sid) if isinstance(reply, dict) else req_sid
+                if not isinstance(resumed_sid, str) or resumed_sid != req_sid:
+                    raise ValueError('The isolated ACP child resumed an unexpected session')
+                self._session_id = resumed_sid
             if (method == 'session/prompt' and self._catalog_checked is not None
                     and reply.get('stopReason') != 'cancelled' and not self._catalog_checked.is_set()):
                 raise ChildSetupError('AGY did not expose the four authorized workspace tools.')
@@ -451,20 +478,59 @@ class _ChildConnection(Connection):
 
     def send(self, obj):
         method, params = obj.get('method'), obj.get('params', {})
+        servers = [self._workspace] if self._workspace else []
         if method == 'session/new':
-            servers = [self._workspace] if self._workspace else []
             if self._session_started or params != {'cwd': self.cwd, 'mcpServers': servers}:
                 raise ValueError('Invalid workspace or MCP for isolated ACP child')
             self._session_started = True
+        elif method == 'session/resume':
+            if not isinstance(params, dict) or self._session_started:
+                raise ValueError('Invalid workspace or MCP for isolated ACP child')
+            extra_keys = set(params) - {'cwd', 'mcpServers', 'sessionId'}
+            if not {'cwd', 'mcpServers', 'sessionId'}.issubset(params) or (extra_keys and extra_keys != {'_meta'}):
+                raise ValueError('Invalid session/resume parameters for isolated ACP child')
+            if '_meta' in params and not _valid_resume_meta(params['_meta']):
+                raise ValueError('Invalid session/resume metadata for isolated ACP child')
+            if params.get('cwd') != self.cwd or params.get('mcpServers') != servers:
+                raise ValueError('Invalid workspace or MCP for isolated ACP child')
+            sid = params.get('sessionId')
+            if (not isinstance(sid, str) or not sid or len(sid) > 512
+                    or any(ch.isspace() for ch in sid)
+                    or (self._expected_session_id is not None and sid != self._expected_session_id)
+                    or (self._session_id is not None and sid != self._session_id)):
+                raise ValueError('Invalid sessionId for isolated ACP child resume')
+            self._session_started = True
+            self._session_id = sid
+        elif method == 'session/set_config_option':
+            if (not self._session_started or not isinstance(params, dict)
+                    or set(params) != {'sessionId', 'configId', 'value'}
+                    or params.get('sessionId') != self._session_id
+                    or not isinstance(params.get('configId'), str)
+                    or not _CONFIG_ID_RE.fullmatch(params['configId'])
+                    or not isinstance(params.get('value'), str)
+                    or not params['value']
+                    or len(params['value']) > 256):
+                raise ValueError('Invalid session/set_config_option for isolated ACP child')
         elif method == 'session/prompt':
+            if not isinstance(params, dict):
+                raise ValueError('The isolated ACP child accepts only plain-text prompts without slash commands')
+            extra_keys = set(params) - {'sessionId', 'prompt'}
             items = params.get('prompt')
-            if (not self._session_started or not self._prompt_active or set(params) != {'sessionId', 'prompt'}
+            if (not self._session_started or not self._prompt_active
+                    or not {'sessionId', 'prompt'}.issubset(params)
+                    or (extra_keys and extra_keys != {'_meta'})
+                    or (self._session_id is not None and params.get('sessionId') != self._session_id)
+                    or ('_meta' in params and not _valid_prompt_meta(params['_meta']))
                     or not isinstance(items, list) or len(items) != 1
                     or not isinstance(items[0], dict) or set(items[0]) != {'type', 'text'}
                     or items[0]['type'] != 'text' or not isinstance(items[0]['text'], str)
                     or items[0]['text'].lstrip().startswith('/')):
                 raise ValueError('The isolated ACP child accepts only plain-text prompts without slash commands')
-        elif method not in (None, 'initialize', 'session/set_model', 'session/cancel'):
+        elif method in ('session/set_model', 'session/cancel'):
+            if (self._session_id is not None and isinstance(params, dict)
+                    and 'sessionId' in params and params.get('sessionId') != self._session_id):
+                raise ValueError('Mismatched sessionId for isolated ACP child')
+        elif method not in (None, 'initialize'):
             raise ValueError('Unsupported isolated ACP child method')
         super().send(obj)
 
@@ -505,17 +571,35 @@ class _ChildConnection(Connection):
                 return False
             call['name'] = previous
             return True
-        if not isinstance(name, str) or name not in _WORKSPACE_TOOLS or (previous is not None and previous != name):
+        canonical = name
+        if name == 'mcp_tool':
+            raw = call.get('rawInput')
+            if raw is None:
+                raw = call.get('args')
+            if raw is None:
+                raw = call.get('arguments')
+            if isinstance(raw, str):
+                try:
+                    raw = json.loads(raw)
+                except ValueError:
+                    raw = None
+            if not isinstance(raw, dict) or raw.get('serverName') != 'hermes_workspace':
+                return False
+            tname = raw.get('toolName') or raw.get('ToolName') or raw.get('name') or raw.get('tool')
+            if not isinstance(tname, str):
+                return False
+            canonical = 'mcp_hermes_workspace_' + tname
+        if not isinstance(canonical, str) or canonical not in _WORKSPACE_TOOLS or (previous is not None and previous != canonical):
             return False
         if previous is None:
             if len(self._tools) >= 2048:
                 return False
-            self._tools[call_id] = name
+            self._tools[call_id] = canonical
         return True
 
 
 @contextmanager
-def child_workspace(*, workspace_server=None, workspace_names=None):
+def child_workspace(*, workspace_server=None, workspace_names=None, session_id=None):
     """Yield the isolated cwd and single-use ``acp_client.chat_turn`` factory.
 
     In workspace mode the host holds the MCP service open for this context,
@@ -567,7 +651,7 @@ def child_workspace(*, workspace_server=None, workspace_names=None):
                     args.append('--process-per-session')
                 env = {'HOME': str(home), 'CFFIXED_USER_HOME': str(home), 'TMPDIR': str(temp),
                        'PATH': '', 'GODEBUG': 'netdns=go', 'GEMINI_API_KEY': api_key, 'GOOGLE_GEMINI_BASE_URL': url}
-                client = _ChildConnection(cwd, workspace_server, checked)
+                client = _ChildConnection(cwd, workspace_server, checked, expected_session_id=session_id)
                 try:
                     client.proc = subprocess.Popen(args, cwd=cwd, env=env, stdin=subprocess.PIPE,
                                                    stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,

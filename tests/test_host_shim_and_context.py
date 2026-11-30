@@ -1,0 +1,759 @@
+"""Regression tests for host_shim, host_context, native_compact, native_usage, and plugin init."""
+from __future__ import annotations
+
+import asyncio
+from contextlib import contextmanager
+import importlib
+import json
+import os
+from pathlib import Path
+import sqlite3
+import sys
+import tempfile
+import types
+import unittest
+from unittest.mock import patch
+
+PLUGIN_ROOT = Path(__file__).resolve().parent.parent
+PKG_NAME = "agy_acp_spike_unit_pkg"
+
+
+def _load_plugin_submodules():
+    if PKG_NAME not in sys.modules:
+        pkg = types.ModuleType(PKG_NAME)
+        pkg.__path__ = [str(PLUGIN_ROOT)]
+        sys.modules[PKG_NAME] = pkg
+    accounts_pkg_name = f"{PKG_NAME}.accounts"
+    if accounts_pkg_name not in sys.modules:
+        apkg = types.ModuleType(accounts_pkg_name)
+        apkg.__path__ = [str(PLUGIN_ROOT / "accounts")]
+        sys.modules[accounts_pkg_name] = apkg
+    core_pkg_name = f"{PKG_NAME}.core"
+    if core_pkg_name not in sys.modules:
+        cpkg = types.ModuleType(core_pkg_name)
+        cpkg.__path__ = [str(PLUGIN_ROOT / "core")]
+        sys.modules[core_pkg_name] = cpkg
+    sub_pkg_name = f"{PKG_NAME}.subagents"
+    if sub_pkg_name not in sys.modules:
+        spkg = types.ModuleType(sub_pkg_name)
+        spkg.__path__ = [str(PLUGIN_ROOT / "subagents")]
+        sys.modules[sub_pkg_name] = spkg
+
+    host_shim = importlib.import_module(f"{PKG_NAME}.core.host_shim")
+    host_context = importlib.import_module(f"{PKG_NAME}.core.host_context")
+    native_compact = importlib.import_module(f"{PKG_NAME}.core.native_compact")
+    native_usage = importlib.import_module(f"{PKG_NAME}.core.native_usage")
+    adapter = importlib.import_module(f"{PKG_NAME}.core.adapter")
+    return host_shim, host_context, native_compact, native_usage, adapter
+
+
+@contextmanager
+def _temp_hermes_home():
+    with tempfile.TemporaryDirectory() as tmp:
+        tmp_path = Path(tmp).resolve()
+        prev_env = os.environ.get("HERMES_HOME")
+        os.environ["HERMES_HOME"] = str(tmp_path)
+        try:
+            import hermes_constants
+
+            prev_override = getattr(hermes_constants, "get_hermes_home_override", lambda: None)()
+            set_ov = getattr(hermes_constants, "set_hermes_home_override", None)
+            tok = set_ov(str(tmp_path)) if callable(set_ov) else None
+            try:
+                yield tmp_path
+            finally:
+                reset_ov = getattr(hermes_constants, "reset_hermes_home_override", None)
+                if callable(reset_ov) and tok is not None:
+                    reset_ov(tok)
+                elif callable(set_ov):
+                    set_ov(prev_override)
+        finally:
+            if prev_env is None:
+                os.environ.pop("HERMES_HOME", None)
+            else:
+                os.environ["HERMES_HOME"] = prev_env
+
+
+class _FakeDb:
+    def __init__(self, configs: dict[str, dict] | None = None, *, fail_reads: bool = False):
+        self.configs = configs if configs is not None else {}
+        self.fail_reads = fail_reads
+
+    def get_session_model_config_value(self, session_id: str, key: str):
+        if self.fail_reads:
+            raise RuntimeError("db unavailable")
+        return (self.configs.get(session_id) or {}).get(key)
+
+    def patch_session_model_config(self, session_id: str, patch_dict: dict):
+        slot = self.configs.setdefault(session_id, {})
+        slot.update(patch_dict)
+
+
+def _create_state_db(db_path: Path, rows: list[dict]) -> None:
+    conn = sqlite3.connect(str(db_path))
+    try:
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS sessions (
+                id TEXT PRIMARY KEY,
+                model TEXT,
+                model_config TEXT,
+                api_call_count INTEGER DEFAULT 0,
+                input_tokens INTEGER DEFAULT 0,
+                cache_read_tokens INTEGER DEFAULT 0,
+                cache_write_tokens INTEGER DEFAULT 0,
+                output_tokens INTEGER DEFAULT 0,
+                started_at REAL DEFAULT 1000.0,
+                ended_at REAL,
+                last_activity_at REAL DEFAULT 1000.0,
+                billing_provider TEXT,
+                message_count INTEGER DEFAULT 0,
+                tool_call_count INTEGER DEFAULT 0,
+                rewind_count INTEGER DEFAULT 0
+            )
+            """
+        )
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS messages (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                session_id TEXT,
+                role TEXT,
+                content TEXT,
+                active INTEGER DEFAULT 1
+            )
+            """
+        )
+        for r in rows:
+            conn.execute(
+                """
+                INSERT INTO sessions (
+                    id, model, model_config, api_call_count, input_tokens,
+                    cache_read_tokens, cache_write_tokens, output_tokens,
+                    started_at, ended_at, last_activity_at, billing_provider, message_count
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    r["id"],
+                    r.get("model", "gemini-4-carbon"),
+                    json.dumps(r.get("model_config") or {}),
+                    r.get("api_call_count", 1),
+                    r.get("input_tokens", 100),
+                    r.get("cache_read_tokens", 50),
+                    r.get("cache_write_tokens", 0),
+                    r.get("output_tokens", 40),
+                    r.get("started_at", 1000.0),
+                    r.get("ended_at"),
+                    r.get("last_activity_at", 1000.0),
+                    r.get("billing_provider", "agy-acp"),
+                    r.get("message_count", 2),
+                ),
+            )
+        conn.commit()
+    finally:
+        conn.close()
+
+
+class TestHostContext(unittest.TestCase):
+    def setUp(self) -> None:
+        _, self.hc, _, _, self.adapter = _load_plugin_submodules()
+        self.hc._memory.clear()
+
+    def test_sidecar_rule_freeze_persists_append_on_turn_2_and_recovers_missing_sidecar(self) -> None:
+        with _temp_hermes_home() as home:
+            db = _FakeDb()
+            agent = types.SimpleNamespace(_session_db=db, skip_context_files=False, valid_tool_names={"skill_view"})
+            req1 = types.SimpleNamespace(
+                session_id="hs-1",
+                text="hello",
+                context=types.SimpleNamespace(history=(), turn_memory="", current_row_id="1", user_id="u1", profile_home=str(home)),
+            )
+            with patch.object(self.hc, "_global_gemini_rules", return_value=("GLOBAL RULE V1", None)), \
+                 patch.object(self.hc, "_core_memory", return_value=("CORE MEM V1", None)), \
+                 patch.object(self.hc, "_skills", return_value=("SKILL V1", None)):
+                plan1 = self.hc.prepare(agent, req1, managed_account=True, extra_append="# Vision rule")
+
+            self.assertIsNotNone(plan1.append)
+            self.assertIn("GLOBAL RULE V1", plan1.append)
+            self.assertIn("# Vision rule", plan1.append)
+            sidecar = home / "cache" / "agy-acp-rules" / f"{plan1.stable_hash}.txt"
+            self.assertTrue(sidecar.is_file(), "sidecar frozen rules file must exist after turn 1")
+            self.assertEqual(sidecar.read_text(encoding="utf-8"), plan1.append)
+
+            wm1 = self.hc.build_watermark(req1, plan1, applied=True, session_handle="agy-1", assistant_text="hi")
+
+            # Mutate live rules; turn 2 must NOT drop append and must return frozen turn-1 text!
+            req2 = types.SimpleNamespace(
+                session_id="hs-1",
+                text="second",
+                context=types.SimpleNamespace(
+                    history=({"role": "user", "content": "hello", "row_id": "1"}, {"role": "assistant", "content": "hi"}),
+                    turn_memory="",
+                    current_row_id="2",
+                    user_id="u1",
+                    profile_home=str(home),
+                ),
+            )
+            with patch.object(self.hc, "_global_gemini_rules", return_value=("GLOBAL RULE V2", None)), \
+                 patch.object(self.hc, "_core_memory", return_value=("CORE MEM V2", None)), \
+                 patch.object(self.hc, "_skills", return_value=("SKILL V2", None)):
+                plan2 = self.hc.prepare(
+                    agent, req2, watermark=wm1, managed_account=True, extra_append="# Vision rule", session_handle="agy-1"
+                )
+
+            self.assertTrue(plan2.stable_delivered_before)
+            self.assertEqual(plan2.stable_hash, plan1.stable_hash)
+            self.assertEqual(plan2.append, plan1.append)
+
+            # Even if peer doesn't support append capability, turn_text must NOT duplicate frozen rules on turn 2.
+            rendered_t2 = self.hc.turn_text(plan2, "second", append_ok=False)
+            self.assertNotIn("GLOBAL RULE V1", rendered_t2)
+
+            # Delete sidecar: turn 3 falls back to current payload and rewrites sidecar, still setting plan.append.
+            sidecar.unlink()
+            with patch.object(self.hc, "_global_gemini_rules", return_value=("GLOBAL RULE V3", None)), \
+                 patch.object(self.hc, "_core_memory", return_value=("", None)), \
+                 patch.object(self.hc, "_skills", return_value=("", None)):
+                plan3 = self.hc.prepare(
+                    agent, req2, watermark=wm1, managed_account=True, extra_append="# Vision rule", session_handle="agy-1"
+                )
+            self.assertTrue(plan3.stable_delivered_before)
+            self.assertIsNotNone(plan3.append)
+            self.assertIn("GLOBAL RULE V3", plan3.append)
+            self.assertTrue(sidecar.is_file())
+
+    def test_explicit_none_watermark_and_session_handle_change_ignore_old_watermark(self) -> None:
+        with _temp_hermes_home() as home:
+            db = _FakeDb({"hs-ws": {self.hc.CONTEXT_KEY: {"session_id": "agy-old", "last_row_id": "99", "stable_hash": "abcd1234", "stable_delivered": True}}})
+            agent = types.SimpleNamespace(_session_db=db, skip_context_files=True)
+            req = types.SimpleNamespace(
+                session_id="hs-ws",
+                text="after move",
+                context=types.SimpleNamespace(history=({"role": "user", "content": "prior", "row_id": "1"},), turn_memory="", current_row_id="2", user_id="", profile_home=str(home)),
+            )
+            with patch.object(self.hc, "read_watermark", side_effect=AssertionError("read_watermark must not be called when watermark=None")):
+                plan_none = self.hc.prepare(agent, req, watermark=None)
+            self.assertEqual(plan_none.watermark, {})
+            self.assertIn("prior", plan_none.preamble)
+
+            # Session handle mismatch also resets watermark.
+            plan_diff = self.hc.prepare(agent, req, session_handle="agy-new")
+            self.assertEqual(plan_diff.watermark, {})
+            self.assertIn("prior", plan_diff.preamble)
+
+    def test_read_watermark_does_not_resurrect_from_memory_when_db_lacks_key_or_epoch_mismatches(self) -> None:
+        with _temp_hermes_home():
+            sid = "hs-ghost"
+            self.hc.record_watermark_in_memory(sid, {"session_id": "agy-1", "last_row_id": "5", "binding_epoch": 1})
+            healthy_empty_db = _FakeDb({sid: {}})
+            agent_empty = types.SimpleNamespace(_session_db=healthy_empty_db)
+            self.assertEqual(self.hc.read_watermark(agent_empty, sid), {})
+            self.assertNotIn(self.hc._memory_key(sid), self.hc._memory)
+
+            # Epoch mismatch also clears _memory and returns {}.
+            self.hc.record_watermark_in_memory(sid, {"session_id": "agy-1", "last_row_id": "5", "binding_epoch": 1})
+            mismatched_db = _FakeDb({
+                sid: {
+                    self.hc.CONTEXT_KEY: {"session_id": "agy-1", "last_row_id": "5", "binding_epoch": 1},
+                    self.hc.BINDING_EPOCH_KEY: 2,
+                }
+            })
+            agent_mismatch = types.SimpleNamespace(_session_db=mismatched_db)
+            self.assertEqual(self.hc.read_watermark(agent_mismatch, sid), {})
+
+            # Failing DB falls back to _memory.
+            self.hc.record_watermark_in_memory(sid, {"session_id": "agy-mem", "last_row_id": "7"})
+            failing_agent = types.SimpleNamespace(_session_db=_FakeDb(fail_reads=True))
+            self.assertEqual(self.hc.read_watermark(failing_agent, sid).get("session_id"), "agy-mem")
+
+    def test_outcome_state_unknown_and_replay_budget_with_summary_preservation(self) -> None:
+        with _temp_hermes_home() as home:
+            db = _FakeDb()
+            agent = types.SimpleNamespace(_session_db=db, skip_context_files=True)
+            req1 = types.SimpleNamespace(
+                session_id="hs-unk",
+                text="first\r\nquestion  ",
+                context=types.SimpleNamespace(history=(), turn_memory="", current_row_id="10", user_id="", profile_home=str(home)),
+            )
+            plan1 = self.hc.prepare(agent, req1)
+            self.hc.commit(agent, req1, plan1, session_handle="agy-u1", outcome_state="unknown")
+
+            req2 = types.SimpleNamespace(
+                session_id="hs-unk",
+                text="follow-up",
+                context=types.SimpleNamespace(
+                    history=({"role": "user", "content": "first\nquestion", "row_id": "10"},),
+                    turn_memory="",
+                    current_row_id="11",
+                    user_id="",
+                    profile_home=str(home),
+                ),
+            )
+            plan2 = self.hc.prepare(agent, req2, session_handle="agy-u1")
+            self.assertIn("the previous turn ended before confirmation; its request may have already executed", plan2.notes)
+            # Previous row was anchored, so it must NOT be replayed in preamble.
+            self.assertEqual(plan2.delivered_row_keys, ())
+            self.assertNotIn("first\nquestion", plan2.preamble)
+
+            self.hc.commit(agent, req2, plan2, session_handle="agy-u1", outcome_state="delivered")
+            self.assertFalse(self.hc.read_watermark(agent, "hs-unk").get("pending_unknown_row"))
+
+            # Replay budget raised to 64/32000 and _compressed_summary at head is preserved.
+            self.assertEqual(self.hc.MAX_ROWS, 64)
+            self.assertEqual(self.hc.MAX_CHARS, 32000)
+            summary_row = {"role": "assistant", "content": "SUMMARY_HEADER", "_compressed_summary": True, "row_id": "s0"}
+            many_rows = (summary_row,) + tuple(
+                {"role": "user" if i % 2 == 0 else "assistant", "content": f"row-{i}", "row_id": str(i)}
+                for i in range(1, 90)
+            )
+            trimmed, truncated = self.hc._trim(many_rows)
+            self.assertTrue(truncated)
+            self.assertEqual(len(trimmed), 64)
+            self.assertEqual(trimmed[0]["content"], "SUMMARY_HEADER")
+            self.assertEqual(trimmed[-1]["content"], "row-89")
+
+
+class TestHostShimAndContracts(unittest.TestCase):
+    def setUp(self) -> None:
+        self.host_shim, self.hc, self.nc, self.nu, self.adapter = _load_plugin_submodules()
+        self.host_shim.uninstall()
+        self.host_shim._STATE["compress_cache"].clear()
+        self.host_shim._STATE["compress_inflight"].clear()
+
+    def tearDown(self) -> None:
+        self.host_shim.uninstall()
+
+    def test_compress_preview_never_calls_compact_session_and_formal_compress_contracts(self) -> None:
+        compact_calls: list[dict] = []
+
+        def fake_compact(owner, target_sid, request):
+            compact_calls.append({"sid": target_sid, "preview": getattr(request, "preview", False)})
+            return {"status": "compacted", "text": "Compacted OK"}
+
+        self.host_shim.install()
+        self.host_shim.register_native_compactor("acp_agent", fake_compact, provider="agy-acp")
+
+        smc = sys.modules["gateway.session_mutation_compress"]
+        # Ensure module is patched.
+        self.host_shim.flush()
+
+        class _FakeLive:
+            source = types.SimpleNamespace(platform="desktop")
+            route = "agent:main:local:1"
+            running = False
+            settling = {}
+            compression_count = 0
+
+            class _Stream:
+                def __init__(self):
+                    self.events = []
+
+                def publish(self, sid, payload, event_type=None):
+                    self.events.append((sid, payload, event_type))
+
+            def __init__(self):
+                self.event_stream = self._Stream()
+
+        live = _FakeLive()
+        row = types.SimpleNamespace(
+            message_count=6,
+            model="gemini-4-carbon",
+            model_config={
+                "provider": "agy-acp",
+                "agy_acp_usage": {"provider": "agy-acp", "used": 12000, "size": 200000},
+            },
+        )
+        store = types.SimpleNamespace(
+            sessions=types.SimpleNamespace(get=lambda _sid: row),
+            messages=types.SimpleNamespace(read_conversation=lambda _sid: []),
+        )
+        exec_state = ["idle"]
+
+        class _Runner:
+            def _resolve_session_agent_runtime(self, **_kw):
+                return "gemini-4-carbon", {"api_mode": "acp_agent", "provider": "agy-acp"}
+
+            def _cached_agent_for(self, _route):
+                return None
+
+        authority = types.SimpleNamespace(
+            profile_id="default",
+            runner=_Runner(),
+            sessions={"s1": live},
+            _handle=lambda _ref: types.SimpleNamespace(execution_state=exec_state[0]),
+        )
+        cfg = {"compression": {"checkpoint_required": False}}
+        policy = types.SimpleNamespace(config=lambda _auth: cfg)
+        prepared = {
+            "snapshot": {
+                "target": "s1",
+                "target_revision": 3,
+                "receipt": {"request_id": "req-1", "policy": policy},
+            }
+        }
+
+        with patch("gateway.session_persistence.authority_persistence", return_value=store), \
+             patch("gateway.session_policy.restore_policy", return_value=policy), \
+             patch("gateway.session_policy.policy_scope", side_effect=lambda *_a, **_kw: contextlib.nullcontext()), \
+             patch("gateway.session_usage.note_compression"), \
+             patch("gateway.session_usage.snapshot_usage", return_value={"context_used": 12000}):
+            import contextlib
+
+            # 1. --preview never calls compactor!
+            res_prev = asyncio.run(smc.prepare_compress(authority, live, {"focus": "--preview"}, prepared))
+            self.assertEqual(res_prev["status"], "preview")
+            self.assertEqual(compact_calls, [])
+            self.assertEqual(res_prev["message_count"], 6)
+
+            # 2. Running turn refuses formal compress.
+            exec_state[0] = "running"
+            from persistence.core.errors import AuthorityRefusal
+
+            with self.assertRaises(AuthorityRefusal) as ctx_busy:
+                asyncio.run(smc.prepare_compress(authority, live, {}, prepared))
+            self.assertEqual(ctx_busy.exception.reason, "session_busy")
+            self.assertEqual(compact_calls, [])
+
+            # 3. Idle formal compress calls compactor once, returns status="noop" with summary dict, and caches idempotency.
+            exec_state[0] = "idle"
+            res1 = asyncio.run(smc.prepare_compress(authority, live, {}, prepared))
+            res2 = asyncio.run(smc.prepare_compress(authority, live, {}, prepared))
+            self.assertEqual(res1["status"], "noop")
+            self.assertEqual(res1["native_status"], "compacted")
+            self.assertIsInstance(res1["summary"], dict)
+            self.assertIn("headline", res1["summary"])
+            self.assertEqual(len(compact_calls), 1)
+            self.assertEqual(res2["summary"], res1["summary"])
+            self.assertTrue(any(ev[2] == "session.usage" for ev in live.event_stream.events))
+
+            # 4. checkpoint_required=True raises AuthorityRefusal('compression_checkpoint_required').
+            cfg["compression"]["checkpoint_required"] = True
+            with self.assertRaises(AuthorityRefusal) as ctx_cp:
+                asyncio.run(smc.prepare_compress(authority, live, {}, prepared))
+            self.assertEqual(ctx_cp.exception.reason, "compression_checkpoint_required")
+
+        # 5. Direct native_compact.compact with preview=True never calls compact_session.
+        with patch.object(self.nc, "_adapter") as mock_adp:
+            out = self.nc.compact(types.SimpleNamespace(), "s1", types.SimpleNamespace(preview=True))
+            self.assertEqual(out["status"], "preview")
+            mock_adp.assert_not_called()
+
+    def test_rewind_rollback_no_side_effects_and_commit_preserves_usage_step_offset_and_cleans_files(self) -> None:
+        with _temp_hermes_home() as home:
+            self.host_shim.install()
+            agy_sid = "11111111-2222-3333-4444-555555555555"
+            db_path = home / "state.db"
+            mc = {
+                "provider": "agy-acp",
+                "agy_acp_session": {
+                    "session_id": agy_sid,
+                    "account_id": "system",
+                    "provider": "agy-acp",
+                    "usage_step_offset": 42,
+                    "handoff_child_sids": ["aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"],
+                },
+                "agy_acp_context": {"session_id": agy_sid, "last_row_id": "5"},
+                "agy_acp_usage": {"provider": "agy-acp", "used": 900, "size": 100000},
+            }
+            _create_state_db(db_path, [{"id": "s-rew", "model_config": mc}])
+
+            # Fake StoreHolder & rewind_in_transaction
+            class _FakeHolder:
+                def __init__(self, path: Path):
+                    self.db_path = path
+
+                def _execute_write(self, fn):
+                    conn = sqlite3.connect(str(self.db_path))
+                    try:
+                        out = fn(conn)
+                        conn.commit()
+                        return out
+                    except Exception:
+                        conn.rollback()
+                        raise
+                    finally:
+                        conn.close()
+
+            fake_holder_mod = types.ModuleType("persistence.sqlite._holder")
+            fake_holder_mod.StoreHolder = _FakeHolder
+            fake_rew_mod = types.ModuleType("persistence.sqlite.conversation._store.mutation_transcript")
+            attempts = [0]
+
+            def orig_rewind(holder, conn, session_id, target_message_id, *a, **kw):
+                attempts[0] += 1
+                return ({"id": target_message_id}, [target_message_id], None, None)
+
+            fake_rew_mod.rewind_in_transaction = orig_rewind
+
+            with patch.dict(sys.modules, {
+                "persistence.sqlite._holder": fake_holder_mod,
+                "persistence.sqlite.conversation._store.mutation_transcript": fake_rew_mod,
+            }):
+                self.host_shim._PATCHED_MODULES.discard("persistence.sqlite._holder")
+                self.host_shim._PATCHED_MODULES.discard("persistence.sqlite.conversation._store.mutation_transcript")
+                self.host_shim.flush()
+
+                holder = _FakeHolder(db_path)
+                live_agent = types.SimpleNamespace(
+                    provider="agy-acp",
+                    api_mode="acp_agent",
+                    session_id="s-rew",
+                    _agy_acp_native_usage={"s-rew": {"used": 900, "size": 100000}},
+                    _agy_live_tps=("s-rew", 55.0),
+                )
+                self.host_shim._track_agent(live_agent)
+
+                snaps: list[list[dict]] = []
+                evicts: list[str] = []
+                cleanups: list[tuple] = []
+
+                acp_client_mod = importlib.import_module(f"{PKG_NAME}.core.acp_client")
+                account_usage_mod = importlib.import_module(f"{PKG_NAME}.accounts.account_usage")
+
+                with patch.object(acp_client_mod, "evict_pooled_session", side_effect=lambda sid, **_kw: evicts.append(sid)), \
+                     patch.object(account_usage_mod, "snapshot_sessions_before_delete", side_effect=lambda p, recs, **kw: snaps.append(recs) or 1), \
+                     patch.object(account_usage_mod, "cleanup_agy_session_files", side_effect=lambda p, acct, sid: cleanups.append((acct, sid)) or {"removed_files": ["x"], "removed_brain": True}):
+
+                    # 1. Rolled-back transaction must trigger ZERO external side effects.
+                    def failing_tx(conn):
+                        fake_rew_mod.rewind_in_transaction(holder, conn, "s-rew", 1)
+                        raise RuntimeError("simulated SQLITE_BUSY / abort")
+
+                    with self.assertRaises(RuntimeError):
+                        holder._execute_write(failing_tx)
+
+                    self.assertEqual(snaps, [])
+                    self.assertEqual(evicts, [])
+                    self.assertEqual(cleanups, [])
+
+                    # 2. Retry + commit runs side effects ONCE after commit with full usage_step_offset & handoff_child_sids.
+                    retried = [False]
+
+                    def retry_then_commit(conn):
+                        fake_rew_mod.rewind_in_transaction(holder, conn, "s-rew", 1)
+                        if not retried[0]:
+                            retried[0] = True
+                            # Simulate internal retry re-running transaction body before commit.
+                            fake_rew_mod.rewind_in_transaction(holder, conn, "s-rew", 1)
+                        return "ok"
+
+                    holder._execute_write(retry_then_commit)
+                    self.assertEqual(len(snaps), 1)
+                    self.assertEqual(len(snaps[0]), 1)
+                    self.assertEqual(snaps[0][0]["usage_step_offset"], 42)
+                    self.assertEqual(snaps[0][0]["handoff_child_sids"], ["aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"])
+                    self.assertEqual(evicts, [agy_sid])
+                    self.assertEqual(cleanups, [("system", agy_sid)])
+                    self.assertNotIn("s-rew", live_agent._agy_acp_native_usage)
+                    self.assertIsNone(live_agent._agy_live_tps)
+
+                # Verify binding_epoch incremented and AGY keys stripped in SQLite.
+                conn = sqlite3.connect(str(db_path))
+                try:
+                    raw_mc = json.loads(conn.execute("SELECT model_config FROM sessions WHERE id='s-rew'").fetchone()[0])
+                finally:
+                    conn.close()
+                self.assertNotIn("agy_acp_session", raw_mc)
+                self.assertEqual(raw_mc.get("agy_acp_binding_epoch"), 1)
+
+    def test_prune_sessions_hook_snapshots_and_cleans_deleted_agy_sessions(self) -> None:
+        with _temp_hermes_home() as home:
+            self.host_shim.install()
+            agy_sid = "22222222-3333-4444-5555-666666666666"
+            db_path = home / "state.db"
+            _create_state_db(db_path, [{
+                "id": "s-prune",
+                "ended_at": 100.0,
+                "model_config": {
+                    "provider": "agy-acp",
+                    "agy_acp_session": {"session_id": agy_sid, "account_id": "system", "provider": "agy-acp"},
+                },
+            }])
+
+            class _FakeMaint:
+                def __init__(self, store):
+                    self._store = store
+
+                def prune_sessions(self, *a, **kw):
+                    conn = sqlite3.connect(str(db_path))
+                    conn.execute("DELETE FROM sessions WHERE id='s-prune'")
+                    conn.commit()
+                    conn.close()
+                    return types.SimpleNamespace(count=1, deleted_ids=("s-prune",))
+
+                def prune_empty_ghost_sessions(self, *a, **kw):
+                    return ()
+
+            fake_maint_mod = types.ModuleType("persistence.sqlite.housekeeping.maintenance")
+            fake_maint_mod.SQLiteSessionMaintenance = _FakeMaint
+            with patch.dict(sys.modules, {"persistence.sqlite.housekeeping.maintenance": fake_maint_mod}):
+                self.host_shim._PATCHED_MODULES.discard("persistence.sqlite.housekeeping.maintenance")
+                self.host_shim.flush()
+
+                store = types.SimpleNamespace(scope=types.SimpleNamespace(profile_dir=home))
+                maint = _FakeMaint(store)
+                account_usage_mod = importlib.import_module(f"{PKG_NAME}.accounts.account_usage")
+                snaps: list[list[dict]] = []
+                cleanups: list[tuple] = []
+                with patch.object(account_usage_mod, "snapshot_sessions_before_delete", side_effect=lambda p, recs, **kw: snaps.append(recs) or 1), \
+                     patch.object(account_usage_mod, "cleanup_agy_session_files", side_effect=lambda p, acct, sid: cleanups.append((acct, sid)) or {"removed_files": [], "removed_brain": True}):
+                    maint.prune_sessions(media_root=str(home))
+                self.assertEqual(len(snaps), 1)
+                self.assertEqual(snaps[0][0]["agy_sid"], agy_sid)
+                self.assertEqual(cleanups, [("system", agy_sid)])
+
+    def test_snapshot_usage_not_polluted_after_switching_to_openai_and_context_breakdown_uses_managed_home(self) -> None:
+        self.host_shim.install()
+        self.host_shim.flush()
+        su = sys.modules["gateway.session_usage"]
+
+        # Cold session switched to OpenAI still has stale agy_acp_usage in model_config.
+        row_openai = types.SimpleNamespace(
+            model="gpt-5",
+            billing_provider="agy-acp",
+            model_config={
+                "provider": "openai",
+                "agy_acp_usage": {"provider": "agy-acp", "used": 99999, "size": 200000, "avg_tps": 80.0},
+            },
+            as_session_row=lambda: {
+                "model": "gpt-5",
+                "input_tokens": 10,
+                "output_tokens": 5,
+                "cache_read_tokens": 0,
+                "cache_write_tokens": 0,
+                "reasoning_tokens": 0,
+                "api_call_count": 1,
+            },
+        )
+        store = types.SimpleNamespace(sessions=types.SimpleNamespace(get=lambda _sid: row_openai))
+        authority = types.SimpleNamespace(sessions={})
+        ref = types.SimpleNamespace(session_id="s-sw")
+        with patch("gateway.session_persistence.authority_persistence", return_value=store):
+            snap = su.snapshot_usage(authority, ref, None)
+        self.assertIsInstance(snap, dict)
+        self.assertNotIn("native_context", snap)
+        self.assertNotIn("context_source", snap)
+
+        # Managed account /context resolves managed_home via route_for_turn and passes it to build_agy_context_breakdown.
+        str_mod = sys.modules["gateway.session_tui_reads"]
+        row_agy = types.SimpleNamespace(
+            model="gemini-4-carbon",
+            model_config={
+                "provider": "agy-acp",
+                "agy_acp_session": {"session_id": "33333333-4444-5555-6666-777777777777", "account_id": "a" * 32, "provider": "agy-acp"},
+                "agy_acp_usage": {"provider": "agy-acp", "used": 500, "size": 100000},
+            },
+        )
+        conn = types.SimpleNamespace(
+            authority=types.SimpleNamespace(agent=lambda _ref: None)
+        )
+        acct_rt = importlib.import_module(f"{PKG_NAME}.accounts.account_runtime")
+        seen_homes: list = []
+
+        def fake_breakdown(agy_sid, *, used=None, size=None, model="", managed_home=None):
+            seen_homes.append(managed_home)
+            return {"context_source": "native_acp", "context_used": used or 0}
+
+        with patch("gateway.session_persistence.authority_persistence", return_value=types.SimpleNamespace(sessions=types.SimpleNamespace(get=lambda _sid: row_agy))), \
+             patch.object(acct_rt, "route_for_turn", return_value=("a" * 32, Path("/tmp/managed-acct"))), \
+             patch.object(self.nu, "build_agy_context_breakdown", side_effect=fake_breakdown):
+            payload = asyncio.run(str_mod.context_breakdown(conn, types.SimpleNamespace(session_id="s-mg"), {}))
+        self.assertEqual(payload["context_source"], "native_acp")
+        self.assertEqual(seen_homes, [Path("/tmp/managed-acct")])
+
+    def test_pre_turn_compaction_suppression_degraded_core_group_rollback_and_hot_reload_dispatch(self) -> None:
+        self.host_shim.install()
+        self.host_shim.flush()
+
+        # 1. Pre-turn auto-compaction skipped for AGY whole-turn agent, kept for OpenAI.
+        self.host_shim.register_whole_turn_runtime("acp_agent", lambda a, r: {}, provider="agy-acp")
+        self.host_shim.register_native_compactor("acp_agent", lambda a, s, r=None: {}, provider="agy-acp")
+        tcc = sys.modules["agent.turn_context_compaction"]
+        agy_agent = types.SimpleNamespace(provider="agy-acp", api_mode="acp_agent", compression_enabled=True)
+        msgs = [{"role": "user", "content": "hi"}]
+        out_agy = tcc.run_turn_start_compaction(
+            agy_agent,
+            messages=msgs,
+            system_message="sys",
+            active_system_prompt="sys",
+            conversation_history=msgs,
+            current_turn_user_idx=0,
+            user_message="hi",
+            effective_task_id="t1",
+        )
+        self.assertFalse(out_agy.compressed)
+        self.assertIs(out_agy.messages, msgs)
+
+        # 2. Hot-reload updates singleton dispatch table so existing wrapper calls new host_shim implementation!
+        conv = sys.modules["agent.conversation_loop"]
+        wrapped_turn = conv._turn_without_loop
+        reloaded = importlib.reload(self.host_shim)
+        sentinel = {"final_response": "from-reloaded-impl"}
+        called_new = []
+
+        def fake_new_impl(orig_fn, agent, s, block_message="", *a, **kw):
+            called_new.append(True)
+            return sentinel
+
+        sys._hermes_agy_acp_shim_state["dispatch"]["turn_without_loop"] = fake_new_impl
+        self.assertEqual(wrapped_turn(agy_agent, types.SimpleNamespace(), ""), sentinel)
+        self.assertEqual(called_new, [True])
+        self.assertIs(sys._hermes_agy_acp_shim_state["active_module"], reloaded)
+
+        # 3. Clean uninstall() restores originals and removes meta_path finder.
+        reloaded.uninstall()
+        self.assertFalse(any(getattr(f, "_agy_post_import_finder", False) for f in sys.meta_path))
+        self.assertFalse(getattr(conv._turn_without_loop, "_agy_shimmed", False))
+
+        # 4. Missing attr in core_turn group rolls back partial hooks and populates get_shim_health().
+        broken_conv = types.ModuleType("agent.conversation_loop")  # missing _turn_without_loop
+        fake_ai = types.ModuleType("agent.agent_init")
+        fake_ai._build_client = lambda *a, **kw: None
+        with patch.dict(sys.modules, {"agent.conversation_loop": broken_conv, "agent.agent_init": fake_ai}):
+            reloaded.install()
+            health = reloaded.get_shim_health()
+            self.assertFalse(health["groups"]["core_turn"]["ok"])
+            self.assertIn("agent.conversation_loop", health["degraded"])
+            # agent.agent_init was rolled back as part of core_turn group so it isn't left half-patched!
+            self.assertFalse(getattr(fake_ai._build_client, "_agy_shimmed", False))
+
+    def test_models_validate_uses_picker_session_ctx_and_non_blocking_cache(self) -> None:
+        self.host_shim.install()
+        self.host_shim.flush()
+        mv = sys.modules["hermes_cli.models_validate"]
+
+        calls: list[tuple] = []
+
+        class _FakeProf:
+            fallback_models = ("agy",)
+
+            def scoped_catalog(self, session_ctx=None, *, force_refresh=False, non_blocking=False):
+                calls.append((session_ctx, non_blocking))
+                return (["gemini-4-carbon"], {"raw_models": ["gemini-4-carbon"]})
+
+        ctx_val = {"session_id": "s-mv", "state": {"agy_acp_session": {"session_id": "agy-m1", "account_id": "a" * 32}}}
+        tok = self.host_shim._PICKER_SESSION_CTX.set(ctx_val)
+        try:
+            with patch("providers.get_provider_profile", return_value=_FakeProf()):
+                verdict = mv.validate_requested_model("gemini-4-carbon", "agy-acp")
+            self.assertTrue(verdict["accepted"])
+            self.assertEqual(calls, [(ctx_val, True)])
+        finally:
+            self.host_shim._PICKER_SESSION_CTX.reset(tok)
+
+    def test_native_usage_home_key_fallback_and_whole_turn_history_normalization(self) -> None:
+        with _temp_hermes_home() as home:
+            with patch("hermes_constants.hermes_home_key", side_effect=RuntimeError("boom")):
+                hk = self.nu._home_key()
+            self.assertEqual(os.path.realpath(hk), os.path.realpath(str(home)))
+
+        msgs = [
+            {"role": "assistant", "content": "Summary\r\nhead  ", "_compressed_summary": True, "_row_id": 1},
+            {"role": "user", "content": [{"type": "text", "text": "Part A"}, {"type": "text", "text": "Part B "}], "_row_id": 2},
+            {"role": "user", "content": "current", "_row_id": 3},
+        ]
+        hist = self.host_shim._build_whole_turn_history(msgs, 2)
+        self.assertEqual(len(hist), 2)
+        self.assertTrue(hist[0].get("_compressed_summary"))
+        self.assertEqual(hist[0]["content"], "Summary\nhead")
+        self.assertEqual(hist[1]["content"], "Part A\nPart B")

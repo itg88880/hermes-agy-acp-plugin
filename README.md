@@ -103,7 +103,7 @@ flowchart LR
 
 ## 环境要求
 
-- **Hermes Agent**（上游原生版本即可，无需任何源码补丁）
+- **Hermes Agent**（适配 `Hermes v0.23.x` 上游原生版本，无需任何源码补丁）
 - **Antigravity CLI (`agy`)**：已安装且可执行（默认查找 `~/.gemini/bin/agy`）
 - **操作系统**：
   - **macOS (推荐，全功能支持)**：多账号 `sandbox-exec` 沙箱隔离、`Terminal.app` 原生登录、受隔离的 `child_sessions`（含 `codesign` 校验）与 `workspace_check` 依赖 macOS 原生能力。
@@ -123,7 +123,7 @@ flowchart LR
 hermes plugins install itg88880/hermes-agy-acp-plugin
 
 # 可选：锁定指定稳定版本（加 --ref 会固定版本，不再自动提示升级）
-hermes plugins install itg88880/hermes-agy-acp-plugin --ref v0.3.0
+hermes plugins install itg88880/hermes-agy-acp-plugin --ref v0.4.0
 ```
 
 ### 升级与检查更新
@@ -149,9 +149,10 @@ plugins:
       enabled: true
       # 可选：开启流式思维链翻译（默认 false，不外发任何思维内容）
       thought_translate: false
-      thought_translate_engine: google/edge   # edge / google / google/edge
+      thought_translate_engine: google      # google / edge / google/edge（跨供应商需显式配置）
       thought_translate_target: zh-CN       # zh-CN / zh-TW / en / ja / ko ...
       thought_translate_bilingual: false
+      thought_translate_fallback: false
 ```
 
 重启 Hermes 服务与桌面端：
@@ -171,13 +172,11 @@ launchctl kickstart -k gui/$(id -u)/ai.hermes.gateway
 # 1. 克隆到 Hermes 插件目录（目录名保持 agy-acp-spike）
 git clone https://github.com/itg88880/hermes-agy-acp-plugin.git ~/.hermes/plugins/agy-acp-spike
 
-# 2. 同步桌面端插件文件（使用 Hermes Desktop 时）
-mkdir -p ~/.hermes/desktop-plugins/agy-acp-spike
-cp ~/.hermes/plugins/agy-acp-spike/desktop/plugin.js ~/.hermes/desktop-plugins/agy-acp-spike/plugin.js
-
-# 3. 可选：纳管到 Hermes 原生更新管理
+# 2. 可选：纳管到 Hermes 原生更新管理
 hermes plugins adopt agy-acp-spike
 ```
+
+> 无需手动复制 `desktop/plugin.js`：安装或更新后重启 Hermes Gateway / Web Dashboard 并重开 `Hermes.app`，桌面端与 Web 端会自动同步最新的前端插件脚本。
 
 </details>
 
@@ -187,12 +186,19 @@ hermes plugins adopt agy-acp-spike
 
 | 环境变量 | 说明 | 默认值 |
 | :--- | :--- | :--- |
+| `HERMES_AGY_SANDBOX` | 是否向 `agy acp` 传递 `--sandbox`（`true`/`false`）；与 `prewarm` 互斥：开启 `sandbox` 时会自动跳过后台预热 | `true` |
+| `HERMES_AGY_PREWARM` | 控制网关启动后是否后台预热空闲 `agy acp` 进程（仅在 `sandbox=false` 时生效） | 网关中当 `sandbox=false` 时开启 |
+| `HERMES_AGY_SESSION_POOL` | 启用/禁用按会话复用的 ACP 进程池（`true`/`false`） | 随 `pool_idle_ttl_seconds > 0` 自动启用 |
+| `HERMES_AGY_POOL_IDLE_TTL` | 进程池空闲进程回收 TTL（秒），设为 `0` 关闭进程池 | `300` |
+| `HERMES_AGY_IDLE_TIMEOUT` | 单轮 ACP 流式空闲超时（秒，下限 `5`） | `120` |
+| `HERMES_AGY_MAX_TURN_TIMEOUT` | 单轮 ACP 最长运行硬上限（秒） | `600` |
+| `HERMES_AGY_CLOUD_CODE_URL` | 自定义 Cloud Code 端点（未设置时依次回退 `CLOUD_CODE_URL` 与 macOS `launchctl getenv CLOUD_CODE_URL`） | 空 |
 | `HERMES_AGY_THOUGHT_TRANSLATE` | 覆盖配置开关思维链翻译（`true`/`false`） | `false` |
-| `HERMES_AGY_THOUGHT_TRANSLATE_ENGINE` | 翻译引擎链（`google/edge`、`edge`、`google`） | `google/edge` |
+| `HERMES_AGY_THOUGHT_TRANSLATE_ENGINE` | 翻译引擎（默认单引擎 `google`，可选 `edge`、`google-gtx`、`google-html` 或显式组合 `google/edge`） | `google` |
 | `HERMES_AGY_THOUGHT_TRANSLATE_TARGET` | 翻译目标语言 | `zh-CN` |
 | `HERMES_AGY_THOUGHT_TRANSLATE_BILINGUAL` | 是否双语对照输出 | `false` |
-| `HERMES_AGY_GOOGLE_HTML_API_KEY` | 可选，配置后启用 `google-html` 批量通道；未配置自动使用无密钥 `edge` / `google-gtx` | 空 |
-| `HERMES_AGY_DELEGATION_BRIDGE` | 启用/控制 Hermes 委派 MCP 桥接 | 按设置自动决定 |
+| `HERMES_AGY_THOUGHT_TRANSLATE_FALLBACK` | 是否显式允许单引擎失败后跨供应商重试 | `false` |
+| `HERMES_AGY_GOOGLE_HTML_API_KEY` | 可选，配置后启用 `google-html` 批量通道；未配置自动使用无密钥 `google-gtx`（或显式配置的 `edge`） | 空 |
 
 ---
 

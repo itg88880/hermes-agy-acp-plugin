@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from contextlib import ExitStack
+import inspect
 
 from ..core import acp_client
 from ..accounts import catalog
@@ -54,14 +55,20 @@ def run_turn(agent, request):
     steer = {'unconfirmed': [], 'missed': []}
     try:
         with ExitStack() as task:
-            tools = {}
+            ws_extra = {}
+            if prior_sid:
+                try:
+                    if 'session_id' in inspect.signature(child_transport.child_workspace).parameters:
+                        ws_extra['session_id'] = prior_sid
+                except (TypeError, ValueError):
+                    pass
             if mode == 'workspace':
                 server, names, permission = task.enter_context(child_worktree.background_workspace(agent, settings))
-                cwd, connect = task.enter_context(child_transport.child_workspace(workspace_server=server,
-                                                                                  workspace_names=names))
+                cwd, connect = task.enter_context(child_transport.child_workspace(
+                    workspace_server=server, workspace_names=names, **ws_extra))
                 tools = {'mcp_servers': [server], 'on_permission': permission}
             else:
-                cwd, connect = task.enter_context(child_transport.child_workspace())
+                cwd, connect = task.enter_context(child_transport.child_workspace(**ws_extra))
             result = acp_client.chat_turn(
                 text=request.text, cwd=cwd, session_id=prior_sid or None, model=catalog.real_model(request.model),
                 connection_factory=connect, on_session=link,

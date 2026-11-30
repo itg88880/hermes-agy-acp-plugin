@@ -15,14 +15,18 @@ under ``<profile>/cache/``.
 
 from __future__ import annotations
 
+import contextlib
 from datetime import datetime, timedelta, timezone
+import fcntl
 import json
 import logging
+import math
 import os
 from pathlib import Path
 import re
 import shutil
 import sqlite3
+import stat
 import threading
 import time
 from typing import Any, Optional
@@ -313,17 +317,23 @@ def estimate_cost_detail(
     active = _active_rate_for_date(rate, timestamp_ms, date_str=date_str)
     if not active:
         return None, 0.0
-    try:
-        in_p = float(active["input"])
-        out_p = float(active["output"])
-        cache_p = float(active["cache"])
-        cw_p = float(active.get("cacheWrite", in_p))
-    except (KeyError, TypeError, ValueError):
-        return None, 0.0
     inp = max(0, int(input_tokens or 0))
     cr = max(0, int(cache_read_tokens or 0))
     cw = max(0, int(cache_write_tokens or 0))
     out = max(0, int(output_tokens or 0))
+    tier = active["over200k"] if ((inp + cr) > 200_000 and isinstance(active.get("over200k"), dict)) else active
+    try:
+        in_p = float(tier["input"])
+        out_p = float(tier["output"])
+        cache_p = float(tier["cache"])
+        cw_p = float(tier.get("cacheWrite", in_p))
+    except (KeyError, TypeError, ValueError):
+        return None, 0.0
+    if not (
+        math.isfinite(in_p) and math.isfinite(out_p) and math.isfinite(cache_p) and math.isfinite(cw_p)
+        and in_p >= 0 and out_p >= 0 and cache_p >= 0 and cw_p >= 0
+    ):
+        return None, 0.0
     cost = (inp * in_p + cr * cache_p + cw * cw_p + out * out_p) / 1_000_000.0
     saved = max(0.0, cr * max(0.0, in_p - cache_p) / 1_000_000.0)
     return cost, saved
@@ -374,8 +384,13 @@ def parse_official_pricing(markdown: str, date_str: Optional[str] = None) -> lis
                 entry["next"] = {"input": inp[1], "output": out[1], "cache": cache[1]}
             except ValueError:
                 pass
-        if "until" not in entry and any(len(vals) > 1 for vals in (inp, out, cache)):
-            continue
+        elif len(inp) > 1 or len(out) > 1 or len(cache) > 1:
+            # Undated tiered context pricing (e.g. <=200k vs >200k prompt tiers): keep both tiers.
+            entry["over200k"] = {
+                "input": inp[1] if len(inp) > 1 else inp[0],
+                "output": out[1] if len(out) > 1 else out[0],
+                "cache": cache[1] if len(cache) > 1 else cache[0],
+            }
         rates.append(entry)
     return rates
 
@@ -418,9 +433,52 @@ def parse_partner_pricing(html: str, date_str: Optional[str] = None) -> list[dic
     return rates
 
 
+def _valid_tier(tier: Any) -> bool:
+    if not isinstance(tier, dict):
+        return False
+    for key, require_pos in (("input", True), ("output", True), ("cache", False)):
+        val = tier.get(key)
+        if isinstance(val, bool) or not isinstance(val, (int, float)):
+            return False
+        f = float(val)
+        if not math.isfinite(f) or f > 1000.0 or (f <= 0.0 if require_pos else f < 0.0):
+            return False
+    if "cacheWrite" in tier and tier["cacheWrite"] is not None:
+        cw = tier["cacheWrite"]
+        if isinstance(cw, bool) or not isinstance(cw, (int, float)):
+            return False
+        fcw = float(cw)
+        if not math.isfinite(fcw) or fcw < 0.0 or fcw > 1000.0:
+            return False
+    return True
+
+
+def _sanitize_rates(rates: Any) -> list[dict[str, Any]]:
+    if not isinstance(rates, list):
+        return []
+    out: list[dict[str, Any]] = []
+    for item in rates:
+        if not isinstance(item, dict):
+            continue
+        model = item.get("model")
+        if not isinstance(model, str) or not model.strip():
+            continue
+        if not _valid_tier(item):
+            continue
+        clean = dict(item)
+        if "next" in clean and clean["next"] is not None and not _valid_tier(clean["next"]):
+            clean.pop("next", None)
+            clean.pop("until", None)
+        if "over200k" in clean and clean["over200k"] is not None and not _valid_tier(clean["over200k"]):
+            clean.pop("over200k", None)
+        out.append(clean)
+    return out
+
+
 def _merge_defaults(rates: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    present = {r.get("model") for r in rates if isinstance(r, dict) and r.get("model")}
-    merged = [dict(r) for r in rates if isinstance(r, dict) and r.get("model")]
+    valid = _sanitize_rates(rates)
+    present = {r["model"] for r in valid}
+    merged = [dict(r) for r in valid]
     for base in _BASELINE_RATES:
         if base["model"] not in present:
             merged.append(dict(base))
@@ -469,8 +527,25 @@ def _http_get_text(url: str, *, accept: Optional[str] = None, timeout: float = 8
         return None
 
 
-def refresh_pricing(profile_dir: str | Path, *, include_fx: bool = True) -> dict[str, Any]:
-    """Fetch official AI Studio + Partner pricing (and optional FX rate) to plugin cache."""
+def _fx_fetch_enabled() -> bool:
+    """Third-party FX fetch (open.er-api.com) is opt-in via env or plugin config."""
+    raw = os.environ.get("HERMES_AGY_ENABLE_FX_FETCH")
+    if raw is not None:
+        return raw.strip().lower() in {"1", "true", "yes", "on"}
+    try:
+        from hermes_cli.config import load_config
+
+        cfg = load_config() or {}
+        entry = ((cfg.get("plugins") or {}).get("entries") or {}).get("agy-acp-spike") or {}
+        if isinstance(entry, dict):
+            return entry.get("enable_fx_fetch") is True
+    except Exception:
+        pass
+    return False
+
+
+def refresh_pricing(profile_dir: str | Path, *, include_fx: bool = False) -> dict[str, Any]:
+    """Fetch official AI Studio + Partner pricing (and opt-in FX rate) to plugin cache."""
     pkey = str(Path(profile_dir).resolve())
     existing = load_pricing(profile_dir, allow_bg_refresh=False)
     main_text = _http_get_text(OFFICIAL_SOURCE, accept="text/markdown", timeout=9.0)
@@ -499,12 +574,14 @@ def refresh_pricing(profile_dir: str | Path, *, include_fx: bool = True) -> dict
     else:
         result = existing
 
-    if include_fx:
+    if include_fx and _fx_fetch_enabled():
         _refresh_fx_rate(profile_dir)
     return result
 
 
 def _refresh_fx_rate(profile_dir: str | Path) -> dict[str, Any]:
+    if not _fx_fetch_enabled():
+        return load_fx_rate(profile_dir, allow_bg_refresh=False)
     pkey = str(Path(profile_dir).resolve())
     text = _http_get_text(FX_SOURCE, timeout=6.0)
     if text:
@@ -532,7 +609,7 @@ def _schedule_bg_refresh(profile_dir: str | Path) -> None:
 
     def _run() -> None:
         try:
-            refresh_pricing(profile_dir, include_fx=True)
+            refresh_pricing(profile_dir, include_fx=_fx_fetch_enabled())
         except Exception:
             pass
 
@@ -559,13 +636,16 @@ def load_pricing(profile_dir: str | Path, *, allow_bg_refresh: bool = True) -> d
             if not path.is_file():
                 continue
             raw = json.loads(path.read_text(encoding="utf-8"))
-            if not isinstance(raw, dict) or not isinstance(raw.get("rates"), list) or not raw["rates"]:
+            if not isinstance(raw, dict):
+                continue
+            valid_rates = _sanitize_rates(raw.get("rates"))
+            if not valid_rates:
                 continue
             ts = _parse_iso_ts(raw.get("checkedAt")) or path.stat().st_mtime
             if ts > best_ts:
                 best_ts = ts
                 best_data = {
-                    "rates": _merge_defaults(raw["rates"]),
+                    "rates": _merge_defaults(valid_rates),
                     "checkedAt": raw.get("checkedAt") or _VERIFIED_AT,
                     "source": raw.get("source") or OFFICIAL_SOURCE,
                     "status": raw.get("status") or "cache",
@@ -625,7 +705,7 @@ def load_fx_rate(profile_dir: str | Path, *, allow_bg_refresh: bool = True) -> d
         best = {"rate": _DEFAULT_FX_CNY, "at": None, "source": "fallback"}
     with _lock:
         _fx_mem[pkey] = (now_m + 1800.0, best)
-    if allow_bg_refresh and stale:
+    if allow_bg_refresh and stale and _fx_fetch_enabled():
         _schedule_bg_refresh(profile_dir)
     return best
 
@@ -946,7 +1026,7 @@ def _session_days_from_source(
         fresh_kids = [c for c in descendant_sids if c.lower() not in excl]
         if fresh_kids:
             for kid in fresh_kids:
-                kp = _transcript_path(kid, managed_home)
+                kp = _transcript_path_ro(kid, managed_home)
                 if kp is not None:
                     kevs, _ = _read_transcript_data(kp)
                     if kevs:
@@ -971,32 +1051,118 @@ def _days_totals(days: dict[str, Any]) -> tuple[int, int]:
     return reqs, toks
 
 
+@contextlib.contextmanager
+def _locked_ledger(profile_dir: str | Path, *, create: bool = True):
+    """Acquire in-process lock plus cross-process ``fcntl.flock`` on the profile ledger lock."""
+    profile_path = Path(profile_dir).resolve()
+    lock_path = _cache_dir(profile_path) / ".agy-usage-ledger.lock"
+    with _ledger_lock:
+        if not create and not lock_path.parent.exists():
+            yield
+            return
+        lock_path.parent.mkdir(parents=True, exist_ok=True)
+        fd = os.open(lock_path, os.O_CREAT | os.O_RDWR, 0o600)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX)
+            try:
+                yield
+            finally:
+                with contextlib.suppress(OSError):
+                    fcntl.flock(fd, fcntl.LOCK_UN)
+        finally:
+            os.close(fd)
+
+
+def _fsync_dir(directory: Path) -> None:
+    dir_fd = os.open(directory, os.O_RDONLY)
+    try:
+        os.fsync(dir_fd)
+    finally:
+        os.close(dir_fd)
+
+
+def _backup_corrupt_ledger(path: Path) -> Path:
+    """Persist a corrupt ledger file to ``agy-usage-ledger.corrupt.<ts>.json`` without clobbering."""
+    raw_bytes = path.read_bytes()
+    existing_backups = sorted(
+        path.parent.glob("agy-usage-ledger.corrupt.*.json"),
+        key=lambda p: p.stat().st_mtime if p.exists() else 0.0,
+        reverse=True,
+    )
+    for cand in existing_backups[:3]:
+        with contextlib.suppress(OSError):
+            if cand.read_bytes() == raw_bytes:
+                return cand
+    ts = int(time.time())
+    backup = path.with_name(f"agy-usage-ledger.corrupt.{ts}.json")
+    seq = 0
+    while backup.exists():
+        seq += 1
+        backup = path.with_name(f"agy-usage-ledger.corrupt.{ts}.{os.getpid()}.{seq}.json")
+    fd = os.open(backup, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    try:
+        with os.fdopen(fd, "wb") as fh:
+            fh.write(raw_bytes)
+            fh.flush()
+            os.fsync(fh.fileno())
+    except BaseException:
+        with contextlib.suppress(OSError):
+            backup.unlink()
+        raise
+    _fsync_dir(path.parent)
+    logger.error("Corrupt AGY usage ledger at %s; backed up to %s", path, backup)
+    return backup
+
+
+def _is_corrupt_ledger_file(path: Path) -> bool:
+    if not path.is_file():
+        return False
+    try:
+        raw = json.loads(path.read_text(encoding="utf-8"))
+        return not (isinstance(raw, dict) and isinstance(raw.get("sessions"), dict))
+    except Exception:
+        return True
+
+
 def _read_ledger(profile_dir: str | Path) -> dict[str, Any]:
     path = _ledger_path(profile_dir)
+    if not path.is_file():
+        return {"version": _LEDGER_VERSION, "sessions": {}}
     try:
-        if not path.is_file():
-            return {"version": _LEDGER_VERSION, "sessions": {}}
         raw = json.loads(path.read_text(encoding="utf-8"))
         if isinstance(raw, dict) and isinstance(raw.get("sessions"), dict):
             return raw
     except Exception:
         pass
-    return {"version": _LEDGER_VERSION, "sessions": {}}
+    try:
+        _backup_corrupt_ledger(path)
+    except OSError:
+        logger.error("Failed to back up corrupt AGY usage ledger at %s", path, exc_info=True)
+    return {"version": _LEDGER_VERSION, "sessions": {}, "_corrupt_origin": True}
 
 
 def _write_ledger(profile_dir: str | Path, ledger: dict[str, Any]) -> None:
     path = _ledger_path(profile_dir)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    if _is_corrupt_ledger_file(path):
+        _backup_corrupt_ledger(path)
+        if not ledger.get("sessions"):
+            raise OSError(f"Refusing to overwrite corrupt usage ledger {path} with empty sessions")
+    clean = {k: v for k, v in ledger.items() if not str(k).startswith("_")}
+    payload = json.dumps(clean, ensure_ascii=False, separators=(",", ":"))
+    tmp = path.with_name(f".{path.name}.{os.getpid()}.{threading.get_ident()}.tmp")
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
     try:
-        path.parent.mkdir(parents=True, exist_ok=True)
-        tmp = path.with_name(f".{path.name}.{os.getpid()}.{threading.get_ident()}.tmp")
-        tmp.write_text(json.dumps(ledger, ensure_ascii=False, separators=(",", ":")), encoding="utf-8")
-        try:
-            os.chmod(tmp, 0o600)
-        except OSError:
-            pass
-        os.replace(tmp, path)
-    except OSError:
-        pass
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(payload)
+            fh.flush()
+            os.fsync(fh.fileno())
+    except BaseException:
+        with contextlib.suppress(OSError):
+            tmp.unlink()
+        raise
+    os.replace(tmp, path)
+    _fsync_dir(path.parent)
 
 
 def _merge_ledger_entry(
@@ -1008,10 +1174,16 @@ def _merge_ledger_entry(
     days: dict[str, dict[str, list[int]]],
     mark_deleted: bool = False,
     entry_key: Optional[str] = None,
+    current_account: Optional[str] = None,
 ) -> bool:
     """Upsert one session into *sessions*; returns True if the ledger changed."""
     if not days and not mark_deleted:
         return False
+    if entry_key is None and agy_sid:
+        handoff_prefix = f"{account_id}:{agy_sid}:handoff:"
+        if any(isinstance(k, str) and k.startswith(handoff_prefix) for k in sessions):
+            if current_account is not None and current_account != account_id:
+                return False
     key = entry_key or (f"{account_id}:{agy_sid}" if agy_sid else f"{account_id}:hermes:{hermes_sid}")
     existing = sessions.get(key)
     new_reqs, new_toks = _days_totals(days)
@@ -1085,7 +1257,7 @@ def snapshot_handoff_segment(
     if not days:
         return False
     seg_key = f"{account_id}:{agy_sid}:handoff:{max(0, int(start_step))}:{end_step if end_step is not None else 'all'}"
-    with _ledger_lock:
+    with _locked_ledger(profile_path, create=True):
         ledger = _read_ledger(profile_path)
         sessions = ledger.setdefault("sessions", {})
         # If the session previously lived under the plain live key for this account, drop that
@@ -1137,50 +1309,59 @@ def snapshot_sessions_before_delete(
         return 0
     profile_path = Path(profile_dir).resolve()
     saved = 0
-    with _ledger_lock:
+    with _locked_ledger(profile_path, create=True):
         ledger = _read_ledger(profile_path)
         sessions = ledger.setdefault("sessions", {})
         dirty = False
         for rec in records:
-            acct = str(rec.get("account_id") or "").strip()
-            agy_sid = str(rec.get("agy_sid") or "").strip()
-            hermes_sid = str(rec.get("hermes_sid") or "").strip()
-            if not acct or (acct != "system" and not _ID_RE.fullmatch(acct)):
-                continue
-            managed_home = _resolve_managed_home(profile_path, acct, homes_dir=homes_dir)
-            ts_s = rec.get("ts_s")
-            ts_ms = int(float(ts_s) * 1000) if isinstance(ts_s, (int, float)) and ts_s > 0 else None
-            extra_kids = rec.get("extra_child_sids")
-            step_offset = max(0, int(rec.get("usage_step_offset") or 0))
-            billed_kids = frozenset(
-                str(c).strip().lower()
-                for c in (rec.get("handoff_child_sids") or ())
-                if isinstance(c, str) and c.strip()
-            )
-            days = _session_days_from_source(
-                agy_sid=agy_sid,
-                sess_model=str(rec.get("model") or ""),
-                api_calls=int(rec.get("api_calls") or 0),
-                s_in=int(rec.get("input_tokens") or 0),
-                s_cr=int(rec.get("cache_read_tokens") or 0),
-                s_cw=int(rec.get("cache_write_tokens") or 0),
-                s_out=int(rec.get("output_tokens") or 0),
-                session_ts_ms=ts_ms,
-                managed_home=managed_home,
-                extra_child_sids=list(extra_kids) if isinstance(extra_kids, (list, tuple, set)) else None,
-                start_step=step_offset,
-                exclude_child_sids=billed_kids,
-            )
-            if _merge_ledger_entry(
-                sessions,
-                account_id=acct,
-                agy_sid=agy_sid,
-                hermes_sid=hermes_sid,
-                days=days,
-                mark_deleted=mark_deleted,
-            ):
-                dirty = True
-                saved += 1
+            try:
+                if not isinstance(rec, dict):
+                    continue
+                acct = str(rec.get("account_id") or "").strip()
+                agy_sid = str(rec.get("agy_sid") or "").strip()
+                hermes_sid = str(rec.get("hermes_sid") or "").strip()
+                if not acct or (acct != "system" and not _ID_RE.fullmatch(acct)):
+                    continue
+                managed_home = _resolve_managed_home(profile_path, acct, homes_dir=homes_dir)
+                ts_s = rec.get("ts_s")
+                ts_ms = int(float(ts_s) * 1000) if isinstance(ts_s, (int, float)) and ts_s > 0 else None
+                extra_kids = rec.get("extra_child_sids")
+                step_offset = max(0, int(rec.get("usage_step_offset") or 0))
+                billed_kids = frozenset(
+                    str(c).strip().lower()
+                    for c in (rec.get("handoff_child_sids") or ())
+                    if isinstance(c, str) and c.strip()
+                )
+                days = _session_days_from_source(
+                    agy_sid=agy_sid,
+                    sess_model=str(rec.get("model") or ""),
+                    api_calls=int(rec.get("api_calls") or 0),
+                    s_in=int(rec.get("input_tokens") or 0),
+                    s_cr=int(rec.get("cache_read_tokens") or 0),
+                    s_cw=int(rec.get("cache_write_tokens") or 0),
+                    s_out=int(rec.get("output_tokens") or 0),
+                    session_ts_ms=ts_ms,
+                    managed_home=managed_home,
+                    extra_child_sids=list(extra_kids) if isinstance(extra_kids, (list, tuple, set)) else (),
+                    start_step=step_offset,
+                    exclude_child_sids=billed_kids,
+                )
+                if _merge_ledger_entry(
+                    sessions,
+                    account_id=acct,
+                    agy_sid=agy_sid,
+                    hermes_sid=hermes_sid,
+                    days=days,
+                    mark_deleted=mark_deleted,
+                ):
+                    dirty = True
+                    saved += 1
+            except Exception:
+                logger.warning(
+                    "agy usage: skipping corrupted session record during delete snapshot (%s)",
+                    rec.get("hermes_sid") or rec.get("agy_sid") if isinstance(rec, dict) else "?",
+                    exc_info=True,
+                )
         if dirty:
             _write_ledger(profile_path, ledger)
     with _lock:
@@ -1281,15 +1462,45 @@ def cleanup_agy_session_files(
     return result
 
 
-def _db_stamp(db: Path, ledger: Path) -> str:
+def _db_stamp(db: Path, ledger: Path, watched: tuple[Path, ...] = ()) -> str:
     parts = []
-    for p in (db, Path(f"{db}-wal"), ledger):
+    for p in (db, Path(f"{db}-wal"), ledger, *watched):
         try:
             st = p.stat()
             parts.append(f"{st.st_mtime_ns}:{st.st_size}")
         except OSError:
             parts.append("")
     return "|".join(parts)
+
+
+def _current_session_bindings(db_path: Path, sids: list[str]) -> dict[str, tuple[Optional[str], int, int]]:
+    out: dict[str, tuple[Optional[str], int, int]] = {}
+    if not sids or not db_path.is_file():
+        return out
+    try:
+        conn = sqlite3.connect(f"{db_path.as_uri()}?mode=ro", uri=True, timeout=2.0)
+        try:
+            for sid in sids:
+                row = conn.execute("SELECT model_config FROM sessions WHERE id = ?", (sid,)).fetchone()
+                if not row or not row[0]:
+                    continue
+                try:
+                    cfg = json.loads(row[0]) if isinstance(row[0], (str, bytes, bytearray)) else row[0]
+                except (TypeError, ValueError):
+                    continue
+                state = cfg.get("agy_acp_session") if isinstance(cfg, dict) else None
+                if not isinstance(state, dict):
+                    continue
+                out[sid] = (
+                    _state_account(state),
+                    max(0, int(state.get("usage_step_offset") or 0)),
+                    int(state.get("binding_epoch") or 0),
+                )
+        finally:
+            conn.close()
+    except (sqlite3.Error, OSError):
+        pass
+    return out
 
 
 def collect_accounts_usage(profile_dir: str | Path, *, store: Any = None) -> dict[str, Any]:
@@ -1309,13 +1520,15 @@ def collect_accounts_usage(profile_dir: str | Path, *, store: Any = None) -> dic
     local_now = datetime.now().astimezone()
     today_str = local_now.strftime("%Y-%m-%d")
     week_cutoff_str = (local_now - timedelta(days=6)).strftime("%Y-%m-%d")
-    stamp = f"{_db_stamp(db_path, ledger_path)}|{pricing.get('checkedAt')}|{fx_rate}|{today_str}"
 
     now_m = time.monotonic()
     with _lock:
         cached = _usage_cache.get(pkey)
-        if cached is not None and now_m < cached[0] and cached[1] == stamp:
-            return cached[2]
+        if cached is not None and now_m < cached[0]:
+            watched = cached[3] if len(cached) >= 4 else ()
+            cur_stamp = f"{_db_stamp(db_path, ledger_path, watched)}|{pricing.get('checkedAt')}|{fx_rate}|{today_str}"
+            if cached[1] == cur_stamp:
+                return cached[2]
 
     rows = []
     children_by_parent: dict[str, list[str]] = {}
@@ -1364,54 +1577,85 @@ def collect_accounts_usage(profile_dir: str | Path, *, store: Any = None) -> dic
             rows = []
 
     homes_dir = getattr(store, "homes_dir", None) if store is not None else (profile_path / "agy-accounts" / "homes")
-    live_updates: list[tuple[str, str, str, dict[str, dict[str, list[int]]]]] = []
+    live_updates: list[tuple[str, str, str, dict[str, dict[str, list[int]]], int, int]] = []
+    watched_paths: list[Path] = []
     for row in rows:
-        sid, sess_model, raw_cfg, api_calls, s_in, s_cr, s_cw, s_out, started_at, ended_at, last_act = row
-        if not raw_cfg:
-            continue
         try:
-            cfg = json.loads(raw_cfg) if isinstance(raw_cfg, (str, bytes, bytearray)) else raw_cfg
-        except (TypeError, ValueError):
-            continue
-        if not isinstance(cfg, dict):
-            continue
-        state = cfg.get("agy_acp_session")
-        if not isinstance(state, dict):
-            continue
-        acct = _state_account(state)
-        if acct is None:
-            continue
-        agy_sid = str(state.get("session_id") or "")
-        managed_home = _resolve_managed_home(profile_path, acct, homes_dir=Path(homes_dir) if homes_dir is not None else None)
-        session_ts_s = last_act or ended_at or started_at
-        session_ts_ms = int(float(session_ts_s) * 1000) if isinstance(session_ts_s, (int, float)) and session_ts_s > 0 else None
-        step_offset = max(0, int(state.get("usage_step_offset") or 0))
-        billed_kids = frozenset(
-            str(c).strip().lower()
-            for c in (state.get("handoff_child_sids") or [])
-            if isinstance(c, str) and c.strip()
-        )
-        days = _session_days_from_source(
-            agy_sid=agy_sid,
-            sess_model=str(sess_model or ""),
-            api_calls=int(api_calls or 0),
-            s_in=int(s_in or 0),
-            s_cr=int(s_cr or 0),
-            s_cw=int(s_cw or 0),
-            s_out=int(s_out or 0),
-            session_ts_ms=session_ts_ms,
-            managed_home=managed_home,
-            extra_child_sids=children_by_parent.get(str(sid or ""), ()),
-            start_step=step_offset,
-            exclude_child_sids=billed_kids,
-        )
-        live_updates.append((acct, agy_sid, str(sid or ""), days))
+            sid, sess_model, raw_cfg, api_calls, s_in, s_cr, s_cw, s_out, started_at, ended_at, last_act = row
+            if not raw_cfg:
+                continue
+            try:
+                cfg = json.loads(raw_cfg) if isinstance(raw_cfg, (str, bytes, bytearray)) else raw_cfg
+            except (TypeError, ValueError):
+                continue
+            if not isinstance(cfg, dict):
+                continue
+            state = cfg.get("agy_acp_session")
+            if not isinstance(state, dict):
+                continue
+            acct = _state_account(state)
+            if acct is None:
+                continue
+            agy_sid = str(state.get("session_id") or "")
+            managed_home = _resolve_managed_home(profile_path, acct, homes_dir=Path(homes_dir) if homes_dir is not None else None)
+            tpath = _transcript_path_ro(agy_sid, managed_home)
+            if tpath is not None:
+                watched_paths.append(tpath)
+            session_ts_s = last_act or ended_at or started_at
+            session_ts_ms = int(float(session_ts_s) * 1000) if isinstance(session_ts_s, (int, float)) and session_ts_s > 0 else None
+            step_offset = max(0, int(state.get("usage_step_offset") or 0))
+            binding_epoch = int(state.get("binding_epoch") or 0)
+            billed_kids = frozenset(
+                str(c).strip().lower()
+                for c in (state.get("handoff_child_sids") or [])
+                if isinstance(c, str) and c.strip()
+            )
+            days = _session_days_from_source(
+                agy_sid=agy_sid,
+                sess_model=str(sess_model or ""),
+                api_calls=int(api_calls or 0),
+                s_in=int(s_in or 0),
+                s_cr=int(s_cr or 0),
+                s_cw=int(s_cw or 0),
+                s_out=int(s_out or 0),
+                session_ts_ms=session_ts_ms,
+                managed_home=managed_home,
+                extra_child_sids=children_by_parent.get(str(sid or ""), ()),
+                start_step=step_offset,
+                exclude_child_sids=billed_kids,
+            )
+            live_updates.append((acct, agy_sid, str(sid or ""), days, step_offset, binding_epoch))
+        except Exception:
+            logger.warning(
+                "agy usage: skipping corrupted session row (%s)",
+                row[0] if isinstance(row, (tuple, list)) and row else "?",
+                exc_info=True,
+            )
 
-    with _ledger_lock:
+    with _locked_ledger(profile_path, create=profile_path.exists()):
         ledger = _read_ledger(profile_path)
         sessions = ledger.setdefault("sessions", {})
+        handoff_suspect_sids = [
+            hermes_sid
+            for acct, agy_sid, hermes_sid, _days, _off, _ep in live_updates
+            if hermes_sid and agy_sid and any(
+                isinstance(k, str) and f":{agy_sid}:handoff:" in k for k in sessions
+            )
+        ]
+        current_bindings = _current_session_bindings(db_path, handoff_suspect_sids)
         dirty = False
-        for acct, agy_sid, hermes_sid, days in live_updates:
+        for acct, agy_sid, hermes_sid, days, snap_offset, snap_epoch in live_updates:
+            cur_acct: Optional[str] = None
+            if hermes_sid in current_bindings:
+                cur_acct, cur_offset, cur_epoch = current_bindings[hermes_sid]
+                if cur_acct != acct or cur_offset != snap_offset or cur_epoch != snap_epoch:
+                    continue
+            elif agy_sid and any(isinstance(k, str) and k.startswith(f"{acct}:{agy_sid}:handoff:") for k in sessions):
+                # Handoff segment exists for this (acct, agy_sid) while live row is missing/rebound.
+                fresh = _current_session_bindings(db_path, [hermes_sid]) if hermes_sid else {}
+                if hermes_sid not in fresh or fresh[hermes_sid] != (acct, snap_offset, snap_epoch):
+                    continue
+                cur_acct = fresh[hermes_sid][0]
             if _merge_ledger_entry(
                 sessions,
                 account_id=acct,
@@ -1419,10 +1663,14 @@ def collect_accounts_usage(profile_dir: str | Path, *, store: Any = None) -> dic
                 hermes_sid=hermes_sid,
                 days=days,
                 mark_deleted=False,
+                current_account=cur_acct,
             ):
                 dirty = True
         if dirty:
-            _write_ledger(profile_path, ledger)
+            try:
+                _write_ledger(profile_path, ledger)
+            except OSError:
+                logger.warning("agy usage: failed to persist usage ledger update", exc_info=True)
         # Take an immutable shallow view of entries to aggregate outside the lock.
         all_entries = [dict(v) for v in sessions.values() if isinstance(v, dict)]
 
@@ -1463,65 +1711,68 @@ def collect_accounts_usage(profile_dir: str | Path, *, store: Any = None) -> dic
         ]
 
     for entry in all_entries:
-        acct = entry.get("account_id")
-        days = entry.get("days")
-        if not isinstance(acct, str) or not acct or not isinstance(days, dict) or not days:
-            continue
-        b_all = acc_all.setdefault(acct, _new_bucket())
-        b_today = acc_today.setdefault(acct, _new_bucket())
-        b_week = acc_week.setdefault(acct, _new_bucket())
-        m_map = acc_models.setdefault(acct, {})
-        m_map_today = acc_models_today.setdefault(acct, {})
-        m_map_week = acc_models_week.setdefault(acct, {})
-
-        saw_any = False
-        saw_today = False
-        saw_week = False
-        for day_str, model_map in days.items():
-            if not isinstance(day_str, str) or not isinstance(model_map, dict):
+        try:
+            acct = entry.get("account_id")
+            days = entry.get("days")
+            if not isinstance(acct, str) or not acct or not isinstance(days, dict) or not days:
                 continue
-            in_today = day_str == today_str
-            in_week = day_str >= week_cutoff_str
-            for mk, vec in model_map.items():
-                if not isinstance(vec, list) or len(vec) < 5:
+            b_all = acc_all.setdefault(acct, _new_bucket())
+            b_today = acc_today.setdefault(acct, _new_bucket())
+            b_week = acc_week.setdefault(acct, _new_bucket())
+            m_map = acc_models.setdefault(acct, {})
+            m_map_today = acc_models_today.setdefault(acct, {})
+            m_map_week = acc_models_week.setdefault(acct, {})
+
+            saw_any = False
+            saw_today = False
+            saw_week = False
+            for day_str, model_map in days.items():
+                if not isinstance(day_str, str) or not isinstance(model_map, dict):
                     continue
-                reqs = max(0, int(vec[0] or 0))
-                inp = max(0, int(vec[1] or 0))
-                cr = max(0, int(vec[2] or 0))
-                cw = max(0, int(vec[3] or 0))
-                out = max(0, int(vec[4] or 0))
-                total_tok = inp + cr + cw + out
-                if reqs <= 0 and total_tok <= 0:
-                    continue
-                saw_any = True
-                cost, saved = estimate_cost_detail(
-                    mk, inp, cr, out, cache_write_tokens=cw, date_str=day_str, rates=rates,
-                )
-                _add_event(
-                    b_all, requests=reqs, inp=inp, cr=cr, cw=cw, out=out,
-                    cost=cost, saved=saved,
-                )
-                _add_model_stat(m_map, mk, reqs, total_tok, cost)
-                if in_today:
-                    saw_today = True
+                in_today = day_str == today_str
+                in_week = day_str >= week_cutoff_str
+                for mk, vec in model_map.items():
+                    if not isinstance(vec, list) or len(vec) < 5:
+                        continue
+                    reqs = max(0, int(vec[0] or 0))
+                    inp = max(0, int(vec[1] or 0))
+                    cr = max(0, int(vec[2] or 0))
+                    cw = max(0, int(vec[3] or 0))
+                    out = max(0, int(vec[4] or 0))
+                    total_tok = inp + cr + cw + out
+                    if reqs <= 0 and total_tok <= 0:
+                        continue
+                    saw_any = True
+                    cost, saved = estimate_cost_detail(
+                        mk, inp, cr, out, cache_write_tokens=cw, date_str=day_str, rates=rates,
+                    )
                     _add_event(
-                        b_today, requests=reqs, inp=inp, cr=cr, cw=cw, out=out,
+                        b_all, requests=reqs, inp=inp, cr=cr, cw=cw, out=out,
                         cost=cost, saved=saved,
                     )
-                    _add_model_stat(m_map_today, mk, reqs, total_tok, cost)
-                if in_week:
-                    saw_week = True
-                    _add_event(
-                        b_week, requests=reqs, inp=inp, cr=cr, cw=cw, out=out,
-                        cost=cost, saved=saved,
-                    )
-                    _add_model_stat(m_map_week, mk, reqs, total_tok, cost)
-        if saw_any:
-            b_all["sessions"] += 1
-        if saw_today:
-            b_today["sessions"] += 1
-        if saw_week:
-            b_week["sessions"] += 1
+                    _add_model_stat(m_map, mk, reqs, total_tok, cost)
+                    if in_today:
+                        saw_today = True
+                        _add_event(
+                            b_today, requests=reqs, inp=inp, cr=cr, cw=cw, out=out,
+                            cost=cost, saved=saved,
+                        )
+                        _add_model_stat(m_map_today, mk, reqs, total_tok, cost)
+                    if in_week:
+                        saw_week = True
+                        _add_event(
+                            b_week, requests=reqs, inp=inp, cr=cr, cw=cw, out=out,
+                            cost=cost, saved=saved,
+                        )
+                        _add_model_stat(m_map_week, mk, reqs, total_tok, cost)
+            if saw_any:
+                b_all["sessions"] += 1
+            if saw_today:
+                b_today["sessions"] += 1
+            if saw_week:
+                b_week["sessions"] += 1
+        except Exception:
+            logger.warning("agy usage: skipping corrupted ledger entry", exc_info=True)
 
     by_account: dict[str, dict[str, Any]] = {}
     for acct, b_all in acc_all.items():
@@ -1551,9 +1802,10 @@ def collect_accounts_usage(profile_dir: str | Path, *, store: Any = None) -> dic
         },
         "fx_cny": fx_rate,
     }
-    fresh_stamp = f"{_db_stamp(db_path, ledger_path)}|{pricing.get('checkedAt')}|{fx_rate}|{today_str}"
+    watched_tuple = tuple(dict.fromkeys(watched_paths))
+    fresh_stamp = f"{_db_stamp(db_path, ledger_path, watched_tuple)}|{pricing.get('checkedAt')}|{fx_rate}|{today_str}"
     with _lock:
-        _usage_cache[pkey] = (now_m + 5.0, fresh_stamp, result)
+        _usage_cache[pkey] = (now_m + 1.5, fresh_stamp, result, watched_tuple)
     return result
 
 
@@ -1595,6 +1847,7 @@ def session_cache_heat(
         "last_prompt_tokens": last_prompt,
         "steps": len(valid),
         "ttl_ms": int(ttl_ms),
+        "server_now_ms": int(time.time() * 1000),
     }
 
 

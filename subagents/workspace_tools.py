@@ -15,8 +15,10 @@ import errno
 import hashlib
 import logging
 import os
+from pathlib import Path
 import secrets
 import stat
+import sys
 from threading import RLock
 
 logger = logging.getLogger(__name__)
@@ -42,11 +44,12 @@ _TEMP_FLAGS = os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | getattr(os,
 # case-insensitive and applies to any segment, so a parent hides its children.
 _SENSITIVE = frozenset({
     '.ssh', '.hermes', '.netrc', '.git-credentials', '.npmrc', '.pypirc', '.aws',
-    '.gnupg', '.docker', '.kube', '.htpasswd', 'id_rsa', 'id_ed25519', 'id_ecdsa', 'id_dsa',
-    'credentials',
+    '.gnupg', '.docker', '.kube', '.htpasswd', '.config', '.pgpass', '.vault-token', '.terraformrc',
+    'id_rsa', 'id_ed25519', 'id_ecdsa', 'id_dsa',
+    'credentials', 'oauth_creds.json',
     'credentials.json', 'secrets.json', 'secrets.yaml', 'secrets.yml', 'auth.json',
 })
-_SENSITIVE_SUFFIXES = ('.pem', '.key', '.p12', '.pfx')
+_SENSITIVE_SUFFIXES = ('.pem', '.key', '.p12', '.pfx', '.tfstate', '.tfstate.backup')
 
 _HEX = frozenset('0123456789abcdef')
 
@@ -318,6 +321,8 @@ class _Service:
                 if expected is not None:
                     fd, actual = self._open_file(parent, parts[-1])
                     try:
+                        if actual.st_nlink != 1:
+                            raise WorkspaceError('HARDLINK')
                         if actual.st_size > MAX_FILE_SIZE:
                             raise WorkspaceError('TOO_LARGE')
                         digest = hashlib.sha256()
@@ -387,13 +392,22 @@ class _Service:
                 return _fail('UNKNOWN_TOOL')
             if not isinstance(args, dict):
                 return _fail('INVALID_ARGUMENTS')
-            try:
-                return method(args)
-            except WorkspaceError as exc:
-                return _fail(exc.code)
-            except Exception:
-                logger.debug('AGY workspace tool %s failed', name)
-                return _fail('IO_ERROR')
+            if name != 'workspace_test':
+                try:
+                    return method(args)
+                except WorkspaceError as exc:
+                    return _fail(exc.code)
+                except Exception:
+                    logger.debug('AGY workspace tool %s failed', name)
+                    return _fail('IO_ERROR')
+        # Run workspace_test outside self.lock so close() never deadlocks waiting for a running check.
+        try:
+            return method(args)
+        except WorkspaceError as exc:
+            return _fail(exc.code)
+        except Exception:
+            logger.debug('AGY workspace tool %s failed', name)
+            return _fail('IO_ERROR')
 
     def close(self):
         with self.lock:
@@ -437,8 +451,87 @@ def _schemas(allow_read, allow_write, has_test):
     return schemas
 
 
+def _open_stepwise_dir(path_str: str, *, repo_root: str | os.PathLike[str] | None = None) -> tuple[int, os.stat_result]:
+    """Open *path_str* component-by-component with ``O_NOFOLLOW | O_DIRECTORY`` and verify ``(st_dev, st_ino)``."""
+    target = Path(path_str)
+    if not target.is_absolute() or '..' in target.parts:
+        raise WorkspaceError('INVALID_ROOT')
+
+    def _step_open(base_fd: int, parts: tuple[str, ...]) -> tuple[int, os.stat_result]:
+        cur = base_fd
+        try:
+            for part in parts:
+                if not part or part in ('.', '..') or '\0' in part:
+                    raise WorkspaceError('INVALID_ROOT')
+                linfo = os.stat(part, dir_fd=cur, follow_symlinks=False)
+                if stat.S_ISLNK(linfo.st_mode) or not stat.S_ISDIR(linfo.st_mode):
+                    raise WorkspaceError('The workspace root must be a real directory.')
+                nxt = os.open(part, _DIR_FLAGS, dir_fd=cur)
+                try:
+                    ninfo = os.fstat(nxt)
+                    if not stat.S_ISDIR(ninfo.st_mode) or not _same(ninfo, linfo):
+                        raise WorkspaceError('The workspace root must be a real directory.')
+                except BaseException:
+                    os.close(nxt)
+                    raise
+                if cur != base_fd:
+                    os.close(cur)
+                cur = nxt
+            return cur, os.fstat(cur)
+        except BaseException:
+            if cur != base_fd:
+                os.close(cur)
+            raise
+
+    if repo_root is not None:
+        repo_path = Path(os.fspath(repo_root))
+        if not repo_path.is_absolute() or '..' in repo_path.parts:
+            raise WorkspaceError('INVALID_ROOT')
+        try:
+            rel = target.relative_to(repo_path)
+        except ValueError:
+            raise WorkspaceError('INVALID_ROOT') from None
+        base_fd, base_info = _open_stepwise_dir(os.fspath(repo_path), repo_root=None)
+        try:
+            if not rel.parts:
+                fd, info = base_fd, base_info
+                base_fd = -1
+            else:
+                fd, info = _step_open(base_fd, rel.parts)
+        finally:
+            if base_fd >= 0:
+                os.close(base_fd)
+    else:
+        parts = target.parts[1:]  # strip leading '/'
+        # On macOS, /var, /tmp, /etc are system symlinks to /private/{var,tmp,etc}.
+        if (sys.platform == 'darwin' and parts and parts[0] in ('var', 'tmp', 'etc')
+                and os.path.realpath('/' + parts[0]) == '/private/' + parts[0]):
+            parts = ('private', *parts)
+        root_fd = os.open('/', _DIR_FLAGS)
+        try:
+            if not parts:
+                fd, info = root_fd, os.fstat(root_fd)
+                root_fd = -1
+            else:
+                fd, info = _step_open(root_fd, parts)
+        finally:
+            if root_fd >= 0:
+                os.close(root_fd)
+
+    try:
+        expected = os.stat(target, follow_symlinks=False)
+        if not stat.S_ISDIR(expected.st_mode) or not _same(info, expected):
+            raise WorkspaceError('The workspace root must be a real directory.')
+        if info.st_uid != os.getuid():
+            raise WorkspaceError('The workspace root is not a directory owned by this account.')
+    except BaseException:
+        os.close(fd)
+        raise
+    return fd, info
+
+
 @contextmanager
-def workspace_service(root, *, allow_read, allow_write, test_callback=None):
+def workspace_service(root, *, allow_read, allow_write, test_callback=None, repo_root=None):
     """Yield ``(schemas, handler)`` confined to the trusted *root* directory."""
     if not isinstance(allow_read, bool) or not isinstance(allow_write, bool):
         raise WorkspaceError('INVALID_ARGUMENTS')
@@ -450,16 +543,11 @@ def workspace_service(root, *, allow_read, allow_write, test_callback=None):
     if not os.path.isabs(path):
         raise WorkspaceError('INVALID_ROOT')
     try:
-        fd = os.open(path, _DIR_FLAGS)
+        fd, info = _open_stepwise_dir(path, repo_root=repo_root)
+    except WorkspaceError:
+        raise
     except OSError:
         raise WorkspaceError('The workspace root must be a real directory.') from None
-    try:
-        info = os.fstat(fd)
-        if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid():
-            raise WorkspaceError('The workspace root is not a directory owned by this account.')
-    except BaseException:
-        os.close(fd)
-        raise
 
     schemas = _schemas(allow_read, allow_write, test_callback is not None)
     if not schemas:

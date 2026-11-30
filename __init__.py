@@ -15,15 +15,32 @@ identity survives a slug another provider also serves.
 from providers import register_provider
 from providers.base import ProviderProfile
 
-from .core import host_shim
-host_shim.install()
-
-from agent.turn_runtime_registry import register_native_compactor, register_whole_turn_runtime
-
+# Import and validate all core plugin modules BEFORE activating host-level shims so a broken
+# plugin update fails fast without leaving half-applied patches on the host process.
 from .accounts import catalog
+from .core import host_context, native_usage
 from .core.adapter import run_turn
 from .subagents.child_sessions import run_turn as run_child_turn
 from .core.native_compact import compact as native_compact
+from .core import host_shim
+
+for _required_name, _required_obj in (
+    ("catalog", catalog),
+    ("host_context", host_context),
+    ("native_usage", native_usage),
+    ("run_turn", run_turn),
+    ("run_child_turn", run_child_turn),
+    ("native_compact", native_compact),
+    ("host_shim", host_shim),
+):
+    if _required_obj is None:
+        raise ImportError(f"agy-acp-spike core symbol {_required_name!r} failed validation")
+if not (callable(run_turn) and callable(run_child_turn) and callable(native_compact)):
+    raise ImportError("agy-acp-spike core entrypoints must be callable")
+
+host_shim.install()
+
+from agent.turn_runtime_registry import register_native_compactor, register_whole_turn_runtime
 
 #: The api_mode this plugin owns. Declared on the profile so runtime resolution keeps it (see
 #: ``hermes_cli/runtime_provider_backends._external_process_api_mode``) and registered below so the

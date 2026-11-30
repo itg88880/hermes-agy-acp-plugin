@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from contextlib import asynccontextmanager, contextmanager
 import hmac
 import json
@@ -11,7 +12,7 @@ from threading import Event, Thread
 
 
 @contextmanager
-def open_mcp(schemas, handle_call, *, name='delegation_bridge'):
+def open_mcp(schemas, handle_call, *, name='delegation_bridge', auth_token: Callable[[], str] | None = None):
     import anyio
     from mcp import types
     from mcp.server.lowlevel import Server
@@ -50,22 +51,27 @@ def open_mcp(schemas, handle_call, *, name='delegation_bridge'):
             started.set()
             yield
 
-    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as listener:
+    listener = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    thread = None
+    try:
         listener.bind(("127.0.0.1", 0))
         listener.listen(8)
         authority = f"127.0.0.1:{listener.getsockname()[1]}"
         origin = f"http://{authority}"
-        bearer = "Bearer " + secrets.token_urlsafe(32)
+        default_bearer = "Bearer " + secrets.token_urlsafe(32)
+        expected_bearer = auth_token if callable(auth_token) else (lambda: default_bearer)
 
         async def serve(scope, receive, send):
             request = Request(scope, receive)
+            expected = expected_bearer()
             if scope.get("path") != "/mcp":
                 response = Response(status_code=404)
             elif (request.headers.getlist("host") != [authority]
                   or request.headers.getlist("origin") not in ([], [origin])):
                 response = Response(status_code=403)
-            elif (len(auth := request.headers.getlist("authorization")) != 1
-                  or not hmac.compare_digest(auth[0].encode("latin-1"), bearer.encode("ascii"))):
+            elif (not isinstance(expected, str) or not expected
+                  or len(auth := request.headers.getlist("authorization")) != 1
+                  or not hmac.compare_digest(auth[0].encode("latin-1"), expected.encode("ascii"))):
                 response = Response(status_code=401, headers={"WWW-Authenticate": "Bearer"})
             else:
                 await manager.handle_request(scope, receive, send)
@@ -79,11 +85,16 @@ def open_mcp(schemas, handle_call, *, name='delegation_bridge'):
         ))
         thread = Thread(target=server.run, kwargs={"sockets": [listener]}, name="hermes-agy-mcp", daemon=True)
         thread.start()
-        try:
-            if not started.wait(4) or not thread.is_alive():
-                raise RuntimeError("ACP delegation bridge could not start its local MCP server.")
-            yield {"type": "http", "name": name, "url": f"{origin}/mcp",
-                   "headers": [{"name": "Authorization", "value": bearer}]}
-        finally:
+        if not started.wait(4) or not thread.is_alive():
+            raise RuntimeError("ACP delegation bridge could not start its local MCP server.")
+        yield {"type": "http", "name": name, "url": f"{origin}/mcp",
+               "headers": [{"name": "Authorization", "value": expected_bearer()}]}
+    finally:
+        if thread is not None:
             server.should_exit = True
             thread.join(5)
+        if thread is None or not thread.is_alive():
+            try:
+                listener.close()
+            except OSError:
+                pass

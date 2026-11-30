@@ -141,6 +141,57 @@ const shortAccountTag = (email, label) => {
   return head.length > 8 ? `${head.slice(0, 7)}…` : head
 }
 
+const POLL_BACKOFF_MS = [1_500, 3_000, 6_000, 12_000, 30_000]
+const MAX_FAST_POLLS = 12
+const MAX_LOGIN_POLL_ERRORS = 10
+const pollState = new WeakMap()
+
+const pendingBackoffInterval = (query, isPendingData, normalInterval = FIVE_MIN) => {
+  if (!isPendingData) {
+    pollState.delete(query)
+    return normalInterval
+  }
+  let entry = pollState.get(query)
+  const stampKey = `${query?.state?.dataUpdatedAt}:${query?.state?.errorUpdatedAt}:${query?.state?.fetchStatus}`
+  if (!entry) {
+    entry = {polls: 0, lastStamp: stampKey}
+    pollState.set(query, entry)
+  } else if (entry.lastStamp !== stampKey && query?.state?.fetchStatus === 'idle') {
+    entry.polls += 1
+    entry.lastStamp = stampKey
+  }
+  if (entry.polls >= MAX_FAST_POLLS) return normalInterval
+  return POLL_BACKOFF_MS[Math.min(entry.polls, POLL_BACKOFF_MS.length - 1)]
+}
+
+const rosterQueryOptions = (ctx, connection, profile, enabled = true) => ({
+  queryKey: ['agy-acp-spike', 'accounts', connection, profile],
+  queryFn: () => ctx.rest('/accounts', {timeoutMs: 25_000}),
+  enabled,
+  staleTime: FIVE_MIN,
+  gcTime: FIVE_MIN,
+  refetchInterval: q => {
+    const list = q.state.data?.accounts
+    const pending = Array.isArray(list) && list.some(a => a.status === 'pending' || a.status === 'stale')
+    return pendingBackoffInterval(q, pending, FIVE_MIN)
+  },
+  refetchIntervalInBackground: false,
+  retry: false,
+  refetchOnWindowFocus: true
+})
+
+const isClientHttpError = error => {
+  const status = Number(error?.status ?? error?.statusCode ?? error?.response?.status)
+  if (Number.isFinite(status) && status >= 400 && status < 500) return true
+  return /\b4\d{2}\b/.test(String(error?.message || ''))
+}
+
+const stamp = value => {
+  const n = Number(value)
+  if (!Number.isFinite(n) || n <= 0) return ''
+  return ` · 更新于 ${new Date(n * (n > 1e12 ? 1 : 1000)).toLocaleTimeString()}`
+}
+
 const fmtHeatCountdown = remMs => {
   const secs = Math.max(0, Math.ceil(remMs / 1000))
   const m = Math.floor(secs / 60)
@@ -148,39 +199,121 @@ const fmtHeatCountdown = remMs => {
   return `${m}:${String(s).padStart(2, '0')}`
 }
 
-function useCacheHeat(heat) {
+const heatClockSkewMs = heat => {
+  const serverNow = Number(heat?.server_now_ms)
+  return Number.isFinite(serverNow) && serverNow > 0 ? (Date.now() - serverNow) : 0
+}
+
+function CacheHeatCountdown({heat, mode = 'chip'}) {
   const ts = Number(heat?.last_step_ts_ms)
-  const ttlMs = Number(heat?.ttl_ms) || 300_000
+  const ttlMs = Number(heat?.ttl_ms) || FIVE_MIN
   const valid = Number.isFinite(ts) && ts > 0
+  const skewMs = React.useMemo(() => heatClockSkewMs(heat), [heat?.last_step_ts_ms, heat?.server_now_ms])
+  const adjustedTs = valid ? (ts + skewMs) : 0
   const [now, setNow] = React.useState(() => Date.now())
-  const remMs = valid ? Math.max(0, ts + ttlMs - now) : 0
+
   React.useEffect(() => {
     if (!valid) return
-    const curRem = ts + ttlMs - Date.now()
-    if (curRem <= 0) {
-      setNow(Date.now())
-      return
+    let id = null
+    const stop = () => {
+      if (id !== null) {
+        clearInterval(id)
+        id = null
+      }
     }
-    setNow(Date.now())
-    const id = setInterval(() => {
+    const start = () => {
+      stop()
+      const hidden = typeof document !== 'undefined' && document.hidden
+      if (hidden) return
       const t = Date.now()
       setNow(t)
-      if (ts + ttlMs - t <= 0) clearInterval(id)
-    }, 1000)
-    return () => clearInterval(id)
-  }, [valid, ts, ttlMs])
+      if (adjustedTs + ttlMs - t <= 0) return
+      id = setInterval(() => {
+        if (typeof document !== 'undefined' && document.hidden) {
+          stop()
+          return
+        }
+        const cur = Date.now()
+        setNow(cur)
+        if (adjustedTs + ttlMs - cur <= 0) stop()
+      }, 1000)
+    }
+    const onVisibility = () => {
+      if (typeof document !== 'undefined' && document.hidden) stop()
+      else start()
+    }
+    start()
+    if (typeof document !== 'undefined' && typeof document.addEventListener === 'function') {
+      document.addEventListener('visibilitychange', onVisibility)
+    }
+    return () => {
+      stop()
+      if (typeof document !== 'undefined' && typeof document.removeEventListener === 'function') {
+        document.removeEventListener('visibilitychange', onVisibility)
+      }
+    }
+  }, [valid, adjustedTs, ttlMs])
+
   if (!valid) return null
+  const remMs = Math.max(0, adjustedTs + ttlMs - now)
   const phase = remMs > 90_000 ? 'hot' : remMs > 0 ? 'warm' : 'cold'
   const color = phase === 'hot' ? '#34d399' : phase === 'warm' ? '#fbbf24' : 'var(--ui-text-quaternary)'
-  return {
-    phase,
-    color,
-    remMs,
-    countdown: remMs > 0 ? fmtHeatCountdown(remMs) : '',
-    lastHit: typeof heat?.last_hit_pct === 'number' ? heat.last_hit_pct : null,
-    cumHit: typeof heat?.cum_hit_pct === 'number' ? heat.cum_hit_pct : null,
-    steps: Number(heat?.steps) || 0
+  const countdown = remMs > 0 ? fmtHeatCountdown(remMs) : ''
+  const lastHit = typeof heat?.last_hit_pct === 'number' ? heat.last_hit_pct : null
+  const cumHit = typeof heat?.cum_hit_pct === 'number' ? heat.cum_hit_pct : null
+  const hitSummary = [lastHit !== null ? `上步 ${lastHit}%` : '', cumHit !== null ? `累计 ${cumHit}%` : ''].filter(Boolean).join(' · ')
+
+  if (mode === 'chip') {
+    return jsxs('span', {
+      'data-agy-cache-heat': phase,
+      style: {display: 'inline-flex', alignItems: 'center', gap: '3px'},
+      children: [
+        jsx('span', {
+          'aria-hidden': 'true',
+          style: {
+            width: '5px', height: '5px', borderRadius: '999px',
+            background: color,
+            boxShadow: phase === 'hot' ? '0 0 4px rgba(52, 211, 153, 0.7)' : undefined
+          }
+        }, 'hdot'),
+        countdown && jsx('span', {style: {color, fontSize: '10px'}, children: countdown}, 'hcd')
+      ]
+    })
   }
+  if (mode === 'tip') {
+    return jsxs('div', {
+      style: {display: 'flex', alignItems: 'baseline', justifyContent: 'space-between', gap: '12px', lineHeight: '1.45'},
+      children: [
+        jsxs('span', {
+          style: {display: 'inline-flex', alignItems: 'center', gap: '5px', color: 'var(--ui-text-tertiary)', whiteSpace: 'nowrap', flexShrink: 0},
+          children: [
+            jsx('span', {style: {width: '6px', height: '6px', borderRadius: '999px', background: color}}, 'cd'),
+            jsx('span', {children: remMs > 0 ? `缓存热窗 ${countdown}` : '本会话缓存已冷'}, 'cl')
+          ]
+        }, 'ck'),
+        jsx('span', {
+          style: {color: 'var(--ui-text-primary)', fontVariantNumeric: 'tabular-nums', whiteSpace: 'nowrap', textAlign: 'right'},
+          children: hitSummary
+        }, 'cv')
+      ]
+    })
+  }
+  return jsxs('div', {
+    'data-agy-session-heat': phase,
+    style: {
+      display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '8px',
+      fontSize: '10.5px', fontVariantNumeric: 'tabular-nums',
+      padding: '4px 8px', margin: '0 10px 6px', borderRadius: '4px',
+      background: 'var(--ui-bg-quaternary)', color: 'var(--ui-text-secondary)'
+    },
+    children: [
+      jsxs('span', {style: {display: 'inline-flex', alignItems: 'center', gap: '5px'}, children: [
+        jsx('span', {style: {width: '6px', height: '6px', borderRadius: '999px', background: color}}, 'dot'),
+        jsx('span', {children: remMs > 0 ? `本会话缓存热窗 ${countdown}` : '本会话缓存已冷却'}, 'lbl')
+      ]}, 'left'),
+      jsx('span', {style: {color: 'var(--ui-text-tertiary)'}, children: hitSummary}, 'right')
+    ]
+  })
 }
 
 const compactTok = value => {
@@ -311,14 +444,14 @@ function inferProviderFromCatalog(catalog, model) {
 
 function useAgyScope() {
   const queryClient = useQueryClient()
-  const owner = useValue(host.state.focusedSessionOwner || NULL_ATOM)
-  const connection = useValue(host.state.connectionId || NULL_ATOM)
-  const profile = useValue(host.state.profile || DEFAULT_PROFILE_ATOM)
-  const gateway = useValue(host.state.gateway || IDLE_GATEWAY_ATOM)
-  const sessionId = useValue(host.state.focusedStoredSessionId || NULL_ATOM)
-  const runtimeId = useValue(host.state.focusedSessionId || host.state.activeSessionId || NULL_ATOM)
-  const hostModel = useValue(host.state.model || EMPTY_STR_ATOM)
-  const directProvider = useValue(host.state.focusedProvider || NULL_ATOM)
+  const owner = useValue(host.state?.focusedSessionOwner || NULL_ATOM)
+  const connection = useValue(host.state?.connectionId || NULL_ATOM)
+  const profile = useValue(host.state?.profile || DEFAULT_PROFILE_ATOM)
+  const gateway = useValue(host.state?.gateway || IDLE_GATEWAY_ATOM)
+  const sessionId = useValue(host.state?.focusedStoredSessionId || NULL_ATOM)
+  const runtimeId = useValue(host.state?.focusedSessionId || host.state?.activeSessionId || NULL_ATOM)
+  const hostModel = useValue(host.state?.model || EMPTY_STR_ATOM)
+  const directProvider = useValue(host.state?.focusedProvider || NULL_ATOM)
   const lastInfo = useValue($sessionModelInfo)
   const [, bumpCacheRev] = React.useState(0)
 
@@ -383,14 +516,14 @@ function Chip({ctx, connection, profile, sessionId, runtimeId}) {
     staleTime: FIVE_MIN,
     refetchInterval: q => {
       const st = q.state.data?.status
-      return (st === 'pending' || st === 'stale') ? 1_500 : FIVE_MIN
+      return pendingBackoffInterval(q, st === 'pending' || st === 'stale', FIVE_MIN)
     },
     refetchIntervalInBackground: false,
-    retry: false, refetchOnWindowFocus: false
+    retry: false, refetchOnWindowFocus: true
   })
   // The default route answers /quota. A conversation that already ran on an
   // account keeps it, so the chip's numbers must come from the binding below.
-  const sessionBusy = !!useValue(host.state.busy || NULL_ATOM)
+  const sessionBusy = !!useValue(host.state?.busy || NULL_ATOM)
   const bindingKey = React.useMemo(() => ['agy-acp-spike', 'session-account', connection, profile, sessionId],
     [connection, profile, sessionId])
   const binding = useQuery({
@@ -406,12 +539,16 @@ function Chip({ctx, connection, profile, sessionId, runtimeId}) {
     refetchIntervalInBackground: false,
     retry: false, refetchOnWindowFocus: true
   })
+  React.useEffect(() => {
+    setNotice(null)
+  }, [sessionId, runtimeId])
   React.useLayoutEffect(() => {
     if (!sessionId) return
     const state = host.state
-    const matches = () => state.focusedStoredSessionId.get() === sessionId &&
-      state.connectionId.get() === connection && state.profile.get() === profile &&
-      state.focusedSessionOwner.get()?.connectionId === connection && state.focusedSessionOwner.get()?.profile === profile
+    if (!state?.busy?.listen) return
+    const matches = () => state.focusedStoredSessionId?.get?.() === sessionId &&
+      state.connectionId?.get?.() === connection && state.profile?.get?.() === profile &&
+      state.focusedSessionOwner?.get?.()?.connectionId === connection && state.focusedSessionOwner?.get?.()?.profile === profile
     let live = true
     // Subscribe to the store edge instead of rendering a previous `busy`
     // value: React may batch a short turn's updates into one paint.
@@ -429,19 +566,7 @@ function Chip({ctx, connection, profile, sessionId, runtimeId}) {
   }, [bindingKey, connection, profile, queryClient, sessionId])
   const bound = !!sessionId && binding.data?.status === 'ok' && binding.data.bound
   const boundId = bound ? binding.data.account_id : null
-  const roster = useQuery({
-    queryKey: ['agy-acp-spike', 'accounts', connection, profile],
-    queryFn: () => ctx.rest('/accounts', {timeoutMs: 25_000}),
-    enabled: bound,
-    staleTime: FIVE_MIN,
-    refetchInterval: q => {
-      const list = q.state.data?.accounts
-      if (Array.isArray(list) && list.some(a => a.status === 'pending' || a.status === 'stale')) return 1_500
-      return FIVE_MIN
-    },
-    refetchIntervalInBackground: false,
-    retry: false, refetchOnWindowFocus: false
-  })
+  const roster = useQuery(rosterQueryOptions(ctx, connection, profile, bound))
   const boundRow = boundId ? roster.data?.accounts?.find(a => a.id === boundId) : null
   const boundLabel = bound ? (binding.data.label || MISSING_LABEL) : null
   const bindingUnknown = !!sessionId && (binding.isError || binding.data?.known === false)
@@ -460,6 +585,9 @@ function Chip({ctx, connection, profile, sessionId, runtimeId}) {
     (sameAsActive && (query.isPending || query.data?.status === 'pending'))
   )
   const defaultPending = !bound && !defaultGroups.length && (query.isPending || query.data?.status === 'pending')
+  const quotaReadFailed = bound
+    ? (!boundGroups.length && (roster.isError || (sameAsActive && query.isError)))
+    : (!defaultGroups.length && query.isError)
   const effectiveAccount = bound
     ? (boundRow || {id: boundId, email: null, label: boundLabel, tier: '', system: boundId === 'system'})
     : (query.data?.account || {id: query.data?.active_id, email: null, label: query.data?.label, tier: query.data?.tier || '', system: !!query.data?.system})
@@ -475,27 +603,22 @@ function Chip({ctx, connection, profile, sessionId, runtimeId}) {
   if (bound && binding.data?.missing) {
     quotaTail = MISSING_LABEL
   } else if (bound) {
-    quotaTail = boundGroups.length ? quotaLine(boundGroups, selected) : boundPending ? '读取中…' : '额度未知'
+    quotaTail = boundGroups.length ? quotaLine(boundGroups, selected) : quotaReadFailed ? '额度读取失败' : boundPending ? '读取中…' : '额度未知'
     if (boundGroups.length && exhausted(boundGroups)) shortage = ' · 额度不足'
-  } else if (binding.isPending && !!sessionId && !defaultGroups.length) {
+  } else if (binding.isPending && !!sessionId && !defaultGroups.length && !query.isError) {
     quotaTail = '读取中…'
   } else {
-    quotaTail = defaultGroups.length ? quotaLine(defaultGroups, selected) : defaultPending ? '读取中…' : '额度未知'
+    quotaTail = defaultGroups.length ? quotaLine(defaultGroups, selected) : quotaReadFailed ? '额度读取失败' : defaultPending ? '读取中…' : '额度未知'
     if (defaultGroups.length && exhausted(defaultGroups)) shortage = ' · 额度不足'
   }
   const text = `AGY ${quotaTail}`
-  const stale = query.isError && defaultGroups.length ? ' · 上次' : ''
-  const stamp = value => {
-    const n = Number(value)
-    if (!Number.isFinite(n) || n <= 0) return ''
-    return ` · 更新于 ${new Date(n * (n > 1e12 ? 1 : 1000)).toLocaleTimeString()}`
-  }
+  const stale = (query.isError || (bound && roster.isError)) && !quotaReadFailed && (bound ? boundGroups.length : defaultGroups.length) ? ' · 上次' : ''
   const boundChecked = stamp(boundRow?.checked_at)
   const tipGroups = displayGroups.length ? displayGroups : defaultGroups
   const tipUsage = (bound ? boundRow?.usage : query.data?.usage) || (sameAsActive ? query.data?.usage : null)
   const defaultTierMeta = tierMetaOf(query.data?.tier || query.data?.account?.tier)
-  const isoText = effectiveAccount?.system ? '本机系统登录' : '独立沙箱隔离'
-  const cacheHeat = useCacheHeat(bound ? binding.data?.cache_heat : null)
+  const rawHeat = bound ? binding.data?.cache_heat : null
+  const hasHeat = Number.isFinite(Number(rawHeat?.last_step_ts_ms)) && Number(rawHeat?.last_step_ts_ms) > 0
   const boundDisp = boundRow?.email || boundLabel
   const defaultDisp = query.data?.account?.email || query.data?.label || '读取中'
   const showSeparateDefault = !!sessionId && ((bound && !sameAsActive) || !bound)
@@ -504,6 +627,8 @@ function Chip({ctx, connection, profile, sessionId, runtimeId}) {
   const tipMuted = {color: 'var(--ui-text-tertiary)', whiteSpace: 'nowrap', flexShrink: 0}
   const tipVal = {color: 'var(--ui-text-primary)', fontVariantNumeric: 'tabular-nums', whiteSpace: 'nowrap', textAlign: 'right'}
   const checkedAt = bound ? (boundRow?.checked_at || (sameAsActive ? query.data?.checked_at : null)) : query.data?.checked_at
+  const checkedStamp = stamp(checkedAt)
+  const quotaErr = query.isError ? query.error : (bound && roster.isError ? roster.error : null)
 
   const tipContent = jsxs('div', {
     style: {minWidth: '256px', maxWidth: '312px', fontSize: '11.5px', lineHeight: '1.45', fontWeight: 400, color: 'var(--ui-text-primary)', fontVariantNumeric: 'tabular-nums'},
@@ -527,6 +652,18 @@ function Chip({ctx, connection, profile, sessionId, runtimeId}) {
         jsx('span', {style: {color: 'var(--ui-text-secondary)', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap'}, children: `${defaultDisp}${defaultTierMeta ? ` [${defaultTierMeta.label}]` : ''}`}, 'def-v')
       ]}, 'r-def'),
       bindingUnknown && jsx('div', {style: {fontSize: '10.5px', color: 'var(--ui-text-tertiary)', marginTop: '2px'}, children: '会话归属读取失败，暂显示默认账号'}, 'r-unk'),
+      quotaErr && jsxs('div', {
+        style: {display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '8px', fontSize: '10.5px', color: '#f87171', marginTop: '3px'},
+        children: [
+          jsx('span', {style: {minWidth: 0, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap'}, children: `AGY 额度读取失败：${errorText(quotaErr)}`}, 'qerr-t'),
+          jsx('button', {
+            type: 'button',
+            onClick: e => { e.stopPropagation(); query.refetch(); if (bound) roster.refetch() },
+            style: {flexShrink: 0, textDecoration: 'underline', cursor: 'pointer', color: 'var(--ui-text-primary)', background: 'transparent', border: 'none', padding: 0, fontSize: '10.5px'},
+            children: '重试'
+          }, 'qerr-r')
+        ]
+      }, 'r-qerr'),
       tipGroups.length > 0 && jsx('div', {style: tipDivider}, 'd1'),
       ...tipGroups.map(g => {
         const items = sortWindows(g)
@@ -539,17 +676,8 @@ function Chip({ctx, connection, profile, sessionId, runtimeId}) {
           jsx('span', {style: tipVal, children: summary}, 'gv')
         ]}, `g-${g.name}`)
       }),
-      (cacheHeat || (tipUsage?.all && (tipUsage.all.requests > 0 || tipUsage.all.total_tokens > 0))) && jsx('div', {style: tipDivider}, 'd2'),
-      cacheHeat && jsxs('div', {style: tipRow, children: [
-        jsxs('span', {style: {display: 'inline-flex', alignItems: 'center', gap: '5px', ...tipMuted}, children: [
-          jsx('span', {style: {width: '6px', height: '6px', borderRadius: '999px', background: cacheHeat.phase === 'hot' ? '#34d399' : cacheHeat.phase === 'warm' ? '#fbbf24' : 'var(--ui-text-quaternary)'}}, 'cd'),
-          jsx('span', {children: cacheHeat.remMs > 0 ? `缓存热窗 ${cacheHeat.countdown}` : '本会话缓存已冷'}, 'cl')
-        ]}, 'ck'),
-        jsx('span', {style: tipVal, children: [
-          cacheHeat.lastHit !== null ? `上步 ${cacheHeat.lastHit}%` : '',
-          cacheHeat.cumHit !== null ? `累计 ${cacheHeat.cumHit}%` : ''
-        ].filter(Boolean).join(' · ')}, 'cv')
-      ]}, 'r-heat'),
+      (hasHeat || (tipUsage?.all && (tipUsage.all.requests > 0 || tipUsage.all.total_tokens > 0))) && jsx('div', {style: tipDivider}, 'd2'),
+      hasHeat && jsx(CacheHeatCountdown, {heat: rawHeat, mode: 'tip'}, 'r-heat'),
       tipUsage?.all && (tipUsage.all.requests > 0 || tipUsage.all.total_tokens > 0) && (() => {
         const a = tipUsage.all
         const t = tipUsage.today
@@ -571,13 +699,16 @@ function Chip({ctx, connection, profile, sessionId, runtimeId}) {
       })(),
       jsx('div', {style: tipDivider}, 'd3'),
       jsxs('div', {style: {...tipRow, fontSize: '10.5px', color: 'var(--ui-text-quaternary)'}, children: [
-        jsx('span', {children: checkedAt ? `${new Date(checkedAt * 1000).toLocaleTimeString()} 检查` : '等待检查'}, 'ft-l'),
+        jsx('span', {children: checkedStamp ? `${checkedStamp.slice(3)} 检查` : '等待检查'}, 'ft-l'),
         jsx('span', {children: '点击管理账号与设置'}, 'ft-r')
       ]}, 'r-foot')
     ]
   })
   const invalidateQuota = () => queryClient.invalidateQueries({queryKey: ['agy-acp-spike', 'plan-quota', connection, profile]})
-  const scoped = vars => host.state.connectionId.get() === vars.connection && host.state.profile.get() === vars.profile
+  const scoped = vars =>
+    host.state?.connectionId?.get?.() === vars.connection &&
+    host.state?.profile?.get?.() === vars.profile &&
+    (!('expectedSessionId' in vars) || host.state?.focusedStoredSessionId?.get?.() === vars.expectedSessionId)
   // Owned by the CHIP, not the popover: a confirm followed by an immediate
   // dismiss must still settle. Cache writes ride mutationFn, so they land even
   // if the chip unmounts on a connection/profile switch.
@@ -689,24 +820,7 @@ function Chip({ctx, connection, profile, sessionId, runtimeId}) {
             },
             children: effectiveTier.label
           }, 'tier'),
-          cacheHeat && jsxs('span', {
-            'data-agy-cache-heat': cacheHeat.phase,
-            style: {display: 'inline-flex', alignItems: 'center', gap: '3px'},
-            children: [
-              jsx('span', {
-                'aria-hidden': 'true',
-                style: {
-                  width: '5px', height: '5px', borderRadius: '999px',
-                  background: cacheHeat.color,
-                  boxShadow: cacheHeat.phase === 'hot' ? '0 0 4px rgba(52, 211, 153, 0.7)' : undefined
-                }
-              }, 'hdot'),
-              cacheHeat.countdown && jsx('span', {
-                style: {color: cacheHeat.color, fontSize: '10px'},
-                children: cacheHeat.countdown
-              }, 'hcd')
-            ]
-          }, 'heat'),
+          hasHeat && jsx(CacheHeatCountdown, {heat: rawHeat, mode: 'chip'}, 'heat'),
           jsx('span', {children: `${quotaTail}${shortage}${stale}`}, 'q')
         ]
       })})
@@ -726,12 +840,12 @@ function Chip({ctx, connection, profile, sessionId, runtimeId}) {
         activeFallback: query.data?.active_id || null, quotaLabel: query.data?.label || null,
         onChanged: invalidateQuota, select: selectAccount, handoff: handoffAccount, sessionBusy, notice, setNotice, scoped,
         binding: binding.data || null, boundId, boundLabel, boundRow, bindingKnown, bindingUnknown,
-        cacheHeat, sessionId, runtimeId, contentRef
+        rawHeat, hasHeat, sessionId, runtimeId, contentRef
       })}, 'content')
   ]})
 }
 
-function AccountPopover({ctx, connection, profile, titleId, groups, selected, onPickGroup, usageScope, onPickUsageScope, activeFallback, quotaLabel, onChanged, select, handoff, sessionBusy, notice, setNotice, scoped, binding, boundId, boundLabel, boundRow, bindingKnown, bindingUnknown, cacheHeat, sessionId, runtimeId, contentRef}) {
+function AccountPopover({ctx, connection, profile, titleId, groups, selected, onPickGroup, usageScope, onPickUsageScope, activeFallback, quotaLabel, onChanged, select, handoff, sessionBusy, notice, setNotice, scoped, binding, boundId, boundLabel, boundRow, bindingKnown, bindingUnknown, rawHeat, hasHeat, sessionId, runtimeId, contentRef}) {
   const hasSession = !!sessionId
   const scope = scopeKey(connection, profile)
   const [stagedId, setStagedId] = React.useState(null)
@@ -744,6 +858,10 @@ function AccountPopover({ctx, connection, profile, titleId, groups, selected, on
   const sent = React.useRef(false)
   React.useEffect(() => { if (!select.isPending && !handoff.isPending) sent.current = false })
   React.useEffect(() => { if (notice?.kind === 'success') setStagedId(null) }, [notice])
+  React.useEffect(() => {
+    setStagedId(null)
+    setNotice(null)
+  }, [sessionId, runtimeId])
   const setAttempt = value => {
     attemptRef.current = value
     if (value) attempts.set(scope, value)
@@ -752,12 +870,7 @@ function AccountPopover({ctx, connection, profile, titleId, groups, selected, on
   }
 
   const queryClient = useQueryClient()
-  const roster = useQuery({
-    queryKey: ['agy-acp-spike', 'accounts', connection, profile],
-    queryFn: () => ctx.rest('/accounts', {timeoutMs: 20_000}),
-    staleTime: 15_000, gcTime: 5 * 60_000, retry: false, refetchOnWindowFocus: false,
-    refetchInterval: q => q.state.data?.accounts?.some(a => a.status === 'pending' || a.status === 'stale') ? 1_500 : false
-  })
+  const roster = useQuery(rosterQueryOptions(ctx, connection, profile, true))
   const refreshAll = async () => {
     try { await ctx.rest('/accounts/refresh', {method: 'POST', body: {}}) } catch {}
     roster.refetch(); onChanged()
@@ -904,17 +1017,30 @@ function AccountPopover({ctx, connection, profile, titleId, groups, selected, on
     if (!attempt?.id || !isPendingStatus(attempt.status)) return
     let stop = false
     let timer
+    let errCount = 0
     const attemptId = attempt.id
     const tick = async () => {
       try {
         const res = await ctx.rest(`/accounts/login/${encodeURIComponent(attemptId)}`, {timeoutMs: 15_000})
         if (stop) return
+        errCount = 0
+        setLoginError(null)
         const current = attemptRef.current
         if (!current || current.id !== attemptId || !isPendingStatus(current.status)) return
         const {status} = applyLoginResult(current, res)
         if (DONE.has(status) || FAILED.has(status)) return
       } catch (error) {
         if (stop) return
+        errCount += 1
+        if (isClientHttpError(error) || errCount >= MAX_LOGIN_POLL_ERRORS) {
+          const msg = `登录状态轮询已停止：${errorText(error)}`
+          setLoginError(msg)
+          const current = attemptRef.current
+          if (current && current.id === attemptId) {
+            setAttempt({...current, status: 'error', message: errorText(error)})
+          }
+          return
+        }
         setLoginError(errorText(error))
       }
       if (!stop) timer = setTimeout(tick, LOGIN_POLL_MS)
@@ -924,8 +1050,8 @@ function AccountPopover({ctx, connection, profile, titleId, groups, selected, on
   }, [attempt?.id, attempt?.status])
 
   const busy = select.isPending || handoff.isPending || loginPending || cancelPending
-  const canConfirmDefault = !!staged && staged.id !== activeId && revision !== undefined && revision !== null && !busy && !roster.isFetching
-  const canHandoffToStaged = !!staged && !!boundId && !binding?.missing && staged.id !== boundId && !busy && !sessionBusy && !roster.isFetching
+  const canConfirmDefault = !!staged && staged.id !== activeId && revision !== undefined && revision !== null && !busy
+  const canHandoffToStaged = !!staged && !!boundId && !binding?.missing && staged.id !== boundId && !busy && !sessionBusy
   const stagedShort = staged ? (shortAccountTag(staged.email || staged.label) || staged.email || staged.label) : ''
   const confirmLabel = staged ? `确认切换到 ${staged.email || staged.label}` : '确认切换'
   const showSwitchAndHandoff = !!staged && staged.id !== activeId && !!boundId && !binding?.missing && staged.id !== boundId
@@ -949,9 +1075,9 @@ function AccountPopover({ctx, connection, profile, titleId, groups, selected, on
   }
 
   const sameFocus = () => {
-    if (!scoped({connection, profile})) return false
-    if (host.state.focusedStoredSessionId?.get?.() !== sessionId) return false
-    const liveFocused = (host.state.focusedSessionId || host.state.activeSessionId)?.get?.()
+    if (!scoped({connection, profile, expectedSessionId: sessionId})) return false
+    if (host.state?.focusedStoredSessionId?.get?.() !== sessionId) return false
+    const liveFocused = (host.state?.focusedSessionId || host.state?.activeSessionId)?.get?.()
     if (liveFocused && runtimeId && liveFocused !== runtimeId) return false
     return true
   }
@@ -967,6 +1093,7 @@ function AccountPopover({ctx, connection, profile, titleId, groups, selected, on
     }
     select.mutate({
       accountId: staged.id, revision, label: staged.email || staged.label || staged.id, connection, profile,
+      expectedSessionId: sessionId,
       boundId, boundLabel: boundEmail || boundLabel || null, unboundSessionIds,
       handoffSessionId: withHandoff ? sessionId : null
     })
@@ -978,7 +1105,7 @@ function AccountPopover({ctx, connection, profile, titleId, groups, selected, on
     setNotice(null)
     handoff.mutate({
       accountId: target.id, label: target.email || target.label || target.id,
-      connection, profile, handoffSessionId: sessionId,
+      connection, profile, expectedSessionId: sessionId, handoffSessionId: sessionId,
       unboundSessionIds: typeof runtimeId === 'string' && runtimeId ? [runtimeId] : []
     })
   }
@@ -1103,28 +1230,7 @@ function AccountPopover({ctx, connection, profile, titleId, groups, selected, on
           jsx('span', {className: 'font-medium text-(--ui-text-primary)', children: '新会话：'}, 'label'),
           jsx('span', {children: `将使用默认账号 ${active?.email || active?.label || '—'}`}, 'value')
         ]}, 'scope-summary')),
-    cacheHeat && jsxs('div', {
-      'data-agy-session-heat': cacheHeat.phase,
-      style: {
-        display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '8px',
-        fontSize: '10.5px', fontVariantNumeric: 'tabular-nums',
-        padding: '4px 8px', margin: '0 10px 6px', borderRadius: '4px',
-        background: 'var(--ui-bg-quaternary)', color: 'var(--ui-text-secondary)'
-      },
-      children: [
-        jsxs('span', {style: {display: 'inline-flex', alignItems: 'center', gap: '5px'}, children: [
-          jsx('span', {style: {width: '6px', height: '6px', borderRadius: '999px', background: cacheHeat.color}}, 'dot'),
-          jsx('span', {children: cacheHeat.remMs > 0 ? `本会话缓存热窗 ${cacheHeat.countdown}` : '本会话缓存已冷却'}, 'lbl')
-        ]}, 'left'),
-        jsx('span', {
-          style: {color: 'var(--ui-text-tertiary)'},
-          children: [
-            cacheHeat.lastHit !== null ? `上步 ${cacheHeat.lastHit}%` : '',
-            cacheHeat.cumHit !== null ? `累计 ${cacheHeat.cumHit}%` : ''
-          ].filter(Boolean).join(' · ')
-        }, 'right')
-      ]
-    }, 'session-heat'),
+    hasHeat && jsx(CacheHeatCountdown, {heat: rawHeat, mode: 'popover'}, 'session-heat'),
     (groups.length > 1 || hasAnyUsage) && jsxs('div', {
       className: 'flex items-center justify-between gap-2 px-3 pb-1.5',
       children: [
@@ -1201,7 +1307,7 @@ function AccountPopover({ctx, connection, profile, titleId, groups, selected, on
       showLoginPanel && jsx(LoginPanel, {
         attempt, busy: loginBusy, cancelPending,
         onOpen: openLoginUrl, onCancel: cancelLogin, onRefresh: refreshAll,
-        onDismiss: () => setAttempt(null)
+        onDismiss: () => { setAttempt(null); setLoginError(null) }
       }, 'login'),
       loginError && jsx('div', {'data-agy-login-error': '', role: 'alert', className: 'mb-1.5 text-[0.6875rem] text-destructive', children: loginError}, 'login-error'),
       message && jsx('div', {'data-agy-account-message': '', role: 'status', 'aria-live': 'polite',
@@ -1537,10 +1643,10 @@ export default { id: 'agy-acp-spike', name: 'Antigravity ACP', register(ctx) {
     ctx.onEvent('session.info', event => {
       const provider = event?.payload?.provider
       if (typeof provider !== 'string' || !provider) return
-      const {state} = host
-      const owner = state.focusedSessionOwner.get()
-      if (!owner || !event.session_id || event.session_id !== state.focusedSessionId.get() ||
-          owner.connectionId !== state.connectionId.get() || owner.profile !== state.profile.get() ||
+      const state = host?.state
+      const owner = state?.focusedSessionOwner?.get?.()
+      if (!owner || !event?.session_id || event.session_id !== state?.focusedSessionId?.get?.() ||
+          owner.connectionId !== state?.connectionId?.get?.() || owner.profile !== state?.profile?.get?.() ||
           (event.profile && event.profile !== owner.profile) ||
           (event.connectionId && event.connectionId !== owner.connectionId)) return
       $sessionModelInfo.set({...owner, runtimeId: event.session_id, provider})
@@ -1551,7 +1657,7 @@ export default { id: 'agy-acp-spike', name: 'Antigravity ACP', register(ctx) {
     area: STATUSBAR_AREAS?.right || 'statusBar.right',
     order: 125,
     title: 'Antigravity 账号与额度',
-    render: () => host.state.focusedStoredSessionId && host.state.busy
+    render: () => host?.state?.focusedStoredSessionId && host?.state?.busy
       ? jsx(FocusedChip, {ctx})
       : jsx(DegradedChip, {})
   })

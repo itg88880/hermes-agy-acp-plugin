@@ -6,6 +6,7 @@ naturally and failures include diagnostics. Callers needing strict Darwin ``sand
 Bash-builtin isolation may pass ``strict_sandbox=True``.
 """
 
+from collections import deque
 import os
 from pathlib import Path
 import signal
@@ -13,6 +14,7 @@ import stat
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 
 from .workspace_tools import _sensitive
@@ -202,7 +204,10 @@ def _scrub_output(raw: bytes, source: Path, work: Path) -> str:
     return text
 
 
-def _run(parsed, work, home, temp, checkpoint, *, strict_sandbox=False, source=None):
+_MAX_CAPTURE_BYTES = 256 * 1024
+
+
+def _run(parsed, work, home, temp, checkpoint, *, strict_sandbox=False, source=None, deadline=None):
     kind, target, args = parsed
     if strict_sandbox:
         argv = [
@@ -251,28 +256,68 @@ def _run(parsed, work, home, temp, checkpoint, *, strict_sandbox=False, source=N
         stdout=stdout_mode,
         stderr=stderr_mode,
     ) as proc:
+        pgid = proc.pid
+        chunks: deque[bytes] = deque()
+        captured = 0
+        reader: threading.Thread | None = None
+
+        if proc.stdout is not None:
+            def _drain(stream):
+                nonlocal captured
+                try:
+                    read_fn = getattr(stream, "read1", None) or stream.read
+                    while True:
+                        block = read_fn(32768)
+                        if not block:
+                            break
+                        chunks.append(block)
+                        captured += len(block)
+                        while captured > _MAX_CAPTURE_BYTES and len(chunks) > 1:
+                            dropped = chunks.popleft()
+                            captured -= len(dropped)
+                        if captured > _MAX_CAPTURE_BYTES and len(chunks) == 1:
+                            chunks[0] = chunks[0][-_MAX_CAPTURE_BYTES:]
+                            captured = len(chunks[0])
+                except OSError:
+                    pass
+
+            reader = threading.Thread(target=_drain, args=(proc.stdout,), daemon=True, name="hermes-ws-check-drain")
+            reader.start()
+
         try:
             while True:
                 left = checkpoint()
                 try:
                     code = proc.wait(timeout=min(left, _POLL))
+                    break
                 except subprocess.TimeoutExpired:
                     continue
-                checkpoint()
-                out = b""
-                if proc.stdout is not None:
-                    try:
-                        out = proc.stdout.read(256 * 1024) or b""
-                    except OSError:
-                        out = b""
-                cleaned = _scrub_output(out, source or work, work) if not strict_sandbox else ""
-                return code, cleaned
+            # Kill any surviving background grandchildren in the process group so stdout reaches EOF.
+            try:
+                os.killpg(pgid, signal.SIGKILL)
+            except OSError:
+                pass
+            if reader is not None:
+                rem = checkpoint()
+                reader.join(timeout=rem)
+                if reader.is_alive():
+                    raise _Stopped("timed_out")
+            out = b"".join(chunks)[-_MAX_CAPTURE_BYTES:] if chunks else b""
+            cleaned = _scrub_output(out, source or work, work) if not strict_sandbox else ""
+            return code, cleaned
         finally:
-            if proc.returncode is None:
+            try:
+                os.killpg(pgid, signal.SIGKILL)
+            except OSError:
+                pass
+            if proc.stdout is not None:
                 try:
-                    os.killpg(proc.pid, signal.SIGKILL)
-                except ProcessLookupError:
+                    proc.stdout.close()
+                except OSError:
                     pass
+            if reader is not None and reader.is_alive():
+                rem = max(0.0, (deadline - time.monotonic()) if deadline is not None else 0.5)
+                reader.join(timeout=min(rem, 1.0))
 
 
 def make_check(root, argv, *, cancelled, strict_sandbox=False):
@@ -309,7 +354,10 @@ def make_check(root, argv, *, cancelled, strict_sandbox=False):
                 if command[0] == "script" and not (work / command[1]).is_file():
                     return _result("missing_script")
                 phase = "launch_error"
-                code, output = _run(command, work, home, temp, checkpoint, strict_sandbox=strict_sandbox, source=source)
+                code, output = _run(
+                    command, work, home, temp, checkpoint,
+                    strict_sandbox=strict_sandbox, source=source, deadline=deadline,
+                )
                 return _result("passed" if code == 0 else "failed", code, output=output)
         except _Stopped as exc:
             return _result(exc.args[0])

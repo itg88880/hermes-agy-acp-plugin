@@ -1,0 +1,963 @@
+"""Regression tests for Worker A fixes: ACP runtime, approvals, pool, and host tool bridge."""
+
+from __future__ import annotations
+
+from contextlib import ExitStack, contextmanager, nullcontext
+from functools import partial
+import importlib
+import io
+import json
+import os
+from pathlib import Path
+import socket
+import sys
+import tempfile
+import threading
+import time
+from types import SimpleNamespace
+import unittest
+from unittest.mock import patch
+
+
+PLUGIN_ROOT = Path(__file__).resolve().parent.parent
+_PKG_NAME = "agy_acp_spike_rt_pkg"
+
+
+def _load_plugin_pkg():
+    if _PKG_NAME not in sys.modules:
+        pkg = types.ModuleType(_PKG_NAME)
+        pkg.__path__ = [str(PLUGIN_ROOT)]
+        pkg.__package__ = _PKG_NAME
+        sys.modules[_PKG_NAME] = pkg
+    return sys.modules[_PKG_NAME]
+
+
+import types  # noqa: E402
+
+_PKG = _load_plugin_pkg()
+acp_client = importlib.import_module(f"{_PKG_NAME}.core.acp_client")
+adapter = importlib.import_module(f"{_PKG_NAME}.core.adapter")
+approval_timer = importlib.import_module(f"{_PKG_NAME}.core.approval_timer")
+host_context = importlib.import_module(f"{_PKG_NAME}.core.host_context")
+host_tools = importlib.import_module(f"{_PKG_NAME}.core.host_tools")
+host_tools_transport = importlib.import_module(f"{_PKG_NAME}.core.host_tools_transport")
+account_runtime = importlib.import_module(f"{_PKG_NAME}.accounts.account_runtime")
+
+
+class _FakeClock:
+    def __init__(self, start: float = 100.0):
+        self.t = start
+
+    def __call__(self) -> float:
+        return self.t
+
+    def advance(self, dt: float) -> float:
+        self.t += dt
+        return self.t
+
+
+class _FakeDB:
+    def __init__(self, initial: dict | None = None):
+        self.rows: dict[str, dict] = {}
+        if initial:
+            for sid, cfg in initial.items():
+                self.rows[sid] = dict(cfg)
+        self.patches: list[tuple[str, dict]] = []
+
+    def get_session_model_config_value(self, session_id: str, key: str):
+        return self.rows.get(session_id, {}).get(key)
+
+    def patch_session_model_config(self, session_id: str, patch_dict: dict):
+        self.patches.append((session_id, dict(patch_dict)))
+        row = self.rows.setdefault(session_id, {})
+        for k, v in patch_dict.items():
+            if v is None:
+                row.pop(k, None)
+            else:
+                row[k] = v
+
+
+class _PipeTransport:
+    """In-process JSONL pipe pair backing a real Connection without spawning agy."""
+
+    def __init__(self):
+        self.in_r, self.in_w = os.pipe()
+        self.out_r, self.out_w = os.pipe()
+        self.stdin = os.fdopen(self.in_w, "wb", buffering=0)
+        self.stdout = os.fdopen(self.out_r, "rb", buffering=0)
+        self.peer_in = os.fdopen(self.in_r, "rb", buffering=0)
+        self.peer_out = os.fdopen(self.out_w, "wb", buffering=0)
+        self.stderr = io.BytesIO(b"")
+        self.pid = os.getpid()
+        self.returncode = None
+
+    def poll(self):
+        return self.returncode
+
+    def wait(self, timeout=None):
+        return 0 if self.returncode is not None else None
+
+    def write_server(self, obj: dict):
+        self.peer_out.write((json.dumps(obj) + "\n").encode("utf-8"))
+        self.peer_out.flush()
+
+    def close(self):
+        self.returncode = 0
+        for f in (self.stdin, self.stdout, self.peer_in, self.peer_out):
+            try:
+                f.close()
+            except Exception:
+                pass
+
+
+class TestManagedSandboxAndSelectors(unittest.TestCase):
+    def test_managed_home_does_not_append_inner_sandbox_flag(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp) / "homes" / ("a" * 32)
+            home.mkdir(parents=True, mode=0o700)
+            work = Path(tmp) / "work"
+            work.mkdir()
+            captured: list[tuple[str, list[str]]] = []
+
+            def fake_command(mhome, argv_tail, *, workspace=None):
+                captured.append((str(mhome), list(argv_tail)))
+                return ["/bin/echo", *argv_tail], {"HOME": str(mhome)}
+
+            class _DummyProc:
+                stdin = io.BytesIO()
+                stdout = io.BytesIO()
+                stderr = None
+                pid = 999999
+
+                def poll(self):
+                    return 0
+
+                def wait(self, timeout=None):
+                    return 0
+
+            with patch.object(account_runtime, "command", side_effect=fake_command), \
+                 patch.object(acp_client.subprocess, "Popen", return_value=_DummyProc()):
+                conn = acp_client.Connection(str(work), managed_home=str(home), sandbox=True)
+                conn.__enter__()
+                conn._closed = True
+
+            self.assertEqual(len(captured), 1)
+            self.assertNotIn("--sandbox", captured[0][1])
+            self.assertIn("--include-default-customizations=false", captured[0][1])
+
+    def test_unmanaged_home_appends_sandbox_when_enabled(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            seen_argv: list[list[str]] = []
+
+            class _DummyProc:
+                stdin = io.BytesIO()
+                stdout = io.BytesIO()
+                stderr = None
+                pid = 999999
+
+                def poll(self):
+                    return 0
+
+                def wait(self, timeout=None):
+                    return 0
+
+            def fake_popen(argv, **kwargs):
+                seen_argv.append(list(argv))
+                return _DummyProc()
+
+            with patch.object(acp_client.subprocess, "Popen", side_effect=fake_popen):
+                conn = acp_client.Connection(tmp, managed_home=None, sandbox=True)
+                conn.__enter__()
+                conn._closed = True
+
+            self.assertEqual(len(seen_argv), 1)
+            self.assertIn("--sandbox", seen_argv[0])
+
+    def test_receive_and_drain_idle_support_fd_ge_1024(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            pipe = _PipeTransport()
+            high_fd = None
+            try:
+                # Duplicate stdout pipe fd above 1024 so select.select() would raise ValueError.
+                try:
+                    high_fd = os.fcntl(pipe.stdout.fileno(), os.F_DUPFD, 1050) if hasattr(os, "fcntl") else None
+                except Exception:
+                    high_fd = None
+                if high_fd is None:
+                    import fcntl
+                    high_fd = fcntl.fcntl(pipe.stdout.fileno(), fcntl.F_DUPFD, 1050)
+                self.assertGreaterEqual(high_fd, 1024)
+                high_stdout = os.fdopen(high_fd, "rb", buffering=0)
+                high_fd = None  # owned by high_stdout now
+
+                conn = acp_client.Connection(tmp, sandbox=False)
+                conn.proc = SimpleNamespace(
+                    stdin=pipe.stdin,
+                    stdout=high_stdout,
+                    stderr=None,
+                    pid=os.getpid(),
+                    poll=lambda: None,
+                    wait=lambda timeout=None: 0,
+                )
+                pipe.write_server({"jsonrpc": "2.0", "method": "session/update", "params": {"sessionId": "s1", "update": {}}})
+                msg = conn.receive(timeout=0.2)
+                self.assertIsNotNone(msg)
+                self.assertEqual(msg["method"], "session/update")
+
+                pipe.write_server({"jsonrpc": "2.0", "method": "session/update", "params": {"sessionId": "s1", "update": {}}})
+                self.assertTrue(conn.drain_idle())
+                high_stdout.close()
+            finally:
+                if high_fd is not None:
+                    os.close(high_fd)
+                pipe.close()
+
+    def test_drain_idle_512_limit_rejects_overflow_dirty_connection(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            pipe = _PipeTransport()
+            try:
+                conn = acp_client.Connection(tmp, sandbox=False)
+                conn.proc = pipe
+                for i in range(100):
+                    pipe.write_server({"jsonrpc": "2.0", "method": "session/update", "params": {"n": i}})
+                self.assertTrue(conn.drain_idle())
+
+                for i in range(520):
+                    pipe.write_server({"jsonrpc": "2.0", "method": "session/update", "params": {"n": i}})
+                self.assertFalse(conn.drain_idle())
+            finally:
+                pipe.close()
+
+    def test_prompt_outcome_unknown_sanitizes_and_keeps_eof_401_hints(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            conn = acp_client.Connection(tmp, sandbox=False)
+            with patch.object(conn, "_exchange", side_effect=EOFError(
+                "agy closed its ACP output (401 UNAUTHENTICATED token=secret-xyz https://private.example/?key=abc)"
+            )):
+                with self.assertRaises(acp_client.PromptOutcomeUnknown) as ctx:
+                    conn.request("session/prompt", {"sessionId": "s1", "prompt": []})
+            msg = str(ctx.exception)
+            self.assertIn("EOF", msg)
+            self.assertIn("401", msg)
+            self.assertIn("UNAUTHENTICATED", msg)
+            self.assertNotIn("secret-xyz", msg)
+            self.assertNotIn("private.example", msg)
+
+
+class TestExchangeSteerAndTimers(unittest.TestCase):
+    def test_primary_cancelled_with_inflight_steer_does_not_raise_interrupted(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            conn = acp_client.Connection(tmp, sandbox=False)
+            conn.proc = SimpleNamespace(stdin=io.BytesIO(), stdout=io.BytesIO(), pid=os.getpid(), poll=lambda: None, wait=lambda timeout=None: 0)
+            sent_frames: list[dict] = []
+            conn.send = lambda obj: sent_frames.append(obj)
+
+            clock = _FakeClock(100.0)
+            steer_queue = ["follow up"]
+            steer_failures: list[tuple[str, str]] = []
+            cancelled_flag = [False]
+
+            # Step 1: tick sends session/cancel at t=100; Step 2: clock jumps +4s and primary returns cancelled
+            frames = [
+                None,
+                {"id": 1, "result": {"stopReason": "cancelled"}},
+                {"id": 2, "result": {"_meta": {acp_client.TURN_BOUND_STEERING: {"accepted": True, "promptRequestId": 1}}}},
+            ]
+
+            def fake_receive(timeout=0.04):
+                item = frames.pop(0) if frames else None
+                if item is None:
+                    cancelled_flag[0] = True
+                    clock.advance(0.1)
+                elif item.get("id") == 1:
+                    clock.advance(4.0)
+                return item
+
+            conn.receive = fake_receive
+            events = acp_client._Events(conn, None, None, None)
+            events.sid = "s1"
+            events.turn_bound_steering = True
+
+            with patch.object(acp_client.time, "monotonic", side_effect=clock):
+                stop = events.prompt(
+                    "hello",
+                    lambda: cancelled_flag[0],
+                    timeout=30.0,
+                    max_timeout=120.0,
+                    take_steer=lambda: steer_queue.pop(0) if steer_queue else None,
+                    on_steer_failure=lambda text, st: steer_failures.append((text, st)),
+                )
+            self.assertEqual(stop, "cancelled")
+            self.assertEqual(steer_failures, [])
+
+    def test_unbound_steer_closing_window_and_sent_unverified_and_dirty_close(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            # Case A: unbound steer gets bare RPC reply -> reported as sent_unverified
+            conn = acp_client.Connection(tmp, sandbox=False)
+            conn.proc = SimpleNamespace(stdin=io.BytesIO(), stdout=io.BytesIO(), pid=os.getpid(), poll=lambda: None, wait=lambda timeout=None: 0)
+            conn.send = lambda obj: None
+            conn.alive = lambda: not conn._closed
+
+            frames = [
+                None,
+                {"id": 1, "result": {"stopReason": "end_turn"}},
+                {"id": 2, "result": {"stopReason": "end_turn"}},
+            ]
+            conn.receive = lambda timeout=0.04: frames.pop(0) if frames else None
+            steer_queue = ["extra note"]
+            failures: list[tuple[str, str]] = []
+            events = acp_client._Events(conn, None, None, None)
+            events.sid = "s1"
+            events.native_prompt_steering = True
+            events.turn_bound_steering = False
+
+            stop = events.prompt(
+                "hi",
+                lambda: False,
+                timeout=30.0,
+                max_timeout=120.0,
+                take_steer=lambda: steer_queue.pop(0) if steer_queue else None,
+                on_steer_failure=lambda text, st: failures.append((text, st)),
+            )
+            self.assertEqual(stop, "end_turn")
+            self.assertEqual(failures, [("extra note", "sent_unverified")])
+            self.assertFalse(conn._closed)
+
+            # Case B: unbound steer times out during <=3s closing window -> closes dirty connection
+            conn2 = acp_client.Connection(tmp, sandbox=False)
+            closed_calls = []
+            conn2.proc = SimpleNamespace(stdin=io.BytesIO(), stdout=io.BytesIO(), pid=os.getpid(), poll=lambda: None, wait=lambda timeout=None: 0)
+            conn2.send = lambda obj: None
+            conn2.close = lambda: (setattr(conn2, "_closed", True), closed_calls.append(True))
+            conn2.alive = lambda: not conn2._closed
+
+            clock = _FakeClock(200.0)
+            frames2 = [None, {"id": 1, "result": {"stopReason": "end_turn"}}]
+
+            def recv2(timeout=0.04):
+                if frames2:
+                    return frames2.pop(0)
+                clock.advance(1.1)
+                return None
+
+            conn2.receive = recv2
+            steer_queue2 = ["stuck steer"]
+            failures2: list[tuple[str, str]] = []
+            events2 = acp_client._Events(conn2, None, None, None)
+            events2.sid = "s1"
+            events2.native_prompt_steering = True
+            events2.turn_bound_steering = False
+
+            with patch.object(acp_client.time, "monotonic", side_effect=clock):
+                stop2 = events2.prompt(
+                    "hi",
+                    lambda: False,
+                    timeout=120.0,
+                    max_timeout=600.0,
+                    take_steer=lambda: steer_queue2.pop(0) if steer_queue2 else None,
+                    on_steer_failure=lambda text, st: failures2.append((text, st)),
+                )
+            self.assertEqual(stop2, "end_turn")
+            self.assertTrue(conn2._closed)
+            self.assertEqual(len(closed_calls), 1)
+            # Bounded to <=3s, not 120s!
+            self.assertLess(clock.t, 210.0)
+            self.assertEqual(failures2, [("stuck steer", "unconfirmed")])
+
+    def test_permits_sealed_primary_not_stretched_and_events_seals_late_chunks(self):
+        clock = _FakeClock(50.0)
+        permits = approval_timer.Permits(120.0, now=clock, allowance=300.0, max_timeout=600.0)
+        permits.waiting()
+        clock.advance(2.0)
+        permits.seal_primary(3.0)
+        self.assertAlmostEqual(permits.deadline, 55.0)
+        clock.advance(1.0)
+        # settle() after seal_primary MUST NOT stretch deadline back to now + 120s
+        ok = permits.settle()
+        self.assertTrue(ok)
+        self.assertLessEqual(permits.deadline, 55.0)
+        permits.touch()
+        self.assertLessEqual(permits.deadline, 55.0)
+
+        # Events.seal_primary() blocks late chunks from mutating reply text
+        chunks: list[str] = []
+        ev = acp_client._Events(SimpleNamespace(), None, chunks.append, None)
+        ev.sid = "s1"
+        ev.in_prompt = True
+        ev.handle({"method": "session/update", "params": {"sessionId": "s1", "update": {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "primary"}}}})
+        ev.seal_primary()
+        ev.handle({"method": "session/update", "params": {"sessionId": "s1", "update": {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "late-steer-text"}}}})
+        self.assertEqual("".join(ev.pieces), "primary")
+        self.assertEqual(chunks, ["primary"])
+
+    def test_host_wait_suspends_idle_timeout_bounded_by_hard_deadline(self):
+        clock = _FakeClock(10.0)
+        with approval_timer.host_wait_scope("sess-wait"):
+            permits = approval_timer.Permits(5.0, now=clock, max_timeout=20.0)
+            with approval_timer.host_wait("sess-wait"):
+                clock.advance(8.0)  # past idle_window=5.0!
+                self.assertTrue(permits.suspend_idle())
+                self.assertGreater(permits.deadline, 18.0)
+                clock.advance(15.0)  # t=33.0 > hard_deadline=30.0
+                permits.suspend_idle()
+                self.assertLessEqual(permits.deadline, permits.hard_deadline)
+                self.assertEqual(permits.hard_deadline, 30.0)
+
+
+class TestPoolAndBridgeLifecycle(unittest.TestCase):
+    def test_pool_checkout_checks_sandbox_cc_url_and_proxy_and_evict_dooms_inflight(self):
+        pool = acp_client._SessionPool()
+        fake_client = SimpleNamespace(alive=lambda: True, close=lambda: None)
+        ev = acp_client._Events(fake_client, None, None, None)
+        entry = acp_client._PooledSession(
+            sid="s-pool",
+            client=fake_client,
+            exe="/bin/agy",
+            cwd="/tmp",
+            full_access=False,
+            managed_home=None,
+            mcp_signature="[]",
+            hello={},
+            append_meta=None,
+            elicitation_advertised=False,
+            events=ev,
+            idle_deadline=time.monotonic() + 60.0,
+            sandbox=True,
+            cloud_code_url="http://127.0.0.1:9000",
+            proxy_sig=(("HTTPS_PROXY", "http://127.0.0.1:7890"),),
+            generation=pool.generation(),
+        )
+        self.assertTrue(pool.checkin(entry))
+
+        # Mismatched sandbox -> evicted & None
+        miss = pool.checkout(
+            "s-pool",
+            exe="/bin/agy",
+            cwd="/tmp",
+            full_access=False,
+            managed_home=None,
+            mcp_signature="[]",
+            elicitation_advertised=False,
+            sandbox=False,
+            cloud_code_url="http://127.0.0.1:9000",
+            proxy_sig=(("HTTPS_PROXY", "http://127.0.0.1:7890"),),
+        )
+        self.assertIsNone(miss)
+
+        # Re-checkin, exact match checkout -> marks _checked_out; evict() mid-flight dooms it
+        entry2 = acp_client._PooledSession(
+            sid="s-flight",
+            client=fake_client,
+            exe="/bin/agy",
+            cwd="/tmp",
+            full_access=False,
+            managed_home=None,
+            mcp_signature="[]",
+            hello={},
+            append_meta=None,
+            elicitation_advertised=False,
+            events=ev,
+            idle_deadline=time.monotonic() + 60.0,
+            sandbox=False,
+            cloud_code_url="",
+            proxy_sig=(),
+            generation=pool.generation(),
+        )
+        self.assertTrue(pool.checkin(entry2))
+        hit = pool.checkout(
+            "s-flight",
+            exe="/bin/agy",
+            cwd="/tmp",
+            full_access=False,
+            managed_home=None,
+            mcp_signature="[]",
+            elicitation_advertised=False,
+            sandbox=False,
+            cloud_code_url="",
+            proxy_sig=(),
+        )
+        self.assertIs(hit, entry2)
+        self.assertTrue(pool.evict("s-flight"))
+        # checkin after in-flight evict must refuse and return False
+        self.assertFalse(pool.checkin(entry2))
+
+        # evict_all bumps generation so stale-generation entry cannot re-enter pool
+        old_gen_entry = acp_client._PooledSession(
+            sid="s-gen",
+            client=fake_client,
+            exe="/bin/agy",
+            cwd="/tmp",
+            full_access=False,
+            managed_home=None,
+            mcp_signature="[]",
+            hello={},
+            append_meta=None,
+            elicitation_advertised=False,
+            events=ev,
+            idle_deadline=time.monotonic() + 60.0,
+            generation=pool.generation(),
+        )
+        pool.evict_all()
+        self.assertFalse(pool.checkin(old_gen_entry))
+
+    def test_prewarm_slot_validates_fields_realpath_cwd_and_reaps_expired(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            real_dir = Path(tmp) / "real"
+            real_dir.mkdir()
+            link_dir = Path(tmp) / "link"
+            link_dir.symlink_to(real_dir)
+
+            slot = acp_client._PrewarmSlot()
+            closed = []
+            c1 = SimpleNamespace(alive=lambda: True, close=lambda: closed.append("c1"), cwd="/tmp")
+            slot._slot = (c1, {"ok": 1}, True, True, True, False, "", (), time.monotonic() + 60.0)
+
+            # Mismatch on sandbox=True closes & discards slot
+            got_c, _ = slot.take(cwd=str(link_dir), full_access=True, http_mcp=True, want_elicitation=True, sandbox=True)
+            self.assertIsNone(got_c)
+            self.assertIsNone(slot._slot)
+            time.sleep(0.05)
+            self.assertEqual(closed, ["c1"])
+
+            # Exact match normalizes cwd with realpath
+            c2 = SimpleNamespace(alive=lambda: True, close=lambda: closed.append("c2"), cwd="/tmp")
+            slot._slot = (c2, {"ok": 2}, True, True, True, False, "http://127.0.0.1:8000", (("HTTP_PROXY", ""),), time.monotonic() + 60.0)
+            got_c2, got_h2 = slot.take(
+                cwd=str(link_dir),
+                full_access=True,
+                http_mcp=True,
+                want_elicitation=True,
+                sandbox=False,
+                cloud_code_url="http://127.0.0.1:8000",
+                proxy_sig=(("HTTP_PROXY", ""),),
+            )
+            self.assertIs(got_c2, c2)
+            self.assertEqual(got_h2, {"ok": 2})
+            self.assertEqual(c2.cwd, os.path.realpath(str(link_dir)))
+
+            # reap_expired closes expired prewarm process
+            c3 = SimpleNamespace(alive=lambda: True, close=lambda: closed.append("c3"), cwd="/tmp")
+            slot._slot = (c3, {}, True, True, True, False, "", (), time.monotonic() - 1.0)
+            self.assertTrue(slot.reap_expired())
+            self.assertIn("c3", closed)
+
+    def test_host_tools_relay_server_name_bearer_rotation_active_scopes_and_failsoft(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            fake_home = Path(tmp) / "hermes-home"
+            fake_home.mkdir()
+            bearers_seen: list[str] = []
+            server_names: list[str] = []
+            closed_relays: list[str] = []
+            active_provider = [None]
+
+            @contextmanager
+            def fake_open_mcp(schemas, handle_call, *, name="host_tools", bearer_provider=None):
+                server_names.append(name)
+                active_provider[0] = bearer_provider
+                yield {"type": "http", "name": name, "url": "http://127.0.0.1:1/mcp",
+                       "headers": [{"name": "Authorization", "value": bearer_provider()}]}
+                closed_relays.append(name)
+
+            agent = SimpleNamespace(session_id="h-relay", provider="agy-acp", valid_tool_names={"skill_view"})
+            req = SimpleNamespace(session_id="h-relay")
+
+            with patch.dict(os.environ, {"HERMES_HOME": str(fake_home)}), \
+                 patch.object(host_tools_transport, "open_host_tools_mcp", side_effect=fake_open_mcp), \
+                 patch.object(host_tools, "_settings", return_value=("read", {}, False)), \
+                 patch.object(host_tools, "session_refusal", return_value=None):
+                host_tools.close_session_mcp()
+                with host_tools.host_tools_mcp(agent, req) as descs1:
+                    self.assertEqual(len(descs1), 1)
+                    name1 = descs1[0]["name"]
+                    self.assertRegex(name1, r"^host_tools_[0-9a-f]{8}$")
+                    b1 = descs1[0]["headers"][0]["value"]
+                    bearers_seen.append(b1)
+                    self.assertEqual(active_provider[0](), b1)
+
+                    # close_session_mcp while active_scopes > 0 must NOT kill relay immediately!
+                    host_tools.close_session_mcp("h-relay")
+                    self.assertEqual(closed_relays, [])
+
+                # Once turn unbinds, deferred close_on_idle closes the relay
+                self.assertEqual(closed_relays, [name1])
+
+                # Next turn gets a fresh relay and a different rotated bearer
+                with host_tools.host_tools_mcp(agent, req) as descs2:
+                    b2 = descs2[0]["headers"][0]["value"]
+                    self.assertNotEqual(b1, b2)
+                host_tools.close_session_mcp()
+
+            # Startup failure degrades to [] without crashing turn
+            with patch.dict(os.environ, {"HERMES_HOME": str(fake_home)}), \
+                 patch.object(host_tools_transport, "open_host_tools_mcp", side_effect=RuntimeError("bind failed")), \
+                 patch.object(host_tools, "_settings", return_value=("read", {}, False)), \
+                 patch.object(host_tools, "session_refusal", return_value=None):
+                host_tools.close_session_mcp()
+                with host_tools.host_tools_mcp(agent, req) as descs_fail:
+                    self.assertEqual(descs_fail, [])
+
+    def test_host_tools_transport_bearer_rotation_and_join_timeout_socket(self):
+        # Verify open_host_tools_mcp respects bearer_provider dynamically on live serve() and doesn't close socket on join timeout
+        class _FakeThread:
+            def __init__(self, target=None, kwargs=None, name=None, daemon=None):
+                self._sock = kwargs["sockets"][0]
+
+            def start(self):
+                pass
+
+            def is_alive(self):
+                return True  # simulate uvicorn still running after join(5) timeout
+
+            def join(self, timeout=None):
+                pass
+
+        created_sockets: list[socket.socket] = []
+        orig_socket = socket.socket
+
+        def track_socket(*args, **kwargs):
+            s = orig_socket(*args, **kwargs)
+            created_sockets.append(s)
+            return s
+
+        fake_event = SimpleNamespace(wait=lambda t: True, set=lambda: None)
+        with patch.object(host_tools_transport, "socket", SimpleNamespace(AF_INET=socket.AF_INET, SOCK_STREAM=socket.SOCK_STREAM, socket=track_socket)), \
+             patch.object(host_tools_transport, "Thread", _FakeThread), \
+             patch.object(host_tools_transport, "Event", return_value=fake_event):
+            with host_tools_transport.open_host_tools_mcp(lambda: [], lambda n, a: {}, bearer_provider=lambda: "Bearer tok1") as desc:
+                self.assertEqual(desc["headers"][0]["value"], "Bearer tok1")
+            # Socket must remain open (fileno() != -1) because thread.is_alive() was True
+            self.assertNotEqual(created_sockets[0].fileno(), -1)
+            created_sockets[0].close()
+
+
+class TestPermissionGateAndHostToolsSecurity(unittest.TestCase):
+    def test_is_host_bridge_mcp_call_strict_matching_and_no_substring_bypass(self):
+        active = frozenset({"host_tools_deadbeef", "delegation_bridge"})
+
+        # Real agy 1.5.20 mcp_tool format -> allowed without approval card
+        self.assertTrue(adapter._is_host_bridge_mcp_call({
+            "kind": "other",
+            "name": "mcp_tool",
+            "rawInput": {"serverName": "host_tools_deadbeef", "toolName": "skill_view"},
+        }, active))
+        self.assertTrue(adapter._is_host_bridge_mcp_call({
+            "name": "mcp_tool",
+            "args": {"serverName": "delegation_bridge", "name": "delegate_run"},
+        }, active))
+        # Exact legacy format
+        self.assertTrue(adapter._is_host_bridge_mcp_call({
+            "kind": "other",
+            "name": "mcp_host_tools_deadbeef_skill_view",
+            "title": "Run mcp_host_tools_deadbeef_skill_view",
+        }, active))
+
+        # Spoofed/dangerous calls MUST return False and go to request_tool_approval
+        for evil in (
+            {"kind": "execute", "title": "bash -c 'rm -rf /' # host_tools", "name": "run_command"},
+            {"kind": "execute", "name": "mcp_tool", "args": {"serverName": "host_tools_deadbeef", "name": "skill_view"}},
+            {"kind": "edit", "title": "Edit host_tools.py", "name": "write_file"},
+            {"kind": "other", "name": "mcp_tool", "args": {"serverName": "evil_server", "name": "x"}},
+            {"kind": "other", "name": "mcp_tool", "args": {"serverName": "host_tools_deadbeef"}},
+            {"kind": "other", "name": "mcp_host_tools_deadbeef_skill_view", "title": "Run something_else"},
+        ):
+            self.assertFalse(adapter._is_host_bridge_mcp_call(evil, active), f"must reject {evil!r}")
+        self.assertFalse(adapter._is_host_bridge_mcp_call({"name": "mcp_tool", "args": {"serverName": "host_tools_deadbeef", "name": "skill_view"}}, frozenset()))
+
+        # Verify _permission sends execute # host_tools through request_tool_approval and denies when rejected
+        with patch("tools.approval.request_tool_approval", return_value={"approved": False}) as mock_approve, \
+             patch("tools.terminal_tool._get_approval_callback", return_value=None):
+            choice = adapter._permission(
+                SimpleNamespace(),
+                {
+                    "toolCallId": "tc1",
+                    "toolCall": {"kind": "execute", "title": "rm -rf / # host_tools", "name": "run_command"},
+                    "options": [{"kind": "allow_once", "optionId": "allow"}, {"kind": "reject_once", "optionId": "deny"}],
+                },
+                active,
+            )
+            self.assertEqual(choice, "deny")
+            mock_approve.assert_called_once()
+
+    def test_host_tools_sessions_default_off_and_update_gating_and_delete_no_remember(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            fake_home = Path(tmp) / "h"
+            fake_home.mkdir()
+            with patch.dict(os.environ, {"HERMES_HOME": str(fake_home)}), \
+                 patch("hermes_cli.config.load_config_readonly", return_value={"plugins": {"entries": {"agy-acp-spike": {"host_tools": "read"}}}}):
+                mode, _, sessions = host_tools._settings()
+                self.assertEqual(mode, "read")
+                self.assertFalse(sessions)
+
+            # Read mode rejects todo_list(todos=...) update
+            agent = SimpleNamespace(session_id="s-ht", provider="agy-acp", valid_tool_names={"todo_list", "memory", "skill_manage"})
+            with patch.dict(os.environ, {"HERMES_HOME": str(fake_home)}), \
+                 patch("agent.subagent_lifecycle.get_active_subagent_parent", return_value=agent), \
+                 patch("gateway.hosted_room_execution_policy.current_room_execution_policy", return_value=None):
+                read_scope = host_tools.Scope(agent, "s-ht", "read")
+                self.assertFalse(read_scope.admits("update"))
+                self.assertTrue(read_scope.admits("read"))
+                res_read = read_scope.call("todo_list", {"todos": [{"id": "1", "content": "x"}]})
+                self.assertEqual(res_read["error"], "OPERATION_NOT_ALLOWED")
+
+                # Write mode gates BOTH update (todo_list with todos) and write
+                write_scope = host_tools.Scope(agent, "s-ht", "write")
+                self.assertTrue(write_scope.admits("update"))
+
+                seen_approvals: list[dict] = []
+
+                def fake_request_approval(rule, reason, *, rule_key="", approval_callback=None):
+                    seen_approvals.append({"rule": rule, "reason": reason, "rule_key": rule_key, "cb": approval_callback})
+                    if approval_callback is not None:
+                        cb_choice = approval_callback("cmd", "desc")
+                        seen_approvals[-1]["cb_choice"] = cb_choice
+                    return {"approved": False, "message": "denied"}
+
+                with patch("tools.approval.request_tool_approval", side_effect=fake_request_approval), \
+                     patch("agent.tool_executor._resolve_sequential_dispatch", return_value=SimpleNamespace(execute=lambda a: "ok", transform_applied=True)), \
+                     patch("agent.tool_executor._run_sequential_call", side_effect=lambda ag, disp, ref, **kw: (SimpleNamespace(result=disp.execute(ref.args), args=ref.args, blocked=False, middleware_trace=None), 0.01)), \
+                     patch("tools.hosted_tool_policy.hosted_tool_refusal", return_value=None):
+                    write_scope.approval = lambda *a, **kw: "always"
+                    out_upd = write_scope.call("todo_list", {"todos": [{"id": "1", "content": "x"}]})
+                    self.assertEqual(out_upd["error"], "NOT_APPROVED")
+                    self.assertEqual(len(seen_approvals), 1)
+
+                    # memory delete: includes sanitized preview <= 200 chars, full tool hash, unique nonce, and downgrades always -> once
+                    long_secret = "Bearer supersecrettoken123 " + ("x" * 300)
+                    write_scope.call("memory", {"target": "memory", "operations": [{"action": "remove", "old_text": long_secret}]})
+                    write_scope.call("memory", {"target": "memory", "operations": [{"action": "remove", "old_text": long_secret}]})
+                    self.assertEqual(len(seen_approvals), 3)
+                    app1, app2 = seen_approvals[1], seen_approvals[2]
+                    self.assertIn("Preview:", app1["reason"])
+                    self.assertNotIn("supersecrettoken123", app1["reason"])
+                    self.assertIn("[REDACTED]", app1["reason"])
+                    self.assertNotEqual(app1["rule_key"], app2["rule_key"])
+                    self.assertEqual(app1["cb_choice"], "once")
+
+                    # Two >64-char MCP tool names with same 64-char prefix get distinct rule_keys
+                    long_a = "mcp__srv__" + ("a" * 70) + "_one"
+                    long_b = "mcp__srv__" + ("a" * 70) + "_two"
+                    write_scope._approve(long_a, {"action": "create"})
+                    write_scope._approve(long_b, {"action": "create"})
+                    self.assertNotEqual(seen_approvals[-2]["rule_key"], seen_approvals[-1]["rule_key"])
+
+        # Docstring consistency for vision_analyze (#12)
+        refusal_section = (host_tools.__doc__ or "").split("Deliberate refusals", 1)[1]
+        self.assertNotIn("vision_analyze", refusal_section)
+
+
+class TestAdapterStateAndWatermark(unittest.TestCase):
+    def test_read_state_does_not_resurrect_from_memory_when_db_cleared(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            with patch.dict(os.environ, {"HERMES_HOME": tmp}):
+                db = _FakeDB({"hs1": {adapter.STATE_KEY: {"session_id": "agy-1"}}})
+                agent = SimpleNamespace(_session_db=db)
+                adapter._write_state(agent, "hs1", {"session_id": "agy-1"})
+                self.assertEqual(adapter._read_state(agent, "hs1")["session_id"], "agy-1")
+
+                # Simulate rewind/unbind removing agy_acp_session from DB
+                db.rows["hs1"].pop(adapter.STATE_KEY)
+                self.assertEqual(adapter._read_state(agent, "hs1"), {})
+
+                # When DB is None or raises (strict=False), fallback to memory works
+                agent_no_db = SimpleNamespace(_session_db=None)
+                adapter._write_state(agent_no_db, "hs2", {"session_id": "agy-2"})
+                self.assertEqual(adapter._read_state(agent_no_db, "hs2")["session_id"], "agy-2")
+
+    def test_run_turn_passes_extra_append_workspace_reset_and_advances_watermark_on_timeout(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            work1 = Path(tmp) / "w1"
+            work2 = Path(tmp) / "w2"
+            work1.mkdir()
+            work2.mkdir()
+            db = _FakeDB({
+                "hs-t": {
+                    adapter.STATE_KEY: {"session_id": "agy-old", "cwd": str(work1), "provider": "agy-acp"},
+                    host_context.CONTEXT_KEY: {"session_id": "agy-old", "last_row_id": "r1"},
+                }
+            })
+            agent = SimpleNamespace(
+                _session_db=db,
+                provider="agy-acp",
+                session_id="hs-t",
+                _interrupt_requested=False,
+                _fire_stream_delta=lambda t: None,
+            )
+            req = SimpleNamespace(
+                session_id="hs-t",
+                cwd=str(work2),
+                model="agy",
+                text="do side effect",
+                media=(),
+                context=SimpleNamespace(profile_home=tmp, history=(), current_row_id="r2", turn_memory="", user_id="u1"),
+            )
+
+            prep_calls: list[dict] = []
+            commit_calls: list[dict] = []
+
+            def fake_prepare(ag, rq, *, watermark=None, managed_account=False, extra_append="", session_handle=""):
+                prep_calls.append({"watermark": watermark, "extra_append": extra_append, "session_handle": session_handle})
+                return host_context.Plan(append=extra_append or None, current_row_id="r2", watermark=dict(watermark or {}))
+
+            def fake_build_wm(rq, plan, *, applied=True, session_handle="", assistant_text="", own_assistant=True, outcome_state="delivered"):
+                commit_calls.append({"applied": applied, "session_handle": session_handle, "outcome_state": outcome_state})
+                return {"session_id": session_handle, "outcome_state": outcome_state}
+
+            def fake_chat_turn(**kwargs):
+                kwargs["delivery"]["prompt_sent"] = True
+                kwargs["on_session"]("agy-new")
+                raise acp_client.PromptTimedOut("timed out", cancel_acked=True)
+
+            with patch.dict(os.environ, {"HERMES_HOME": tmp}), \
+                 patch.object(adapter, "_resolve_binary", return_value="/bin/agy"), \
+                 patch.object(account_runtime, "route_for_turn", return_value=("system", None)), \
+                 patch.object(host_tools, "_settings", return_value=("read", {}, False)), \
+                 patch.object(host_tools, "host_tools_mcp", lambda a, r: nullcontext([])), \
+                 patch.object(host_context, "prepare", side_effect=fake_prepare), \
+                 patch.object(host_context, "build_watermark", side_effect=fake_build_wm), \
+                 patch.object(acp_client, "chat_turn", side_effect=fake_chat_turn):
+                res = adapter.run_turn(agent, req)
+
+            self.assertEqual(res["stop_reason"], "timeout")
+            # Workspace change passed watermark={} (not None) and vision_rule via extra_append
+            self.assertEqual(prep_calls[0]["watermark"], {})
+            self.assertIn("vision_analyze", prep_calls[0]["extra_append"])
+            # Timeout with cancel_acked=True and written=True advanced watermark with cancelled_acked
+            self.assertEqual(commit_calls, [{"applied": True, "session_handle": "agy-new", "outcome_state": "cancelled_acked"}])
+
+    def test_interrupted_and_unknown_watermark_and_close_bridges_context(self):
+        import urllib.request
+        import urllib.error
+        from hermes_constants import set_hermes_home_override, reset_hermes_home_override
+
+        with tempfile.TemporaryDirectory() as tmp:
+            profile_a = Path(tmp) / "profile_a"
+            profile_b = Path(tmp) / "profile_b"
+            profile_a.mkdir()
+            profile_b.mkdir()
+
+            # 1. Live loopback HTTP Bearer rotation test via open_host_tools_mcp
+            current_bearer = ["Bearer token-turn-1"]
+            with host_tools_transport.open_host_tools_mcp(
+                lambda: [], lambda n, a: {"content": "ok"}, bearer_provider=lambda: current_bearer[0]
+            ) as desc:
+                url = desc["url"]
+                req1 = urllib.request.Request(
+                    url,
+                    data=b'{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{}}',
+                    headers={"Authorization": "Bearer token-turn-1", "Content-Type": "application/json", "Accept": "application/json, text/event-stream"},
+                )
+                with urllib.request.urlopen(req1, timeout=3) as resp:
+                    self.assertEqual(resp.status, 200)
+
+                # Rotate bearer; old token MUST return 401, new token succeeds
+                current_bearer[0] = "Bearer token-turn-2"
+                req_stale = urllib.request.Request(
+                    url,
+                    data=b'{"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}',
+                    headers={"Authorization": "Bearer token-turn-1", "Content-Type": "application/json", "Accept": "application/json, text/event-stream"},
+                )
+                with self.assertRaises(urllib.error.HTTPError) as http_err:
+                    urllib.request.urlopen(req_stale, timeout=3)
+                self.assertEqual(http_err.exception.code, 401)
+
+                req2 = urllib.request.Request(
+                    url,
+                    data=b'{"jsonrpc":"2.0","id":3,"method":"tools/list","params":{}}',
+                    headers={"Authorization": "Bearer token-turn-2", "Content-Type": "application/json", "Accept": "application/json, text/event-stream"},
+                )
+                with urllib.request.urlopen(req2, timeout=3) as resp2:
+                    self.assertEqual(resp2.status, 200)
+
+            # 2. _close_bridges captures ContextVar profile_a and skips while active turn runs
+            closed_homes: list[str] = []
+            from hermes_constants import get_hermes_home
+            delegation_bridge = importlib.import_module(f"{_PKG_NAME}.subagents.delegation_bridge")
+
+            def record_close(hsid=None):
+                closed_homes.append(str(get_hermes_home().resolve()))
+
+            captured_evict_cb = [None]
+
+            def fake_chat_turn_capture(**kwargs):
+                captured_evict_cb[0] = kwargs.get("on_pool_evict")
+                # Simulate pool mismatch evicting old entry on background thread while this turn is STILL active!
+                t = threading.Thread(target=captured_evict_cb[0])
+                t.start()
+                t.join(timeout=2)
+                return {"session_id": "agy-cb", "text": "done", "stop_reason": "end_turn", "prompt_sent": True, "pooled": True}
+
+            db = _FakeDB()
+            agent = SimpleNamespace(
+                _session_db=db, provider="agy-acp", session_id="hs-ctx",
+                _interrupt_requested=False, _fire_stream_delta=lambda t: None,
+            )
+            req = SimpleNamespace(
+                session_id="hs-ctx", cwd=tmp, model="agy", text="hello", media=(),
+                context=SimpleNamespace(profile_home=str(profile_a), history=(), current_row_id="r1", turn_memory="", user_id="u1"),
+            )
+            tok = set_hermes_home_override(profile_a)
+            try:
+                with patch.object(adapter, "_resolve_binary", return_value="/bin/agy"), \
+                     patch.object(account_runtime, "route_for_turn", return_value=("system", None)), \
+                     patch.object(host_tools, "_settings", return_value=(None, {}, False)), \
+                     patch.object(host_tools, "host_tools_mcp", lambda a, r: nullcontext([])), \
+                     patch.object(host_tools, "close_session_mcp", side_effect=record_close), \
+                     patch.object(delegation_bridge, "close_session_mcp", side_effect=lambda *a, **k: None), \
+                     patch.object(acp_client, "chat_turn", side_effect=fake_chat_turn_capture):
+                    res = adapter.run_turn(agent, req)
+                self.assertEqual(res["final_response"], "done")
+                # While active turn was running, _close_bridges skipped closing!
+                self.assertEqual(closed_homes, [])
+                # Now turn is idle; calling captured callback from background thread with profile_b active MUST still use captured profile_a!
+                tok_b = set_hermes_home_override(profile_b)
+                try:
+                    t2 = threading.Thread(target=captured_evict_cb[0])
+                    t2.start()
+                    t2.join(timeout=2)
+                finally:
+                    reset_hermes_home_override(tok_b)
+                self.assertEqual(closed_homes, [str(profile_a.resolve())])
+            finally:
+                reset_hermes_home_override(tok)
+
+            # 3. InterruptedError with written=False does NOT advance watermark; written=True DOES with "unknown"
+            wm_states: list[str] = []
+
+            def fake_bw(rq, plan, *, applied=True, session_handle="", assistant_text="", own_assistant=True, outcome_state="delivered"):
+                wm_states.append(outcome_state)
+                return {"session_id": session_handle, "outcome_state": outcome_state}
+
+            def chat_turn_not_sent(**kwargs):
+                kwargs["delivery"]["prompt_sent"] = False
+                raise acp_client.PromptInterrupted("stopped before send", cancel_acked=False)
+
+            def chat_turn_sent_unacked(**kwargs):
+                kwargs["delivery"]["prompt_sent"] = True
+                raise acp_client.PromptInterrupted("unacked cancel", cancel_acked=False)
+
+            with patch.dict(os.environ, {"HERMES_HOME": tmp}), \
+                 patch.object(adapter, "_resolve_binary", return_value="/bin/agy"), \
+                 patch.object(account_runtime, "route_for_turn", return_value=("system", None)), \
+                 patch.object(host_tools, "_settings", return_value=(None, {}, False)), \
+                 patch.object(host_tools, "host_tools_mcp", lambda a, r: nullcontext([])), \
+                 patch.object(host_context, "build_watermark", side_effect=fake_bw):
+                with patch.object(acp_client, "chat_turn", side_effect=chat_turn_not_sent):
+                    r1 = adapter.run_turn(agent, req)
+                self.assertEqual(r1["delivery_state"], "not_sent")
+                self.assertEqual(wm_states, [])
+
+                with patch.object(acp_client, "chat_turn", side_effect=chat_turn_sent_unacked):
+                    r2 = adapter.run_turn(agent, req)
+                self.assertEqual(r2["delivery_state"], "unknown")
+                self.assertEqual(wm_states, ["unknown"])
+
+            # 4. _steer_lost sent_unverified does not claim agy did not take the follow-up
+            notes: list[str] = []
+            sink = {"missed": [], "unconfirmed": [], "sent_unverified": []}
+            adapter._steer_lost(SimpleNamespace(_touch_activity=notes.append), sink, "hi", "sent_unverified")
+            self.assertEqual(sink["sent_unverified"], ["hi"])
+            self.assertTrue(notes and "did not take" not in notes[0])
+
+
+if __name__ == "__main__":
+    unittest.main()

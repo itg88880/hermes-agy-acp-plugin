@@ -395,6 +395,7 @@ class AccountStore:
                     "SELECT 1 FROM accounts WHERE id = ?", (target,)).fetchone() is None:
                 conn.execute("ROLLBACK")
                 raise UnknownAccount(f"account {target} is not registered")
+            prev_account = row["account_id"] if row is not None else None
             cur = conn.execute(
                 "UPDATE active SET account_id = ?, revision = revision + 1 WHERE id = 1 AND revision = ?",
                 (target, expected_revision))
@@ -405,8 +406,29 @@ class AccountStore:
             new_revision = int(conn.execute("SELECT revision FROM active WHERE id = 1").fetchone()["revision"])
             conn.execute("COMMIT")
             try:
-                from ..core.acp_client import evict_all_pooled_sessions
-                evict_all_pooled_sessions()
+                from ..core import acp_client
+                pool = getattr(acp_client, "_POOL", None)
+                if pool is not None and hasattr(pool, "_lock") and hasattr(pool, "_idle"):
+                    old_home = None if prev_account is None else str((self.homes_dir / prev_account).resolve())
+                    with pool._lock:
+                        sids = [
+                            sid for sid, entry in pool._idle.items()
+                            if (str(Path(entry.managed_home).resolve()) if entry.managed_home is not None else None) == old_home
+                        ]
+                    for sid in sids:
+                        acp_client.evict_pooled_session(sid, close_bridges=True)
+                else:
+                    acp_client.evict_all_pooled_sessions()
+            except Exception:
+                pass
+            try:
+                from . import quota_usage
+                quota_usage.invalidate()
+            except Exception:
+                pass
+            try:
+                from . import catalog
+                catalog.invalidate()
             except Exception:
                 pass
             return new_revision

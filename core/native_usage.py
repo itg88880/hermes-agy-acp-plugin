@@ -22,6 +22,7 @@ from __future__ import annotations
 
 import json
 import logging
+import os
 from pathlib import Path
 import re
 import threading
@@ -74,9 +75,21 @@ def _home_key() -> str:
     try:
         from hermes_constants import hermes_home_key
 
-        return hermes_home_key()
+        key = hermes_home_key()
+        if key:
+            return str(key)
     except Exception:
-        return ""
+        pass
+    try:
+        from hermes_constants import get_hermes_home
+
+        return os.path.realpath(str(get_hermes_home()))
+    except Exception:
+        pass
+    env_home = os.environ.get("HERMES_HOME", "").strip()
+    if env_home:
+        return os.path.realpath(os.path.expanduser(env_home))
+    return os.path.realpath(str(Path.home() / ".hermes"))
 
 
 def _session_id_of(hermes_session_id: Any) -> str:

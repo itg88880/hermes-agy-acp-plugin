@@ -43,13 +43,22 @@ logger = logging.getLogger(__name__)
 
 #: ``sessions.model_config`` key holding this session's handoff watermark (next to STATE_KEY).
 CONTEXT_KEY = "agy_acp_context"
+#: ``sessions.model_config`` key tracking binding resets (incremented on rewind/replace).
+BINDING_EPOCH_KEY = "agy_acp_binding_epoch"
+
+#: Sentinel distinguishing omitted ``watermark`` argument from explicit ``None`` / ``{}``.
+_UNSET = object()
+
+_OUTCOME_STATES = frozenset({"delivered", "cancelled_acked", "unknown"})
+_RULES_CACHE_DIR_NAME = "agy-acp-rules"
+_HASH_RE = re.compile(r"^[0-9a-fA-F]{8,64}$")
 
 #: Bumped when the on-disk watermark shape changes in a way an older one cannot be read as.
 VERSION = 1
 
 #: Bounded replay window: a switched-back chat replays a tail, never the whole transcript.
-MAX_ROWS = 24
-MAX_CHARS = 12000
+MAX_ROWS = 64
+MAX_CHARS = 32000
 #: Per-row cap, so one long pasted row cannot eat the window.
 MAX_ROW_CHARS = 4000
 
@@ -136,6 +145,7 @@ class Plan:
     truncated: bool = False
     notes: tuple[str, ...] = ()
     watermark: dict[str, Any] = field(default_factory=dict)
+    binding_epoch: int | None = None
 
 
 # ── state ─────────────────────────────────────────────────────────────────────────────────────
@@ -154,15 +164,32 @@ def _memory_key(session_id: str) -> tuple[str, str]:
 def read_watermark(agent: Any, session_id: str) -> dict[str, Any]:
     """The stored handoff watermark for this session (db first, else this process's memory)."""
     db = getattr(agent, "_session_db", None)
+    key = _memory_key(session_id) if session_id else None
     if db is not None and session_id:
         try:
             value = _db_get_config(db, session_id, CONTEXT_KEY)
         except Exception:
             logger.debug("agy context: watermark read failed", exc_info=True)
-            value = None
-        if isinstance(value, dict):
-            return dict(value)
-    return dict(_memory.get(_memory_key(session_id), {}) or {})
+        else:
+            if isinstance(value, dict):
+                try:
+                    db_epoch = _db_get_config(db, session_id, BINDING_EPOCH_KEY)
+                except Exception:
+                    db_epoch = None
+                if db_epoch is not None and not isinstance(db_epoch, bool) and value.get("binding_epoch") is not None:
+                    try:
+                        if int(db_epoch) != int(value.get("binding_epoch")):
+                            if key is not None:
+                                _memory.pop(key, None)
+                            return {}
+                    except (TypeError, ValueError):
+                        pass
+                return dict(value)
+            # DB is healthy and has no watermark for this session: purge any stale in-process ghost.
+            if key is not None:
+                _memory.pop(key, None)
+            return {}
+    return dict(_memory.get(key, {}) or {}) if key is not None else {}
 
 
 def write_watermark(agent: Any, session_id: str, watermark: dict[str, Any]) -> None:
@@ -204,6 +231,22 @@ def scope_refusal(
     return ""
 
 
+def normalize_row_content(content: Any) -> str:
+    """Shared canonical text extraction and whitespace normalization for history rows & anchors."""
+    if content is None:
+        return ""
+    if isinstance(content, list):
+        parts = [
+            str(p.get("text") or "")
+            for p in content
+            if isinstance(p, dict) and p.get("type") == "text"
+        ]
+        text = "\n".join(p for p in parts if p)
+    else:
+        text = str(content)
+    return text.replace("\r\n", "\n").replace("\r", "\n").strip()
+
+
 def _row_hash(row: dict[str, Any]) -> str:
     """Content-based identity (`h:<12 hex>`), stable before and after SQLite assigns `_row_id`."""
     digest = hashlib.sha1(f"{row.get('role')}|{row.get('content')}".encode()).hexdigest()
@@ -212,7 +255,7 @@ def _row_hash(row: dict[str, Any]) -> str:
 
 def _row_hash_stripped(row: dict[str, Any]) -> str:
     """Normalized content hash when `request.text` was stripped prior to transcript persistence."""
-    content = str(row.get("content") or "").strip()
+    content = normalize_row_content(row.get("content"))
     digest = hashlib.sha1(f"{row.get('role')}|{content}".encode()).hexdigest()
     return f"h:{digest[:12]}"
 
@@ -223,6 +266,46 @@ def _row_key(row: dict[str, Any]) -> str:
     if row_id:
         return row_id
     return _row_hash(row)
+
+
+def _rules_sidecar_path(stable_hash: str) -> Path | None:
+    sh = str(stable_hash or "").strip()
+    if not _HASH_RE.fullmatch(sh):
+        return None
+    try:
+        from hermes_constants import get_hermes_home
+
+        root = Path(get_hermes_home()) / "cache" / _RULES_CACHE_DIR_NAME
+        return root / f"{sh}.txt"
+    except Exception:
+        return None
+
+
+def _write_rules_sidecar(stable_hash: str, payload: str) -> None:
+    if not payload:
+        return
+    target = _rules_sidecar_path(stable_hash)
+    if target is None:
+        return
+    try:
+        target.parent.mkdir(parents=True, exist_ok=True)
+        tmp = target.with_name(f".{target.name}.{os.getpid()}.tmp")
+        tmp.write_text(payload, encoding="utf-8")
+        os.replace(tmp, target)
+    except OSError:
+        logger.debug("agy context: failed writing frozen rules sidecar", exc_info=True)
+
+
+def _read_rules_sidecar(stable_hash: str) -> str | None:
+    target = _rules_sidecar_path(stable_hash)
+    if target is None:
+        return None
+    try:
+        if target.is_file():
+            return target.read_text(encoding="utf-8")
+    except OSError:
+        logger.debug("agy context: failed reading frozen rules sidecar", exc_info=True)
+    return None
 
 
 # ── stable rules (mtime/TTL cached) ─────────────────────────────────────────────────────────
@@ -477,19 +560,39 @@ def _window(rows: tuple[dict[str, Any], ...], watermark: dict[str, Any]) -> tupl
 
 
 def _trim(rows: tuple[dict[str, Any], ...]) -> tuple[list[dict], bool]:
-    kept: list[dict] = []
-    used = 0
+    if not rows:
+        return [], False
+    has_head_summary = bool(rows[0].get("_compressed_summary"))
+    head_row: dict[str, Any] | None = None
+    head_cost = 0
     truncated = False
-    for row in reversed(rows):
+    tail_rows = rows
+    if has_head_summary:
+        head_body = str(rows[0].get("content") or "")
+        if len(head_body) > MAX_ROW_CHARS:
+            head_body = head_body[:MAX_ROW_CHARS]
+            truncated = True
+        if len(head_body) <= MAX_CHARS and MAX_ROWS >= 1:
+            head_row = dict(rows[0], content=head_body)
+            head_cost = len(head_body)
+            tail_rows = rows[1:]
+    kept: list[dict] = []
+    used = head_cost
+    row_cap = MAX_ROWS - (1 if head_row is not None else 0)
+    for row in reversed(tail_rows):
         body = str(row.get("content") or "")
         if len(body) > MAX_ROW_CHARS:
             body = body[:MAX_ROW_CHARS]
             truncated = True
-        if len(kept) >= MAX_ROWS or used + len(body) > MAX_CHARS:
-            return list(reversed(kept)), True
+        if len(kept) >= row_cap or used + len(body) > MAX_CHARS:
+            truncated = True
+            break
         kept.append(dict(row, content=body))
         used += len(body)
-    return list(reversed(kept)), truncated
+    result = list(reversed(kept))
+    if head_row is not None:
+        result.insert(0, head_row)
+    return result, truncated
 
 
 def _render_rows(rows: list[dict], *, truncated: bool) -> str:
@@ -539,16 +642,40 @@ def prepare(
     agent: Any,
     request: Any,
     *,
-    watermark: dict[str, Any] | None = None,
+    watermark: Any = _UNSET,
     managed_account: bool = False,
+    extra_append: str = "",
+    session_handle: str = "",
 ) -> Plan:
     """Compose this turn's handoff. Pure read: ``commit`` persists what actually landed."""
     context = getattr(request, "context", None)
     session_id = str(getattr(request, "session_id", "") or "")
-    wm = read_watermark(agent, session_id) if watermark is None else dict(watermark)
-    plan = Plan(watermark=wm)
+    if watermark is _UNSET:
+        wm = read_watermark(agent, session_id)
+    else:
+        wm = dict(watermark) if isinstance(watermark, dict) else {}
+    handle = str(session_handle or "").strip()
+    if handle and wm.get("session_id") and str(wm.get("session_id")) != handle:
+        wm = {}
+
+    db_epoch: int | None = None
+    db = getattr(agent, "_session_db", None)
+    if db is not None and session_id:
+        try:
+            raw_epoch = _db_get_config(db, session_id, BINDING_EPOCH_KEY)
+            if isinstance(raw_epoch, int) and not isinstance(raw_epoch, bool):
+                db_epoch = raw_epoch
+        except Exception:
+            db_epoch = None
+    if db_epoch is None and isinstance(wm.get("binding_epoch"), int) and not isinstance(wm.get("binding_epoch"), bool):
+        db_epoch = wm.get("binding_epoch")
+
+    plan = Plan(watermark=wm, binding_epoch=db_epoch)
 
     persona, global_rules, core_memory, skills, notes = "", "", "", "", []
+    if wm.get("pending_unknown_row"):
+        notes.append("the previous turn ended before confirmation; its request may have already executed")
+
     if not getattr(agent, "skip_context_files", False):
         # Do not inject SOUL.md persona into AGY ACP so it keeps its native identity and avoids
         # claiming a third-party assistant role.
@@ -588,6 +715,9 @@ def prepare(
         append_parts.append(_stable_preamble(core_memory))
     if block:
         append_parts.append(_stable_preamble(block))
+    extra_text = extra_append.strip() if isinstance(extra_append, str) else ""
+    if extra_text:
+        append_parts.append(extra_text)
     append_payload = "\n\n".join(append_parts)
     plan.stable_block = append_payload
     plan.stable_hash = hashlib.sha256(append_payload.encode()).hexdigest()[:16] if append_payload else ""
@@ -598,15 +728,31 @@ def prepare(
     )
 
     fresh = not wm.get("session_id")
-    # Freeze the Page-1 prefix once delivered so mid-session edits to MEMORY.md / GEMINI.md /
-    # skills do not rewrite `systemPrompt.append` and bust the 150k+ implicit KV cache.
-    # `/compress` calls `invalidate_rules()` (`stable_delivered=False`), allowing a clean refresh.
+    # Freeze the Page-1 prefix content in a sidecar file once delivered so mid-session edits to
+    # MEMORY.md / GEMINI.md / skills never mutate `systemPrompt.append` or bust the 150k+ KV cache,
+    # while every resume/pool comparison still carries the exact frozen `append` text.
     if not fresh and bool(wm.get("stable_delivered")):
         plan.stable_delivered_before = True
-        if wm.get("stable_hash"):
-            plan.stable_hash = str(wm.get("stable_hash"))
-        plan.append = None
+        frozen_hash = str(wm.get("stable_hash") or "").strip()
+        if frozen_hash:
+            plan.stable_hash = frozen_hash
+            frozen_text = _read_rules_sidecar(frozen_hash)
+            if frozen_text is not None:
+                plan.append = frozen_text
+            elif append_payload:
+                _write_rules_sidecar(frozen_hash, append_payload)
+                plan.append = append_payload
+            else:
+                plan.append = None
+        elif append_payload:
+            if plan.stable_hash:
+                _write_rules_sidecar(plan.stable_hash, append_payload)
+            plan.append = append_payload
+        else:
+            plan.append = None
     elif append_payload:
+        if plan.stable_hash:
+            _write_rules_sidecar(plan.stable_hash, append_payload)
         plan.append = append_payload
         if not fresh and not plan.stable_delivered_before:
             plan.repeat_text = True
@@ -627,7 +773,7 @@ def prepare(
                          "above is replayed in full rather than as a delta")
         plan.truncated = truncated
         current_id = str(getattr(context, "current_row_id", "") or "").strip()
-        current_hash = _row_hash({"role": "user", "content": str(getattr(request, "text", ""))})
+        current_hash = _row_hash({"role": "user", "content": normalize_row_content(getattr(request, "text", ""))})
         plan.current_row_id = current_id
         plan.current_row_hash = current_hash
         plan.current_row_key = current_id or current_hash
@@ -721,7 +867,7 @@ def invalidate_rules(agent: Any, session_id: str) -> None:
 def turn_text(plan: Plan, text: str, *, append_ok: bool) -> str:
     """The text to prompt with: rules only when no capability channel took them, then the rest."""
     parts = []
-    if plan.append and not append_ok:
+    if plan.append and not append_ok and (not plan.stable_delivered_before or plan.repeat_text):
         parts.append(plan.append)
     if plan.preamble:
         parts.append(plan.preamble)
@@ -737,8 +883,12 @@ def build_watermark(
     session_handle: str = "",
     assistant_text: str = "",
     own_assistant: bool = True,
+    outcome_state: str = "delivered",
 ) -> dict[str, Any]:
     """Compute the updated watermark dict without touching SQLite (for coalesced turn-end writes)."""
+    state_norm = str(outcome_state or "delivered").strip().lower()
+    if state_norm not in _OUTCOME_STATES:
+        state_norm = "delivered"
     context = getattr(request, "context", None)
     watermark = dict(plan.watermark)
     watermark.update({
@@ -748,13 +898,20 @@ def build_watermark(
                        or watermark.get("profile") or ""),
         "user_id": str((getattr(context, "user_id", "") if context is not None else "")
                        or watermark.get("user_id") or ""),
+        "outcome_state": state_norm,
     })
+    if plan.binding_epoch is not None:
+        watermark["binding_epoch"] = plan.binding_epoch
     if plan.stable_hash:
         watermark["stable_hash"] = plan.stable_hash
         watermark["stable_delivered"] = bool(applied)
+    if state_norm == "unknown":
+        watermark["pending_unknown_row"] = True
+    else:
+        watermark.pop("pending_unknown_row", None)
     row_hash = plan.current_row_hash or (
         plan.current_row_key if plan.current_row_key.startswith("h:") else (
-            _row_hash({"role": "user", "content": str(getattr(request, "text", ""))})
+            _row_hash({"role": "user", "content": normalize_row_content(getattr(request, "text", ""))})
             if getattr(request, "text", None) is not None else ""
         )
     )
@@ -794,6 +951,7 @@ def commit(
     session_handle: str = "",
     assistant_text: str = "",
     own_assistant: bool = True,
+    outcome_state: str = "delivered",
 ) -> None:
     """Persist what this turn actually handed over. Call only after the prompt succeeded."""
     session_id = str(getattr(request, "session_id", "") or "")
@@ -806,5 +964,6 @@ def commit(
         session_handle=session_handle,
         assistant_text=assistant_text,
         own_assistant=own_assistant,
+        outcome_state=outcome_state,
     )
     write_watermark(agent, session_id, watermark)

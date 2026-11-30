@@ -31,6 +31,8 @@ import time
 from typing import Any, Optional
 import weakref
 
+from ..features.activity import redact_secrets
+
 logger = logging.getLogger(__name__)
 
 _UUID_RE = re.compile(r"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$")
@@ -42,6 +44,12 @@ _FENCE_BACKTICKS_RE = re.compile(r"`{3,}[A-Za-z0-9_+-]*")
 
 _POLL_INTERVAL_S = 0.45
 _MAX_MIRROR_TOOL_CHARS = 8000
+_MAX_MIRROR_CONTENT_CHARS = 32_000
+_MAX_MIRROR_REASONING_CHARS = 32_000
+_MAX_EMIT_GOAL_CHARS = 1000
+_MAX_EMIT_PREVIEW_CHARS = 240
+_MAX_EMIT_SUMMARY_CHARS = 500
+_MAX_JSONL_READ_BYTES = 4 * 1024 * 1024
 VALID_SUBAGENT_MODES = ("acp", "hermes")
 DEFAULT_SUBAGENT_MODE = "acp"
 VALID_ACCOUNT_TIERS = ("", "free", "pro", "ultra")
@@ -157,8 +165,15 @@ def _basename(path_val: Any) -> str:
     return s.rstrip("/\\").rsplit("/", 1)[-1].rsplit("\\", 1)[-1]
 
 
+def _safe_bounded_text(value: Any, limit: int) -> str:
+    cleaned = redact_secrets(str(value or ""))
+    if limit > 0 and len(cleaned) > limit:
+        return cleaned[:limit].rstrip() + "\n… (truncated)"
+    return cleaned
+
+
 def _clean_one_line_summary(text: str, limit: int = 140) -> str:
-    s = _FENCE_BACKTICKS_RE.sub("", str(text or ""))
+    s = redact_secrets(_FENCE_BACKTICKS_RE.sub("", str(text or "")))
     s = s.replace("`", "")
     lines = [ln.strip() for ln in s.splitlines() if ln.strip()]
     if not lines:
@@ -285,22 +300,33 @@ def _read_new_jsonl(path: Path, offset: int) -> tuple[int, list[dict[str, Any]]]
     try:
         with path.open("rb") as fh:
             fh.seek(offset)
-            chunk = fh.read()
-        if not chunk:
-            return offset, []
-        # Only consume through the last complete newline so partial writes stay buffered.
-        last_nl = chunk.rfind(b"\n")
-        if last_nl < 0:
-            return offset, []
-        consumed = chunk[: last_nl + 1]
-        new_offset = offset + len(consumed)
+            chunk = fh.read(_MAX_JSONL_READ_BYTES)
+            if not chunk:
+                return offset, []
+            # Only consume through the last complete newline so partial writes stay buffered.
+            last_nl = chunk.rfind(b"\n")
+            if last_nl < 0:
+                if len(chunk) < _MAX_JSONL_READ_BYTES:
+                    return offset, []
+                # Oversized line (> _MAX_JSONL_READ_BYTES) without a newline: skip forward to next newline/EOF.
+                new_offset = offset + len(chunk)
+                while True:
+                    more = fh.read(1024 * 1024)
+                    if not more:
+                        return new_offset, []
+                    nl = more.find(b"\n")
+                    if nl >= 0:
+                        return new_offset + nl + 1, []
+                    new_offset += len(more)
+            consumed = chunk[: last_nl + 1]
+            new_offset = offset + len(consumed)
         for raw_line in consumed.decode("utf-8", errors="replace").splitlines():
             raw_line = raw_line.strip()
             if not raw_line:
                 continue
             try:
                 obj = json.loads(raw_line)
-            except ValueError:
+            except (ValueError, RecursionError):
                 continue
             if isinstance(obj, dict):
                 rows.append(obj)
@@ -389,6 +415,24 @@ def _db_create_child_session(
     return False
 
 
+def _redact_tool_calls(tool_calls: Any) -> Any:
+    if not isinstance(tool_calls, list):
+        return tool_calls
+    out = []
+    for item in tool_calls:
+        if not isinstance(item, dict):
+            continue
+        copy_item = dict(item)
+        fn = copy_item.get("function")
+        if isinstance(fn, dict):
+            copy_fn = dict(fn)
+            if isinstance(copy_fn.get("arguments"), str):
+                copy_fn["arguments"] = _safe_bounded_text(copy_fn["arguments"], _MAX_MIRROR_TOOL_CHARS)
+            copy_item["function"] = copy_fn
+        out.append(copy_item)
+    return out
+
+
 def _db_append_child_message(
     db: Any,
     child_sid: str,
@@ -402,6 +446,12 @@ def _db_append_child_message(
 ) -> None:
     if db is None or not child_sid:
         return
+    if isinstance(content, str):
+        content = _safe_bounded_text(content, _MAX_MIRROR_CONTENT_CHARS)
+    if isinstance(reasoning, str):
+        reasoning = _safe_bounded_text(reasoning, _MAX_MIRROR_REASONING_CHARS)
+    if tool_calls is not None:
+        tool_calls = _redact_tool_calls(tool_calls)
     try:
         append = getattr(db, "append_message", None)
         if callable(append):
@@ -569,6 +619,7 @@ def _registry_unregister(subagent_id: str, proxy: Optional[_AgyChildProxyAgent])
 
 def _format_mirror_tool_output(tool_name: str, raw_content: str) -> str:
     cleaned = _TIMESTAMP_LINE_RE.sub("", str(raw_content or "")).strip()
+    cleaned = redact_secrets(cleaned)
     if len(cleaned) > _MAX_MIRROR_TOOL_CHARS:
         cleaned = cleaned[:_MAX_MIRROR_TOOL_CHARS].rstrip() + "\n… (truncated)"
     if tool_name == "read_file":
@@ -679,8 +730,14 @@ class AgySubagentWatcher:
         progress = getattr(self._agent, "tool_progress_callback", None)
         if not callable(progress):
             return
+        safe_preview = _safe_bounded_text(preview, _MAX_EMIT_PREVIEW_CHARS) if preview is not None else None
+        safe_kwargs = dict(kwargs)
+        if isinstance(safe_kwargs.get("goal"), str):
+            safe_kwargs["goal"] = _safe_bounded_text(safe_kwargs["goal"], _MAX_EMIT_GOAL_CHARS)
+        if isinstance(safe_kwargs.get("summary"), str):
+            safe_kwargs["summary"] = _safe_bounded_text(safe_kwargs["summary"], _MAX_EMIT_SUMMARY_CHARS)
         try:
-            self._emit_ctx.copy().run(progress, event_type, name, preview, None, **kwargs)
+            self._emit_ctx.copy().run(progress, event_type, name, safe_preview, None, **safe_kwargs)
         except Exception:
             logger.debug("agy subagent_watch: emit %s failed", event_type, exc_info=True)
 
@@ -690,10 +747,11 @@ class AgySubagentWatcher:
         entry = self._recorded_tools.get(child.call_id)
         if not isinstance(entry, dict):
             return
+        safe_summary = _safe_bounded_text(summary, _MAX_EMIT_SUMMARY_CHARS)
         row_status = "ok" if status == "completed" else "error"
         res_row: dict[str, Any] = {
             "status": row_status,
-            "summary": summary,
+            "summary": safe_summary,
             "duration_seconds": duration_s,
         }
         if child.model:
@@ -703,7 +761,7 @@ class AgySubagentWatcher:
         payload: dict[str, Any] = {
             "status": row_status,
             "delegation_id": child.call_id,
-            "summary": summary,
+            "summary": safe_summary,
             "results": [res_row],
         }
         if child.hermes_child_sid:
@@ -717,7 +775,8 @@ class AgySubagentWatcher:
         child_sid = f"agy_sub_{secrets.token_hex(8)}"
         child.hermes_child_sid = child_sid
         parent_model = _clean_model(getattr(self._agent, "model", ""))
-        title = f"Subagent: {child.role or child.goal[:48]}"
+        safe_goal = _safe_bounded_text(child.goal, _MAX_EMIT_GOAL_CHARS)
+        title = _safe_bounded_text(f"Subagent: {child.role or safe_goal[:48]}", 120)
         if self._db is not None and self._parent_hermes_sid:
             ok = _db_create_child_session(
                 self._db,
@@ -729,7 +788,7 @@ class AgySubagentWatcher:
             )
             child.db_ready = ok
             if ok:
-                task_prompt = f"[{child.role}]\n\n{child.goal}" if child.role and child.role not in child.goal else child.goal
+                task_prompt = f"[{child.role}]\n\n{safe_goal}" if child.role and child.role not in safe_goal else safe_goal
                 _db_append_child_message(self._db, child_sid, role="user", content=task_prompt)
         child.proxy = _AgyChildProxyAgent(
             self._agent,
@@ -742,7 +801,7 @@ class AgySubagentWatcher:
             self._agent,
             child.proxy,
             subagent_id=child.call_id,
-            goal=child.goal,
+            goal=safe_goal,
             model=child.model or parent_model,
             parent_session_id=self._parent_hermes_sid,
         )
@@ -822,40 +881,8 @@ class AgySubagentWatcher:
             return self._parent_path
         if self._parent_sid:
             self._parent_path = _transcript_for(self._brain, self._parent_sid)
-            if self._parent_path is not None:
-                return self._parent_path
-        # Brand-new session (parent_sid not stored before turn): find the newest transcript written
-        # during this turn that contains a subagent creation record.
-        if not self._brain.is_dir():
-            return None
-        cutoff = self._turn_started_wall - 2.0
-        best_path: Optional[Path] = None
-        best_mtime = 0.0
-        try:
-            for child_dir in self._brain.iterdir():
-                if not _UUID_RE.fullmatch(child_dir.name):
-                    continue
-                tp = child_dir / ".system_generated" / "logs" / "transcript.jsonl"
-                try:
-                    st = tp.stat()
-                except OSError:
-                    continue
-                if st.st_mtime < cutoff or st.st_mtime <= best_mtime:
-                    continue
-                try:
-                    txt = tp.read_text(encoding="utf-8", errors="replace")
-                except OSError:
-                    continue
-                if "Created the following subagent" in txt:
-                    best_mtime = st.st_mtime
-                    best_path = tp
-                    self._parent_sid = child_dir.name
-        except OSError:
-            return None
-        if best_path is not None:
-            self._parent_path = best_path
-            self._parent_offset = 0
-        return self._parent_path
+            return self._parent_path
+        return None
 
     def _poll_parent(self) -> None:
         ppath = self._ensure_parent_path()
@@ -1013,8 +1040,8 @@ class AgySubagentWatcher:
                         if child.proxy is not None:
                             child.proxy.model = m
                         _registry_update(child.reg_record, model=m)
-                    thinking = str(obj.get("thinking") or "").strip()
-                    content = str(obj.get("content") or "").strip()
+                    thinking = _safe_bounded_text(str(obj.get("thinking") or "").strip(), _MAX_MIRROR_REASONING_CHARS)
+                    content = _safe_bounded_text(str(obj.get("content") or "").strip(), _MAX_MIRROR_CONTENT_CHARS)
                     tcs = obj.get("tool_calls")
                     if isinstance(tcs, list) and tcs:
                         mirror_calls: list[dict[str, Any]] = []
@@ -1024,11 +1051,12 @@ class AgySubagentWatcher:
                                 continue
                             raw_tc_name = str(tc.get("name") or "").lower()
                             native_name, native_args, preview = _shape_child_tool(tc)
+                            preview = _safe_bounded_text(preview, _MAX_EMIT_PREVIEW_CHARS)
                             if "send_message" in raw_tc_name:
                                 child.saw_send_message = True
                                 msg_body = str(_tc_args(tc).get("Message") or _tc_args(tc).get("message") or "").strip()
                                 if msg_body:
-                                    child.sent_report = msg_body
+                                    child.sent_report = _safe_bounded_text(msg_body, _MAX_MIRROR_CONTENT_CHARS)
                             if preview:
                                 child.tool_count += 1
                                 tc_id = f"{child.call_id}_t{child.tool_count}"
@@ -1041,7 +1069,10 @@ class AgySubagentWatcher:
                                             "type": "function",
                                             "function": {
                                                 "name": native_name,
-                                                "arguments": json.dumps(native_args, ensure_ascii=False),
+                                                "arguments": _safe_bounded_text(
+                                                    json.dumps(native_args, ensure_ascii=False),
+                                                    _MAX_MIRROR_TOOL_CHARS,
+                                                ),
                                             },
                                         }
                                     )

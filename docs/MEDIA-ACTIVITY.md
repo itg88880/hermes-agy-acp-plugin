@@ -20,11 +20,18 @@ and its text parts over separately). Two provenances are trusted: a `data:` URL 
 filesystem) and an explicit current-turn path that is absolute, exists, resolves inside an approved
 root, and lies outside the private subtrees.
 
-Roots are candidates, not permissions: the session cwd and any passed root, plus the staging dirs
-(`$HERMES_HOME/cache/{images,documents,audio}`). **The private subtrees (`$HERMES_HOME`, `~/.ssh`,
-`~/.gemini`) are subtracted first, before any root may allow a path** — so no cwd shape widens the
-grant: `cwd` being the profile, inside it, or a parent that contains it all end the same way, and
-neither does naming a staging dir or a passed root.
+Roots are candidates, not permissions: `approved_roots(cwd, None)` includes **only** the session
+`cwd` (plus any caller-passed explicit `roots`; `Path.home()`, `tempfile.gettempdir()`, and
+`$HERMES_HOME/cache/{images,documents,audio}` are **not** approved by default). **The private
+subtrees (`$HERMES_HOME`, `~/.ssh`, `~/.aws`, `~/.gnupg`, `~/.config`, `~/.kube`, `~/.docker`,
+`~/.gemini/antigravity-cli`) and credential filenames/suffixes (`.netrc`, `.git-credentials`,
+`.pgpass`, `.vault-token`, `.terraformrc`, `*.tfstate`, `*.pem`, `*.key`, etc.) are subtracted
+first, before any root may allow a path** — so no `cwd` shape widens the grant: `cwd` being the
+profile, inside it, or a parent that contains it all end the same way. An explicit subdir under
+`$HERMES_HOME` (never `$HERMES_HOME` itself, `agy-accounts`, or `credentials`) may only be
+accessed when passed explicitly in `roots` (e.g. a session-scoped input directory). Files are opened
+with `os.O_RDONLY | os.O_NOFOLLOW` and verified by comparing `os.fstat(fd)` `(st_dev, st_ino)` to
+eliminate TOCTOU swaps.
 
 Why a staged path is not enough: `cache/images` is one shared cache written by every account and
 session, and a path is only a string in this turn's arguments. The folder, the suffix, the final
@@ -91,12 +98,15 @@ ok, 32 s. The wall is latency, not a hard cap.
 
 `activity.Projector` consumes `tool_call` / `tool_call_update` / `plan` and yields at most one
 `started` per `toolCallId`, `progress` only when the incoming frame actually carries a new
-label, and exactly one terminal `completed`. `activity.emit` maps those to
+label, and exactly one terminal `completed` (`_plan` and `_focus` state live outside the
+200-entry tool eviction map so long turns never lose plan state). `activity.emit` maps those to
 `tool_progress_callback` (`tool.started` / `tool.progress` / `tool.completed`),
 `tool_start_callback` / `tool_complete_callback` (stable `agy_` ids) and `_touch_activity`
 (the liveness clock and durable activity row). Every string is control-stripped,
-whitespace-collapsed, token-redacted (`sk-`, `ghp_`, JWTs, `Bearer …`, `api_key=…`, `AIza…`,
-`data:` URLs) and length-capped; display hooks are guarded.
+whitespace-collapsed, token-redacted via `activity.redact_secrets` (`sk-`, `ghp_`, JWTs, `AKIA`/`ASIA`,
+`xox[abprs]-`, `ya29.`, `Bearer …`, `Authorization: Basic …`, `scheme://user:pass@`, PEM private key
+blocks, `[A-Z0-9_]*(KEY|TOKEN|SECRET|PASSWORD|PASSWD|CREDENTIAL)[A-Z0-9_]*`, `AIza…`, `data:` URLs)
+and length-capped; display hooks are guarded.
 
 Updates that arrive before the prompt (during `session/new`) are not reported.
 
@@ -121,9 +131,11 @@ byte-identical to before.
 Done in `adapter.run_turn` (this change):
 
 - Rules ride `system_prompt_append` and session info rides `session_meta`, both chosen by
-  introspection (`host_context.call_kwargs`) from this client's signature; a peer that declines the
-  capability gets the rules as fallback text on that turn (`system_prompt_applied: False`), which the
-  transcript keeps, so it is re-texted only after a compaction (`host_context.invalidate_rules`).
+  introspection (`host_context.call_kwargs`) from this client's signature; once delivered, the page-1
+  frozen rules sidecar (`stable_delivered=True`) stays stable to preserve KV cache across turns until
+  compaction (`host_context.invalidate_rules`). A peer that declines the capability gets the rules as
+  fallback text on that turn (`system_prompt_applied: False`), which the transcript keeps, so it is
+  re-texted only after compaction.
 - `on_activity` is passed only when the client declares it, wired to `activity.emit`; every frame is
   therefore translated once and deduped by the client's own projector.
 - `media` is passed only when the client declares it **and** this turn's user row carried any, read

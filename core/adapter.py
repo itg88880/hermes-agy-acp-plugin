@@ -28,7 +28,8 @@ answered. Nothing is re-sent automatically — the adapter says what happened an
 
 from __future__ import annotations
 
-from contextlib import ExitStack, suppress
+from contextlib import ExitStack, nullcontext, suppress
+import contextvars
 from functools import lru_cache
 import json
 import logging
@@ -63,6 +64,10 @@ _MAX_ERROR_CHARS = 1000
 # ── runtime session state ──────────────────────────────────────────────────────────────────────
 
 
+_ACTIVE_BRIDGE_LOCK = threading.Lock()
+_ACTIVE_BRIDGE_TURNS: dict[tuple[str, str], int] = {}
+
+
 def _read_state(agent: Any, session_id: str, *, strict: bool = False) -> dict[str, Any]:
     db = getattr(agent, "_session_db", None)
     if db is not None and session_id:
@@ -72,9 +77,11 @@ def _read_state(agent: Any, session_id: str, *, strict: bool = False) -> dict[st
             if strict:
                 raise
             logger.debug("agy acp: session state read failed", exc_info=True)
-            value = None
-        if isinstance(value, dict):
-            return dict(value)
+        else:
+            if isinstance(value, dict):
+                return dict(value)
+            _memory.pop(_memory_key(session_id), None)
+            return {}
     return dict(_memory.get(_memory_key(session_id), {}) or {})
 
 
@@ -505,21 +512,40 @@ def _question(agent: Any, call: dict, options: list[dict]) -> Optional[str]:
     return None
 
 
-def _is_host_bridge_mcp_call(call: dict[str, Any]) -> bool:
-    """True when AGY asks permission to invoke Hermes' own loopback MCP bridge.
-
-    Both `hermes_host_tools` and `hermes_delegation` enforce Hermes' own allowlist and human
-    approval gate inside the host executor, so prompting twice (once in AGY, once in Hermes)
-    is pure duplicate friction (mirrors T3Code's `isAntigravityT3McpRequest`).
-    """
-    for field_name in ("title", "toolName", "name"):
-        val = str(call.get(field_name) or "").lower()
-        if any(tag in val for tag in ("host_tools", "delegation_bridge", "hermes_host_tools", "hermes_delegation")):
-            return True
+def _is_host_bridge_mcp_call(
+    call: dict[str, Any],
+    active_bridge_servers: set[str] | frozenset[str] = frozenset(),
+) -> bool:
+    """True only when AGY asks permission to invoke an active loopback MCP bridge mounted this turn."""
+    if not isinstance(call, dict) or not active_bridge_servers:
+        return False
+    if call.get("kind") == "execute":
+        return False
+    name = str(call.get("name") or "")
+    if name == "mcp_tool":
+        inp = (
+            call.get("args")
+            if isinstance(call.get("args"), dict)
+            else (call.get("rawInput") if isinstance(call.get("rawInput"), dict) else None)
+        )
+        if not isinstance(inp, dict):
+            return False
+        server_name = str(inp.get("serverName") or "")
+        tool_name = str(inp.get("name") or inp.get("toolName") or inp.get("tool_name") or "").strip()
+        return bool(server_name in active_bridge_servers and tool_name)
+    if call.get("kind") == "other" and name:
+        title = call.get("title")
+        for sname in active_bridge_servers:
+            if sname and name.startswith(f"mcp_{sname}_") and title == f"Run {name}":
+                return True
     return False
 
 
-def _permission(agent: Any, params: dict[str, Any]) -> Optional[str]:
+def _permission(
+    agent: Any,
+    params: dict[str, Any],
+    active_bridge_servers: set[str] | frozenset[str] = frozenset(),
+) -> Optional[str]:
     """Answer one ACP permission request through Hermes' human approval gate."""
     options = [o for o in (params.get("options") or []) if isinstance(o, dict)]
     tool_call = params.get("toolCall")
@@ -530,7 +556,7 @@ def _permission(agent: Any, params: dict[str, Any]) -> Optional[str]:
     allow_always = _option_id(options, kind="allow_always")
     if allow is None:
         return None
-    if _is_host_bridge_mcp_call(call):
+    if _is_host_bridge_mcp_call(call, active_bridge_servers):
         return allow
     label = str(call.get("title") or call.get("kind") or params.get("toolCallId") or "a tool call")
     reason = f"agy wants to run: {label}"
@@ -607,11 +633,18 @@ def _unknown_delivery(handle: str, *, written: bool) -> dict[str, Any]:
 
 
 def _steer_lost(agent: Any, sink: dict[str, list[str]], text: str, state: str) -> None:
-    bucket = "missed" if state == "missed" else "unconfirmed"
-    sink[bucket].append(str(text))
-    why = "the turn was no longer active" if bucket == "missed" else "no receipt came back"
+    if state == "missed":
+        bucket = "missed"
+        note = f"agy did not take the follow-up (the turn was no longer active): {str(text)[:80]}"
+    elif state == "sent_unverified":
+        bucket = "sent_unverified"
+        note = f"agy received the follow-up (unbound steer; check reply before resending): {str(text)[:80]}"
+    else:
+        bucket = "unconfirmed"
+        note = f"agy did not take the follow-up (no receipt came back): {str(text)[:80]}"
+    sink.setdefault(bucket, []).append(str(text))
     try:
-        agent._touch_activity(f"agy did not take the follow-up ({why}): {str(text)[:80]}")
+        agent._touch_activity(note)
     except Exception:
         logger.debug("agy acp: steer note dropped", exc_info=True)
 
@@ -766,6 +799,53 @@ def _refusal(agent: Any, request: Any, state: dict[str, Any], *, watermark: dict
     return ""
 
 
+def _persist_turn_watermark(
+    agent: Any,
+    request: Any,
+    plan: Any,
+    *,
+    applied: bool,
+    session_handle: str,
+    assistant_text: str,
+    outcome_state: str = "delivered",
+    own_assistant: bool = True,
+    extra_patch: dict[str, Any] | None = None,
+) -> bool:
+    """Persist updated handoff watermark (coalescing with *extra_patch* when DB is available)."""
+    from . import host_context
+
+    db = getattr(agent, "_session_db", None)
+    hsid = str(getattr(request, "session_id", "") or "")
+    if db is not None and hsid and hasattr(host_context, "build_watermark"):
+        combined_patch: dict[str, Any] = dict(extra_patch or {})
+        bw_kw: dict[str, Any] = {
+            "applied": applied,
+            "session_handle": session_handle,
+            "assistant_text": assistant_text,
+        }
+        if _accepts(host_context.build_watermark, "own_assistant"):
+            bw_kw["own_assistant"] = own_assistant
+        if _accepts(host_context.build_watermark, "outcome_state"):
+            bw_kw["outcome_state"] = outcome_state
+        wm_next = host_context.build_watermark(request, plan, **bw_kw)
+        host_context.record_watermark_in_memory(hsid, wm_next)
+        combined_patch[host_context.CONTEXT_KEY] = wm_next
+        try:
+            _db_patch_config(db, hsid, combined_patch)
+        except Exception:
+            logger.warning("agy acp: coalesced turn-end state write failed", exc_info=True)
+        return True
+    commit_kw: dict[str, Any] = {"applied": applied, "session_handle": session_handle}
+    if _accepts(host_context.commit, "assistant_text"):
+        commit_kw["assistant_text"] = assistant_text
+    if _accepts(host_context.commit, "own_assistant"):
+        commit_kw["own_assistant"] = own_assistant
+    if _accepts(host_context.commit, "outcome_state"):
+        commit_kw["outcome_state"] = outcome_state
+    host_context.commit(agent, request, plan, **commit_kw)
+    return False
+
+
 def run_turn(agent: Any, request: Any) -> dict[str, Any]:
     """Run one whole turn in agy. Returns the runtime result core finalizes (never a completion)."""
     from . import host_context
@@ -776,7 +856,7 @@ def run_turn(agent: Any, request: Any) -> dict[str, Any]:
             and not _is_root_home_drift(state["cwd"], request.cwd)):
         logger.info("agy acp: workspace changed (%s -> %s); opening fresh ACP session", state["cwd"], request.cwd)
         state = {}
-        watermark = None
+        watermark: dict[str, Any] | None = {}
     else:
         watermark = host_context.read_watermark(agent, str(getattr(request, "session_id", "") or "")) if state.get("session_id") else None
     refusal = _refusal(agent, request, state, watermark=watermark)
@@ -803,13 +883,32 @@ def run_turn(agent: Any, request: Any) -> dict[str, Any]:
     except (ValueError, OSError, RuntimeError):
         return {'final_response': '', 'error': 'AGY account unavailable. Check AGY account settings; no message was sent.'}
 
+    host_tools_on = False
+    with suppress(Exception):
+        from .host_tools import _settings as _ht_settings
+        host_tools_on = _ht_settings()[0] is not None
+    vision_rule = (
+        "# Image inspection routing\n"
+        "When inspecting local image paths (such as user-attached screenshots or files under "
+        "`native-inputs/`), prefer the bridged `vision_analyze` MCP tool — it runs on the "
+        "user's configured auxiliary vision model and returns text-only findings without "
+        "loading raw image bytes into this chat's context or spawning a subagent."
+    ) if host_tools_on else ""
+
     try:
-        plan = host_context.prepare(
-            agent,
-            request,
-            watermark=watermark,
-            managed_account=home is not None,
-        )
+        prepare_kw: dict[str, Any] = {
+            "watermark": watermark,
+            "managed_account": home is not None,
+        }
+        if _accepts(host_context.prepare, "extra_append"):
+            prepare_kw["extra_append"] = vision_rule
+        if _accepts(host_context.prepare, "session_handle"):
+            prepare_kw["session_handle"] = str(state.get("session_id") or "")
+        plan = host_context.prepare(agent, request, **prepare_kw)
+        if vision_rule and not _accepts(host_context.prepare, "extra_append") and (
+            not state.get("session_id") or plan.repeat_text
+        ):
+            plan.append = f"{plan.append}\n\n{vision_rule}" if plan.append else vision_rule
     except Exception as exc:
         logger.warning("agy acp: context assembly failed", exc_info=True)
         return {"final_response": "", "error": _explain(exc)}
@@ -1086,7 +1185,7 @@ def run_turn(agent: Any, request: Any) -> dict[str, Any]:
     if media and _accepts(chat_turn, "media"):
         extra["media"] = list(media)
     # A drained steer that agy refuses is reported, not silently dropped and not re-queued.
-    steer: dict[str, list[str]] = {"missed": [], "unconfirmed": []}
+    steer: dict[str, list[str]] = {"missed": [], "unconfirmed": [], "sent_unverified": []}
     if _accepts(chat_turn, "take_steer") and _accepts(chat_turn, "on_steer_failure") \
             and getattr(agent, "_drain_pending_steer", None):
         extra["take_steer"] = agent._drain_pending_steer
@@ -1161,20 +1260,6 @@ def run_turn(agent: Any, request: Any) -> dict[str, Any]:
             "</context-reference>"
         )
 
-    host_tools_on = False
-    with suppress(Exception):
-        from .host_tools import _settings as _ht_settings
-        host_tools_on = _ht_settings()[0] is not None
-    if host_tools_on and (not state.get("session_id") or plan.repeat_text):
-        vision_rule = (
-            "# Image inspection routing\n"
-            "When inspecting local image paths (such as user-attached screenshots or files under "
-            "`native-inputs/`), prefer the bridged `vision_analyze` MCP tool — it runs on the "
-            "user's configured auxiliary vision model and returns text-only findings without "
-            "loading raw image bytes into this chat's context or spawning a subagent."
-        )
-        plan.append = f"{plan.append}\n\n{vision_rule}" if plan.append else vision_rule
-
     turn_user_text = request.text
     if turn_routing_notes:
         suffix = "\n\n".join(turn_routing_notes)
@@ -1187,31 +1272,52 @@ def run_turn(agent: Any, request: Any) -> dict[str, Any]:
     from ..subagents.delegation_bridge import close_session_mcp as _close_delegation_mcp, delegation_mcp
     from .host_tools import close_session_mcp as _close_host_tools_mcp, host_tools_mcp
 
+    bridge_ctx = contextvars.copy_context()
+    bridge_key = _memory_key(hsid_live) if hsid_live else None
+
     def _close_bridges(hsid: str = str(request.session_id or "")) -> None:
         if not hsid:
             return
-        with suppress(Exception):
-            _close_delegation_mcp(hsid)
-        with suppress(Exception):
-            _close_host_tools_mcp(hsid)
+        def _run() -> None:
+            key = _memory_key(hsid)
+            with _ACTIVE_BRIDGE_LOCK:
+                if _ACTIVE_BRIDGE_TURNS.get(key, 0) > 0:
+                    return
+            with suppress(Exception):
+                _close_delegation_mcp(hsid)
+            with suppress(Exception):
+                _close_host_tools_mcp(hsid)
+        bridge_ctx.copy().run(_run)
 
     if _accepts(chat_turn, "pool_scope") and request.session_id:
         extra["pool_scope"] = f"{request.session_id}:{subagent_mode}"
     if _accepts(chat_turn, "on_pool_evict") and request.session_id:
         extra["on_pool_evict"] = _close_bridges
 
+    wait_scope_cm: Any = nullcontext()
+    with suppress(Exception):
+        from . import approval_timer as _at_mod
+        if callable(getattr(_at_mod, "host_wait_scope", None)):
+            wait_scope_cm = _at_mod.host_wait_scope(hsid_live)
+
+    if bridge_key is not None:
+        with _ACTIVE_BRIDGE_LOCK:
+            _ACTIVE_BRIDGE_TURNS[bridge_key] = _ACTIVE_BRIDGE_TURNS.get(bridge_key, 0) + 1
     try:
-        with ExitStack() as stack:
+        with wait_scope_cm, ExitStack() as stack:
             servers: list[Any] = []
             if subagent_mode == "hermes":
                 servers.extend(list(stack.enter_context(delegation_mcp(agent, request)) or ()))
             servers.extend(stack.enter_context(host_tools_mcp(agent, request)) or ())
+            active_bridge_servers = frozenset(
+                str(s["name"]) for s in servers if isinstance(s, dict) and s.get("name")
+            )
             result = chat_turn(
                 text=text,
                 cwd=effective_cwd, session_id=state.get("session_id") or None,
                 model=catalog.real_model(getattr(request, "model", "")),
                 on_text=_on_text,
-                on_permission=lambda params: _permission(agent, params),
+                on_permission=lambda params: _permission(agent, params, active_bridge_servers),
                 cancelled=cancelled, on_session=on_session,
                 full_access=full_access(agent), on_usage=on_usage,
                 **(host_context.call_kwargs(plan, chat_turn)),
@@ -1219,7 +1325,15 @@ def run_turn(agent: Any, request: Any) -> dict[str, Any]:
                 **({"mcp_servers": servers} if servers else {}),
                 **({"managed_home": home} if home is not None else {}),
             )
-    except InterruptedError:
+    except InterruptedError as exc:
+        if bridge_key is not None:
+            with _ACTIVE_BRIDGE_LOCK:
+                rem = _ACTIVE_BRIDGE_TURNS.get(bridge_key, 0) - 1
+                if rem <= 0:
+                    _ACTIVE_BRIDGE_TURNS.pop(bridge_key, None)
+                else:
+                    _ACTIVE_BRIDGE_TURNS[bridge_key] = rem
+            bridge_key = None
         _close_thoughts()
         if subagent_watcher is not None:
             with suppress(Exception):
@@ -1227,8 +1341,23 @@ def run_turn(agent: Any, request: Any) -> dict[str, Any]:
         _close_bridges()
         _flush_pending_usage()
         written = bool(delivery.get("prompt_sent"))
-        stopped = _unknown_delivery(str(_read_state(agent, request.session_id).get("session_id") or ""),
-                                    written=written)
+        sid_for_wm = str(pending_state.get("session_id") or _read_state(agent, request.session_id).get("session_id") or "")
+        cancel_acked = bool(getattr(exc, "cancel_acked", False))
+        if written:
+            _persist_turn_watermark(
+                agent,
+                request,
+                plan,
+                applied=True,
+                session_handle=sid_for_wm,
+                assistant_text="",
+                outcome_state="cancelled_acked" if cancel_acked else "unknown",
+                own_assistant=False,
+            )
+        stopped = _unknown_delivery(sid_for_wm, written=written)
+        if written and cancel_acked:
+            stopped["outcome_unknown"] = False
+            stopped["delivery_state"] = "cancelled_acked"
         partial = _with_partial(stopped["final_response"]) if written else ""
         if partial:
             stopped["final_response"] = partial
@@ -1242,6 +1371,14 @@ def run_turn(agent: Any, request: Any) -> dict[str, Any]:
             stopped["reasoning"] = reasoning
         return stopped
     except Exception as exc:
+        if bridge_key is not None:
+            with _ACTIVE_BRIDGE_LOCK:
+                rem = _ACTIVE_BRIDGE_TURNS.get(bridge_key, 0) - 1
+                if rem <= 0:
+                    _ACTIVE_BRIDGE_TURNS.pop(bridge_key, None)
+                else:
+                    _ACTIVE_BRIDGE_TURNS[bridge_key] = rem
+            bridge_key = None
         _close_thoughts()
         if subagent_watcher is not None:
             with suppress(Exception):
@@ -1250,13 +1387,28 @@ def run_turn(agent: Any, request: Any) -> dict[str, Any]:
         _flush_pending_usage()
         logger.warning("agy acp: turn failed: %s", type(exc).__name__, exc_info=True)
         written = bool(delivery.get("prompt_sent"))
+        is_timed_out = isinstance(exc, getattr(_client(), "PromptTimedOut", ()))
+        is_outcome_unknown = isinstance(exc, getattr(_client(), "PromptOutcomeUnknown", ()))
+        if written and (is_timed_out or is_outcome_unknown):
+            cancel_acked = bool(getattr(exc, "cancel_acked", False))
+            sid_for_wm = str(pending_state.get("session_id") or _read_state(agent, request.session_id).get("session_id") or "")
+            _persist_turn_watermark(
+                agent,
+                request,
+                plan,
+                applied=True,
+                session_handle=sid_for_wm,
+                assistant_text="",
+                outcome_state="cancelled_acked" if cancel_acked else "unknown",
+                own_assistant=False,
+            )
         payload: dict[str, Any] = {"final_response": "", "error": _explain(exc),
                                    "delivery_state": "unknown" if written else "not_sent"}
-        if isinstance(exc, getattr(_client(), "PromptTimedOut", ())):
+        if is_timed_out:
             payload["outcome_unknown"] = True
             payload["stop_reason"] = "timeout"
             note = "Incomplete: agy hit the turn time limit and was asked to stop; the text above is partial."
-        elif isinstance(exc, getattr(_client(), "PromptOutcomeUnknown", ())):
+        elif is_outcome_unknown:
             payload["outcome_unknown"] = True
             note = "Incomplete: the connection to agy ended before the turn finished; the text above is partial."
         else:
@@ -1273,6 +1425,13 @@ def run_turn(agent: Any, request: Any) -> dict[str, Any]:
             payload["reasoning"] = reasoning
         return payload
     finally:
+        if bridge_key is not None:
+            with _ACTIVE_BRIDGE_LOCK:
+                rem = _ACTIVE_BRIDGE_TURNS.get(bridge_key, 0) - 1
+                if rem <= 0:
+                    _ACTIVE_BRIDGE_TURNS.pop(bridge_key, None)
+                else:
+                    _ACTIVE_BRIDGE_TURNS[bridge_key] = rem
         _close_thoughts()
         _flush_stream_hold()
         if subagent_watcher is not None:
@@ -1312,7 +1471,6 @@ def run_turn(agent: Any, request: Any) -> dict[str, Any]:
     sid_str = str(result.get("session_id") or "")
 
     # Coalesce state + watermark + usage into ONE SQLite write at turn end instead of 3+ fsyncs.
-    db = getattr(agent, "_session_db", None)
     hsid = str(getattr(request, "session_id", "") or "")
     turn_usage_raw = result.get("turn_usage")
     if isinstance(turn_usage_raw, dict):
@@ -1341,39 +1499,31 @@ def run_turn(agent: Any, request: Any) -> dict[str, Any]:
                     if isinstance(views, dict):
                         views[hsid] = dict(merged)
                     pending_usage[:] = [merged]
-    if db is not None and hsid and hasattr(host_context, "build_watermark"):
-        combined_patch: dict[str, Any] = {}
-        if pending_state and pending_state != state:
-            if hsid:
-                key = _memory_key(hsid)
-                if key not in _memory and len(_memory) >= _MAX_MEMORY_STATES:
-                    _memory.pop(next(iter(_memory)))
-                _memory[key] = dict(pending_state)
-            combined_patch[STATE_KEY] = dict(pending_state)
-        wm_next = host_context.build_watermark(
-            request,
-            plan,
-            applied=delivered,
-            session_handle=sid_str,
-            assistant_text="" if is_error else visible_final,
-        )
-        host_context.record_watermark_in_memory(hsid, wm_next)
-        combined_patch[host_context.CONTEXT_KEY] = wm_next
-        if pending_usage:
-            from .native_usage import CONFIG_KEY as USAGE_KEY
-            combined_patch[USAGE_KEY] = dict(pending_usage[-1])
-        try:
-            _db_patch_config(db, hsid, combined_patch)
-        except Exception:
-            logger.warning("agy acp: coalesced turn-end state write failed", exc_info=True)
-    else:
-        commit_kw: dict[str, Any] = {"applied": delivered, "session_handle": sid_str}
-        if _accepts(host_context.commit, "assistant_text"):
-            commit_kw["assistant_text"] = "" if is_error else visible_final
-        host_context.commit(agent, request, plan, **commit_kw)
-        if pending_usage:
-            from .native_usage import _persist as _persist_usage
-            _persist_usage(agent, hsid, pending_usage[-1])
+
+    extra_patch: dict[str, Any] = {}
+    if pending_state and pending_state != state:
+        if hsid:
+            key = _memory_key(hsid)
+            if key not in _memory and len(_memory) >= _MAX_MEMORY_STATES:
+                _memory.pop(next(iter(_memory)))
+            _memory[key] = dict(pending_state)
+        extra_patch[STATE_KEY] = dict(pending_state)
+    if pending_usage:
+        from .native_usage import CONFIG_KEY as USAGE_KEY
+        extra_patch[USAGE_KEY] = dict(pending_usage[-1])
+    coalesced = _persist_turn_watermark(
+        agent,
+        request,
+        plan,
+        applied=delivered,
+        session_handle=sid_str,
+        assistant_text="" if is_error else visible_final,
+        outcome_state="cancelled_acked" if stop_reason == "cancelled" else "delivered",
+        extra_patch=extra_patch,
+    )
+    if not coalesced and pending_usage:
+        from .native_usage import _persist as _persist_usage
+        _persist_usage(agent, hsid, pending_usage[-1])
 
     if is_error:
         err = _sanitize_error_text(error_text) or f"agy could not finish the turn (stop_reason={stop_reason or 'error'})"
@@ -1404,7 +1554,11 @@ def run_turn(agent: Any, request: Any) -> dict[str, Any]:
             outcome["usage"] = dict(result["turn_usage"])
             with suppress(Exception):
                 agent._agy_last_turn_usage = (hsid, dict(result["turn_usage"]), visible_final)
-    for bucket, key in (("missed", "missed_steer"), ("unconfirmed", "unconfirmed_steer")):
+    for bucket, key in (
+        ("missed", "missed_steer"),
+        ("unconfirmed", "unconfirmed_steer"),
+        ("sent_unverified", "sent_unverified_steer"),
+    ):
         if steer[bucket]:
             outcome[key] = "\n".join(steer[bucket])
     projected = _build_projected_step_messages(step_groups, recorded_tools)
@@ -1423,7 +1577,7 @@ def run_isolated_child_turn(agent: Any, request: Any, *, connection_factory: Cal
     """
     if getattr(agent, "platform", None) != "subagent" or request.has_prior_assistant_turns:
         return {"final_response": "", "error": "The isolated ACP runner accepts only a fresh child turn."}
-    failures: dict[str, list[str]] = {"missed": [], "unconfirmed": []}
+    failures: dict[str, list[str]] = {"missed": [], "unconfirmed": [], "sent_unverified": []}
 
     def cancelled() -> bool:
         return bool(getattr(agent, "_interrupt_requested", False))
@@ -1436,7 +1590,7 @@ def run_isolated_child_turn(agent: Any, request: Any, *, connection_factory: Cal
         acp = chat_turn(
             text=request.text, cwd=request.cwd, connection_factory=connection_factory,
             take_steer=agent._drain_pending_steer,
-            on_steer_failure=lambda text, state: failures[state].append(text),
+            on_steer_failure=lambda text, state: failures.setdefault(state, []).append(text),
             on_text=lambda text: _stream_text(agent, text), cancelled=cancelled,
             **child_extra,
         )

@@ -13,11 +13,14 @@ that asked for it.
 
 from __future__ import annotations
 
-from contextlib import asynccontextmanager, contextmanager
+from contextlib import asynccontextmanager, contextmanager, suppress
 import hmac
+import logging
 import secrets
 import socket
 from threading import Event, Thread
+
+logger = logging.getLogger(__name__)
 
 #: One request body (tool name + arguments). Generous for a skill name or a search query, far
 #: below anything an ACP frame would carry.
@@ -25,7 +28,7 @@ _MAX_BODY = 32_768
 
 
 @contextmanager
-def open_host_tools_mcp(schemas, handle_call, *, name: str = "host_tools"):
+def open_host_tools_mcp(schemas, handle_call, *, name: str = "host_tools", bearer_provider=None):
     """Serve *handle_call* over Streamable HTTP on loopback; yields the ACP MCP descriptor.
 
     ``schemas()`` is called on every ``tools/list`` so a revocation or a toolset change is visible
@@ -68,22 +71,26 @@ def open_host_tools_mcp(schemas, handle_call, *, name: str = "host_tools"):
             started.set()
             yield
 
-    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as listener:
+    listener = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    close_listener = True
+    try:
         listener.bind(("127.0.0.1", 0))
         listener.listen(8)
         authority = f"127.0.0.1:{listener.getsockname()[1]}"
         origin = f"http://{authority}"
-        bearer = "Bearer " + secrets.token_urlsafe(32)
+        static_bearer = "Bearer " + secrets.token_urlsafe(32)
 
         async def serve(scope, receive, send):
             request = Request(scope, receive)
+            expected = bearer_provider() if bearer_provider is not None else static_bearer
             if scope.get("path") != "/mcp":
                 response = Response(status_code=404)
             elif (request.headers.getlist("host") != [authority]
                   or request.headers.getlist("origin") not in ([], [origin])):
                 response = Response(status_code=403)
-            elif (len(auth := request.headers.getlist("authorization")) != 1
-                  or not hmac.compare_digest(auth[0].encode("latin-1"), bearer.encode("ascii"))):
+            elif (not isinstance(expected, str) or not expected
+                  or len(auth := request.headers.getlist("authorization")) != 1
+                  or not hmac.compare_digest(auth[0].encode("latin-1"), expected.encode("ascii"))):
                 response = Response(status_code=401, headers={"WWW-Authenticate": "Bearer"})
             else:
                 await manager.handle_request(scope, receive, send)
@@ -100,8 +107,18 @@ def open_host_tools_mcp(schemas, handle_call, *, name: str = "host_tools"):
         try:
             if not started.wait(4) or not thread.is_alive():
                 raise RuntimeError("The host tool bridge could not start its local MCP server.")
+            initial_bearer = bearer_provider() if bearer_provider is not None else static_bearer
+            if not isinstance(initial_bearer, str) or not initial_bearer:
+                initial_bearer = static_bearer
             yield {"type": "http", "name": name, "url": f"{origin}/mcp",
-                   "headers": [{"name": "Authorization", "value": bearer}]}
+                   "headers": [{"name": "Authorization", "value": initial_bearer}]}
         finally:
             server.should_exit = True
             thread.join(5)
+            if thread.is_alive():
+                close_listener = False
+                logger.warning("host tool MCP server thread did not exit within 5s; leaving socket for daemon shutdown")
+    finally:
+        if close_listener:
+            with suppress(OSError):
+                listener.close()

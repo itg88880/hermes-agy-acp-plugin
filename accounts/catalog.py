@@ -12,6 +12,7 @@ binary degrades to the profile's curated floor instead of stalling the surface.
 
 from __future__ import annotations
 
+from collections import OrderedDict
 import contextvars
 import json
 import logging
@@ -51,9 +52,9 @@ _LIST_KEYS = ("availableModels", "available_models", "models", "data", "items")
 _ID_KEYS = ("modelId", "model_id", "id", "value", "model")
 
 _lock = threading.Lock()
-#: ``binary:account:home -> (read at, id-to-name map or None)``; ``None`` is a cached failure and the
-#: account in the key is what keeps two logs' catalogs apart.
-_cache: dict[str, tuple[float, Optional[dict[str, str]]]] = {}
+#: ``binary:profile:account:revision:home -> (read at, id-to-name map or None)``; ``None`` is a
+#: cached failure and the account + revision in the key keeps logs and cross-process switches apart.
+_cache: OrderedDict[str, tuple[float, Optional[dict[str, str]]]] = OrderedDict()
 _generation = 0
 #: ``entry_key -> generation`` for in-flight background refreshes.
 _inflight: dict[str, int] = {}
@@ -210,12 +211,22 @@ UNKNOWN_NOTE = "未知（未绑定或未登录）"
 #: Sentinel passed by hosts/profile hooks when a session's persisted binding could not be read.
 UNKNOWN_STATE = object()
 
-#: Accounts are few; a long-lived gateway re-rendering many of them still stays bounded.
-CACHE_LIMIT = 8
+#: Accounts are few; a long-lived gateway re-rendering many of them still stays bounded (LRU).
+CACHE_LIMIT = 32
 
 
-def _entry_key(binary: Optional[str], account: str, home: Optional[str]) -> str:
-    return f'{binary or "missing"}:{account}:{home or "system"}'
+def _entry_key(
+    binary: Optional[str],
+    account: str,
+    home: Optional[str],
+    *,
+    profile: Optional[str] = None,
+    revision: Optional[int] = None,
+) -> str:
+    if profile is None and revision is None:
+        return f'{binary or "missing"}:{account}:{home or "system"}'
+    rev_part = "" if revision is None else str(revision)
+    return f'{binary or "missing"}:{profile or ""}:{account}:{rev_part}:{home or "system"}'
 
 
 def _handle(state) -> dict:
@@ -261,6 +272,7 @@ def _cached(key: str, *, force_refresh: bool) -> tuple[bool, Optional[dict[str, 
         return False, None
     at, names = entry
     if _now() - at < ttl_for(names):
+        _cache.move_to_end(key)
         return True, dict(names) if names is not None else None
     return False, None
 
@@ -299,11 +311,17 @@ def _spawn_refresh(binary: str, scope_home: Optional[str], key: str, generation:
 
 
 def _listing(
-    scope_home: Optional[str], *, force_refresh: bool, account: str, non_blocking: bool = False,
+    scope_home: Optional[str],
+    *,
+    force_refresh: bool,
+    account: str,
+    non_blocking: bool = False,
+    profile: Optional[str] = None,
+    revision: Optional[int] = None,
 ) -> Optional[dict[str, str]]:
     """This scope's IDs and names, or ``None`` when the CLI could not answer for it."""
     binary = _resolve_binary()
-    key = _entry_key(binary, account, scope_home)
+    key = _entry_key(binary, account, scope_home, profile=profile, revision=revision)
     with _lock:
         hit, names = _cached(key, force_refresh=force_refresh)
         if hit:
@@ -337,9 +355,11 @@ def _listing(
 
 
 def _remember(key: str, names: Optional[dict[str, str]]) -> None:
-    """Store one entry (caller holds the lock); evict the oldest beyond :data:`CACHE_LIMIT`."""
-    while len(_cache) >= CACHE_LIMIT and key not in _cache:
-        _cache.pop(next(iter(_cache)))
+    """Store one entry (caller holds the lock); LRU-evict beyond :data:`CACHE_LIMIT`."""
+    if key in _cache:
+        _cache.pop(key, None)
+    while len(_cache) >= CACHE_LIMIT:
+        _cache.popitem(last=False)
     _cache[key] = (_now(), names)
 
 
@@ -412,9 +432,28 @@ def scoped_listing(
         kind, account, home = _route(state)
     except (ValueError, OSError, RuntimeError):
         return None, {"scope": "unknown", "bound": False, "account": None, "note": UNKNOWN_NOTE}
+    profile_key = None
+    revision_key = None
+    try:
+        from .account_store import get_store
+        store = get_store()
+        profile_key = str(store.profile)
+        if kind == DEFAULT_SCOPE:
+            active_id, revision_key = store.active()
+            if (active_id or "system") != (account or "system"):
+                kind, account, home = _route(state)
+                active_id, revision_key = store.active()
+    except Exception:
+        pass
     note = {DEFAULT_SCOPE: DEFAULT_NOTE, SESSION_SCOPE: SESSION_NOTE, SYSTEM_SCOPE: SYSTEM_NOTE}[kind]
-    raw_names = _listing(home, force_refresh=force_refresh, account=account or "system",
-                         non_blocking=non_blocking) or {}
+    raw_names = _listing(
+        home,
+        force_refresh=force_refresh,
+        account=account or "system",
+        non_blocking=non_blocking,
+        profile=profile_key,
+        revision=revision_key if kind == DEFAULT_SCOPE else None,
+    ) or {}
     names, efforts = _picker_families_and_efforts(raw_names)
     meta: dict[str, Any] = {
         "scope": kind, "bound": kind != DEFAULT_SCOPE, "account": account, "note": note,

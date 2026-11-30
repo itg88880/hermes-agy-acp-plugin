@@ -49,13 +49,24 @@ _CONTROL = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]")
 _DATA_URL = re.compile(r"data:[\w/+.-]+;base64,[A-Za-z0-9+/=]{16,}")
 _REDACTIONS: tuple[tuple[re.Pattern[str], str], ...] = (
     (_DATA_URL, "<data>"),
+    (re.compile(r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----"), "<private_key>"),
+    (re.compile(r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*"), "<private_key>"),
+    (re.compile(r"\b(?:AKIA|ASIA)[0-9A-Z]{16,}\b"), "<key>"),
+    (re.compile(r"\bxox[abprs]-[A-Za-z0-9-]{8,}"), "<token>"),
+    (re.compile(r"\bya29\.[A-Za-z0-9._-]{10,}"), "<token>"),
     (re.compile(r"\b(?:sk|pk|rk)-[A-Za-z0-9_-]{8,}"), "<key>"),
     (re.compile(r"\b(?:gh[pousr]_|github_pat_)[A-Za-z0-9_]{8,}"), "<token>"),
     (re.compile(r"\bAIza[A-Za-z0-9_-]{10,}"), "<key>"),
     (re.compile(r"\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{4,}"), "<jwt>"),
+    (re.compile(r"(?i)\bauthorization\s*:\s*basic\s+[A-Za-z0-9+/=]{4,}"), "Authorization: Basic <redacted>"),
     (re.compile(r"(?i)\bbearer\s+[A-Za-z0-9._~+/-]{8,}"), "bearer <token>"),
-    (re.compile(r"(?i)\b(api[_-]?key|access[_-]?token|token|secret|password)\b\s*[=:]\s*"
-                r"[\"']?[!-~]{6,}"), r"\1=<redacted>"),
+    (re.compile(r"([a-zA-Z][a-zA-Z0-9+.-]*://)([^/\s:@\"']+:[^/\s@\"']+@)"), r"\1<redacted>@"),
+    (re.compile(r"(?i)(?<![A-Za-z0-9])([\"']?)([A-Za-z0-9_]*(?:key|token|secret|password|passwd|credential)[A-Za-z0-9_]*)(\1\s*[:=]\s*)([\"'])([^\r\n]+?)\4"),
+     r"\1\2\3\4<redacted>\4"),
+    (re.compile(r"(?i)(?<![A-Za-z0-9])(?!(?:total|input|output|cache_read|cache_write|max|prompt|completion|reasoning)_tokens\b)"
+                r"([A-Za-z0-9_]*(?:key|token|secret|password|passwd|credential)[A-Za-z0-9_]*)(\s*[=:]\s*)"
+                r"(?!<redacted>|<token>|<key>|<jwt>|<data>|<private_key>)([^\s\"',;)}\]]{3,})"),
+     r"\1\2<redacted>"),
 )
 _CALL_ID = re.compile(r"[^A-Za-z0-9_.:-]")
 _TIMESTAMP_LINE_RE = re.compile(r"(?m)^\s*(?:Created|Completed)\s+At:\s+[^\n]*\n?")
@@ -111,11 +122,18 @@ class Activity:
     raw_name: str = ""
 
 
-def _redact_multiline(text: str) -> str:
-    cleaned = _CONTROL.sub(" ", text)
+def redact_secrets(text: str) -> str:
+    """Redact API keys, tokens, credentials, private key blocks, and URI passwords."""
+    if not text:
+        return ""
+    out = str(text)
     for pattern, replacement in _REDACTIONS:
-        cleaned = pattern.sub(replacement, cleaned)
-    return cleaned
+        out = pattern.sub(replacement, out)
+    return out
+
+
+def _redact_multiline(text: str) -> str:
+    return redact_secrets(_CONTROL.sub(" ", text))
 
 
 def _bound_multiline(text: str, limit: int = MAX_BODY_CHARS) -> str:
@@ -136,8 +154,7 @@ def sanitize(value: Any, limit: int = MAX_PREVIEW) -> str:
         return ""
     text = _CONTROL.sub(" ", str(value))
     text = " ".join(text.split())
-    for pattern, replacement in _REDACTIONS:
-        text = pattern.sub(replacement, text)
+    text = redact_secrets(text)
     if limit > 0 and len(text) > limit:
         text = text[: limit - 1] + "…"
     return text
@@ -857,6 +874,10 @@ class Projector:
     def __init__(self, clock=time.monotonic):
         self.clock = clock
         self.calls: dict[str, Any] = {}
+        self._focus: Optional[str] = None
+        self._plan_preview: Optional[str] = None
+        self._plan_at: Optional[float] = None
+        self._plan_closed: bool = False
 
     # -- public -----------------------------------------------------------------------------
     def feed(self, update: Any) -> list[Activity]:
@@ -882,8 +903,8 @@ class Projector:
                 (raw_input.get("focus") if isinstance(raw_input, dict) else "") or update.get("title") or "",
                 MAX_ACTIVITY_DESC,
             )
-            if focus_text and focus_text != self.calls.get("_focus"):
-                self.calls["_focus"] = focus_text
+            if focus_text and focus_text != self._focus:
+                self._focus = focus_text
                 return [Activity(phase="focus", name="agy/focus", preview=focus_text, status="in_progress")]
             return []
 
@@ -981,24 +1002,24 @@ class Projector:
         if running:
             summary += ": " + sanitize(running.get("content"), MAX_PREVIEW)
         preview = sanitize(summary)
-        if preview == self.calls.get("_plan"):
+        if preview == self._plan_preview:
             return []
-        first = "_plan" not in self.calls
-        self.calls["_plan"] = preview
+        first = self._plan_preview is None
+        self._plan_preview = preview
         all_done = counts.get("completed", 0) == len(entries)
         plan_args = {"context": preview, "entries": len(entries)}
         out: list[Activity] = []
         if first:
-            self.calls["_plan_at"] = self.clock()
+            self._plan_at = self.clock()
             out.append(Activity(phase="started", name="agy/plan", preview=preview,
                                 status="in_progress", args=plan_args, call_id="agy_plan"))
         else:
             out.append(Activity(phase="plan", name="agy/plan", preview=preview,
                                 status="completed" if all_done else "in_progress",
                                 args=plan_args, call_id="agy_plan"))
-        if all_done and not self.calls.get("_plan_closed"):
-            self.calls["_plan_closed"] = True
-            started_at = self.calls.get("_plan_at", self.clock())
+        if all_done and not self._plan_closed:
+            self._plan_closed = True
+            started_at = self._plan_at if self._plan_at is not None else self.clock()
             out.append(Activity(phase="completed", name="agy/plan", preview=preview,
                                 status="completed", args=plan_args, result=preview,
                                 duration=max(0.0, round(self.clock() - started_at, 3)),
@@ -1058,4 +1079,4 @@ def emit(agent: Any, activity: Activity) -> None:
         _touch(agent, f"plan {activity.preview}")
 
 
-__all__ = ["Activity", "Projector", "emit", "sanitize"]
+__all__ = ["Activity", "Projector", "emit", "redact_secrets", "sanitize"]

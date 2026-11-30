@@ -53,7 +53,8 @@ import base64
 import binascii
 import json
 import mimetypes
-import tempfile
+import os
+import stat
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Iterable, Optional
@@ -263,22 +264,26 @@ def _home() -> Path:
 
 
 _SECRET_FILENAMES = frozenset({
-    ".env", "auth.json", "oauth_creds.json", "credentials.json", "id_rsa", "id_ed25519",
+    ".env", ".ssh", ".hermes", ".netrc", ".git-credentials", ".npmrc", ".pypirc", ".aws",
+    ".gnupg", ".docker", ".kube", ".htpasswd", ".config", ".pgpass", ".vault-token", ".terraformrc",
+    "id_rsa", "id_ed25519", "id_ecdsa", "id_dsa",
+    "credentials", "oauth_creds.json", "credentials.json", "secrets.json", "secrets.yaml", "secrets.yml",
+    "auth.json",
 })
+_SECRET_SUFFIXES = (".pem", ".key", ".p12", ".pfx", ".tfstate", ".tfstate.backup")
 _SAFE_ENV_SUFFIXES = (".example", ".sample", ".template")
 
 
 def _is_secret_filename(name: str) -> bool:
     lowered = name.lower()
-    if lowered in _SECRET_FILENAMES:
+    if lowered in _SECRET_FILENAMES or lowered.endswith(_SECRET_SUFFIXES):
         return True
     if lowered.startswith(".env.") and not lowered.endswith(_SAFE_ENV_SUFFIXES):
         return True
     return False
 
 
-def private_dirs() -> tuple[Path, ...]:
-    """Credential subtrees that are never readable as user media, resolved and existing."""
+def _hard_private_dirs() -> tuple[Path, ...]:
     try:
         home = Path.home()
     except (OSError, RuntimeError):  # pragma: no cover - $HOME always resolves on macOS
@@ -290,23 +295,26 @@ def private_dirs() -> tuple[Path, ...]:
             home / ".ssh",
             home / ".aws",
             home / ".gnupg",
+            home / ".config",
+            home / ".kube",
+            home / ".docker",
             home / ".gemini" / "antigravity-cli",
         ))
     return tuple(resolved for resolved in map(_existing_dir, candidates) if resolved is not None)
 
 
+def private_dirs() -> tuple[Path, ...]:
+    """Credential subtrees that are never readable as user media, resolved and existing."""
+    hermes_home = _existing_dir(_home())
+    hard = _hard_private_dirs()
+    if hermes_home is not None and hermes_home not in hard:
+        return (hermes_home, *hard)
+    return hard
+
+
 def approved_roots(cwd: Any = None, roots: Optional[Iterable[Any]] = None) -> tuple[Path, ...]:
     """Directories an explicit current-turn attachment path may resolve inside."""
-    home = _home()
-    candidates: list[Any] = ([cwd] if cwd else []) + [home / sub for sub in STAGING_SUBDIRS]
-    if roots is None:
-        try:
-            candidates.append(Path.home())
-        except (OSError, RuntimeError):
-            pass
-        candidates.append(tempfile.gettempdir())
-    else:
-        candidates += list(roots)
+    candidates: list[Any] = ([cwd] if cwd else []) + (list(roots) if roots is not None else [])
     out: list[Path] = []
     for candidate in candidates:
         resolved = _existing_dir(candidate)
@@ -316,7 +324,8 @@ def approved_roots(cwd: Any = None, roots: Optional[Iterable[Any]] = None) -> tu
 
 
 def _contained(path: Path, roots: Iterable[Path],
-               private: Iterable[Path] = ()) -> tuple[Optional[Path], str]:
+               private: Iterable[Path] = (),
+               explicit_roots: Iterable[Path] = ()) -> tuple[Optional[Path], str]:
     """``(resolved regular file, "")`` when it may be read, else ``(None, reason)``."""
     try:
         resolved = path.resolve(strict=True)
@@ -324,12 +333,33 @@ def _contained(path: Path, roots: Iterable[Path],
         return None, "no longer exists"
     except (OSError, RuntimeError):
         return None, "could not be resolved"
-    if resolved.is_dir():
+    try:
+        linfo = os.stat(resolved, follow_symlinks=False)
+    except OSError:
+        return None, "could not be resolved"
+    if stat.S_ISDIR(linfo.st_mode):
         return None, "is a folder, not a file"
-    if not resolved.is_file():
+    if not stat.S_ISREG(linfo.st_mode):
         return None, "is not a regular file"
-    if _is_secret_filename(resolved.name) or any(_inside(resolved, secret) for secret in private):
+    hermes_home = _existing_dir(_home())
+    matched_explicit = next(
+        (er for er in explicit_roots if hermes_home is not None and er != hermes_home and _inside(resolved, er)),
+        None,
+    )
+    if matched_explicit is not None and hermes_home is not None:
+        check_parts = resolved.relative_to(hermes_home).parts
+    else:
+        check_parts = resolved.parts
+    if any(_is_secret_filename(part) for part in check_parts):
         return None, "in a private folder (send bytes)"
+    hard_private = _hard_private_dirs()
+    if any(_inside(resolved, secret) for secret in hard_private):
+        return None, "in a private folder (send bytes)"
+    for secret in private:
+        if _inside(resolved, secret):
+            if hermes_home is not None and secret == hermes_home and matched_explicit is not None:
+                continue
+            return None, "in a private folder (send bytes)"
     if not any(_inside(resolved, root) for root in roots):
         return None, "outside the approved folders"
     return resolved, ""
@@ -399,8 +429,10 @@ def _parse(part: Any) -> Optional[_Part]:
 class _Build:
     """Accumulates blocks and every problem for one prompt, then either builds or refuses."""
 
-    def __init__(self, text: str, caps: Caps, roots: tuple[Path, ...]):
+    def __init__(self, text: str, caps: Caps, roots: tuple[Path, ...],
+                 explicit_roots: tuple[Path, ...] = ()):
         self.caps, self.roots, self.text = caps, roots, text
+        self.explicit_roots = explicit_roots
         self.private = private_dirs()
         self.blocks: list[dict[str, Any]] = []
         self.problems: list[tuple[str, str]] = []
@@ -461,7 +493,7 @@ class _Build:
         if path is None:
             self.fail(handle, reason)
             return None
-        resolved, reason = _contained(path, self.roots, self.private)
+        resolved, reason = _contained(path, self.roots, self.private, self.explicit_roots)
         if resolved is None:
             self.fail(handle, reason)
             return None
@@ -469,15 +501,39 @@ class _Build:
 
     def _read(self, path: Path, limit: int, label: str, handle: str) -> Optional[bytes]:
         try:
-            size = path.stat().st_size
+            expected = os.stat(path, follow_symlinks=False)
         except OSError:
             self.fail(handle, "could not be read")
             return None
-        if size > limit:
+        if not stat.S_ISREG(expected.st_mode):
+            self.fail(handle, "is not a regular file")
+            return None
+        if expected.st_size > limit:
             self.fail(handle, f"over the {_mib(limit)} {label} limit")
             return None
+        flags = os.O_RDONLY | os.O_NOFOLLOW | getattr(os, "O_CLOEXEC", 0)
         try:
-            with path.open("rb") as stream:
+            fd = os.open(path, flags)
+        except OSError:
+            self.fail(handle, "could not be read")
+            return None
+        try:
+            actual = os.fstat(fd)
+            if not stat.S_ISREG(actual.st_mode) or (actual.st_dev, actual.st_ino) != (expected.st_dev, expected.st_ino):
+                self.fail(handle, "could not be read")
+                return None
+            if actual.st_size > limit:
+                self.fail(handle, f"over the {_mib(limit)} {label} limit")
+                return None
+        except OSError:
+            os.close(fd)
+            self.fail(handle, "could not be read")
+            return None
+        except BaseException:
+            os.close(fd)
+            raise
+        try:
+            with os.fdopen(fd, "rb") as stream:
                 return stream.read(limit + 1)
         except OSError:
             self.fail(handle, "could not be read")
@@ -602,7 +658,7 @@ class _Build:
         if path is None:
             self.fail(handle, reason)
             return
-        resolved, reason = _contained(path, self.roots, self.private)
+        resolved, reason = _contained(path, self.roots, self.private, self.explicit_roots)
         if resolved is None:
             self.fail(handle, reason)
             return
@@ -721,8 +777,9 @@ def build_prompt(text: str, media: Any, caps: Caps, *, cwd: Any,
     texts = [text or ""] + [part.source for part in parts if part.kind == "text"]
     attachments = [part for part in parts if part.kind != "text"]
 
+    explicit_roots = approved_roots(None, roots) if roots is not None else ()
     build = _Build("\n".join(part.strip() for part in texts if part.strip()),
-                   caps, approved_roots(cwd, roots))
+                   caps, approved_roots(cwd, roots), explicit_roots=explicit_roots)
     build.counted = len(attachments) + len(unusable)
     build.problems.extend(unusable)
     if len(attachments) > MAX_ATTACHMENTS:

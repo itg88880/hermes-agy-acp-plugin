@@ -8,7 +8,7 @@ import logging
 import os
 import re
 from pathlib import Path
-import select
+import selectors
 import signal
 import socket
 import subprocess
@@ -358,6 +358,44 @@ class RpcFailure(RuntimeError):
         super().__init__(f'{method}: {reason} (ACP {self.code})')
 
 
+def _proxy_signature():
+    keys = ('HTTPS_PROXY', 'HTTP_PROXY', 'ALL_PROXY', 'NO_PROXY',
+            'https_proxy', 'http_proxy', 'all_proxy', 'no_proxy')
+    return tuple((k, os.environ.get(k, '')) for k in keys)
+
+
+def _wait_readable(fd, timeout):
+    with selectors.DefaultSelector() as sel:
+        sel.register(fd, selectors.EVENT_READ)
+        return bool(sel.select(timeout))
+
+
+def _safe_outcome_detail(exc):
+    raw = str(exc or '')
+    low = raw.lower()
+    hints = []
+    if isinstance(exc, EOFError) or 'eof' in low or 'closed its acp output' in low:
+        hints.append('EOF')
+    for needle, tag in (
+        ('401', '401'),
+        ('unauthenticated', 'UNAUTHENTICATED'),
+        ('unauthorized', 'UNAUTHORIZED'),
+        ('authentication required', 'authentication required'),
+        ('not logged in', 'not logged in'),
+        ('429', '429'),
+        ('quota', 'quota'),
+        ('503', '503'),
+        ('502', '502'),
+        ('broken pipe', 'broken pipe'),
+        ('connection reset', 'connection reset'),
+    ):
+        if needle in low and tag not in hints:
+            hints.append(tag)
+    if hints:
+        return f" ({type(exc).__name__}: {', '.join(hints)})"
+    return f" ({type(exc).__name__})"
+
+
 class PromptOutcomeUnknown(RuntimeError):
     """The provider may already have run a tool; retrying would not be idempotent."""
 
@@ -370,6 +408,14 @@ class PromptTimedOut(PromptOutcomeUnknown):
     """
 
     def __init__(self, message, *, cancel_acked=False):
+        super().__init__(message)
+        self.cancel_acked = bool(cancel_acked)
+
+
+class PromptInterrupted(InterruptedError):
+    """Turn stopped by cancellation, carrying whether agy acknowledged the cancel."""
+
+    def __init__(self, message='', *, cancel_acked=False):
         super().__init__(message)
         self.cancel_acked = bool(cancel_acked)
 
@@ -431,7 +477,7 @@ class Connection:
             env.setdefault('LC_CTYPE', 'UTF-8')
         env['PATH'] = _user_path()
         argv = [str(exe), 'acp', '--disable-telemetry']
-        if self.sandbox:
+        if self.managed_home is None and self.sandbox:
             argv.append('--sandbox')
         if self.managed_home is not None:
             # Isolated managed homes cannot read host ~/.gemini or ~/.hermes customizations.
@@ -545,10 +591,12 @@ class Connection:
         assert self.proc.stdout is not None
         fd = self.proc.stdout.fileno()
         try:
-            for _ in range(64):
+            drained = False
+            for _ in range(512):
                 line = self._pop_buffered_line()
                 if line is None:
-                    if not select.select([fd], [], [], 0.0)[0]:
+                    if not _wait_readable(fd, 0.0):
+                        drained = True
                         break
                     chunk = os.read(fd, 65536)
                     if not chunk:
@@ -561,6 +609,8 @@ class Connection:
                         return False
                     line = self._pop_buffered_line()
                     if line is None:
+                        if not _wait_readable(fd, 0.0):
+                            drained = True
                         break
                 if not line.strip():
                     continue
@@ -573,6 +623,8 @@ class Connection:
                 else:
                     # Unexpected response or server request while idle: retire rather than guess.
                     return False
+            if not drained and (self.has_buffered_line() or _wait_readable(fd, 0.0)):
+                return False
         except (OSError, ValueError, TypeError):
             return False
         return self.alive()
@@ -613,7 +665,7 @@ class Connection:
         if line is None:
             assert self.proc.stdout is not None
             fd = self.proc.stdout.fileno()
-            if not select.select([fd], [], [], timeout)[0]:
+            if not _wait_readable(fd, timeout):
                 return None
             chunk = os.read(fd, 65536)
             if not chunk:
@@ -660,7 +712,7 @@ class Connection:
             if method != 'session/prompt':
                 raise
             # A partial write, lost receipt or later tool error cannot prove the prompt did not run.
-            detail = f' ({exc})' if isinstance(exc, TimeoutError) else ''
+            detail = _safe_outcome_detail(exc)
             raise PromptOutcomeUnknown(
                 f'AGY turn outcome is unknown{detail}; not replayed. Check the workspace and tool activity before retrying.'
             ) from None
@@ -736,7 +788,7 @@ class Connection:
                 # No new steer in the terminal phase: it would open work the spent budget cannot
                 # carry, and a bare steer is not the receipt this window is for.
                 buffered = self.has_buffered_line()
-                can_steer = (tick is None or tick() is not False) and primary is None and not permits.late
+                can_steer = primary is None and not permits.late and (tick is None or tick() is not False)
                 if steering and can_steer and not buffered:
                     steering.poll(self, key)
                 try:
@@ -750,6 +802,8 @@ class Connection:
                 more_buffered = self.has_buffered_line()
                 if owner is not None:
                     owner._coalescing = more_buffered
+                if msg is None and primary is None:
+                    permits.suspend_idle()
                 if msg and 'method' in msg:
                     if msg.get('method') in (_PERMISSION, _ELICITATION) and owner is not None:
                         owner.flush_burst()
@@ -768,13 +822,16 @@ class Connection:
                         self.send({'id': msg['id'], 'error': {'code': -32601, 'message': 'Unsupported ACP client method'}})
                 elif msg and msg.get('id') == key:
                     if owner is not None:
-                        owner.flush_burst()
+                        if hasattr(owner, 'seal_primary'):
+                            owner.seal_primary()
+                        else:
+                            owner.flush_burst()
                     primary = msg
                     if not (steering and steering.pending):
                         break
-                    # A missing secondary receipt must not hold a terminal reply indefinitely.
-                    if steering.bound:
-                        permits.deadline = min(permits.deadline, time.monotonic() + 3)
+                    # A missing secondary receipt must not hold a terminal reply indefinitely
+                    # (applies to both bound and unbound steering).
+                    permits.seal_primary(3.0)
                 elif msg and steering:
                     if owner is not None:
                         owner.flush_burst()
@@ -786,6 +843,10 @@ class Connection:
                 if primary is not None:
                     if not (steering and steering.pending):
                         break
+            if primary is not None and steering and steering.pending:
+                # Closing window timed out or hit EOF with an orphaned steer reply still in flight:
+                # close the dirty connection so it is never returned to the session pool.
+                self.close()
         finally:
             if steering:
                 steering.finish()
@@ -847,8 +908,12 @@ class _Steering:
         ack = _turn_bound_meta(msg.get('result'))
         if not self.bound:
             # A bare response confirms an RPC, not that it changed an already-active turn.
-            # The session stream or resulting artifact may supply independent evidence.
-            self.report_failure(text, 'unconfirmed')
+            # Report sent_unverified so callers do not mislead the user into re-sending blindly.
+            if 'error' in msg:
+                code = error.get('code') if isinstance(error, dict) else None
+                self.report_failure(text, 'missed' if code == _STEER_NOT_ACTIVE else 'unconfirmed')
+            else:
+                self.report_failure(text, 'sent_unverified')
         elif isinstance(error, dict) and error.get('code') == _STEER_NOT_ACTIVE:
             self.report_failure(text, 'missed')
         elif ('error' in msg or not isinstance(ack, dict) or ack.get('accepted') is not True
@@ -943,6 +1008,11 @@ class _Events:
         self._tool_calls_seen = set()
         self._thought_chars = 0
         self._text_chars = 0
+        self._primary_sealed = False
+
+    def seal_primary(self):
+        self.flush_burst()
+        self._primary_sealed = True
 
     def _resume_gen_clock(self):
         if self.in_prompt and self._gen_started_mono is None and not self._active_tools:
@@ -954,6 +1024,10 @@ class _Events:
             self._gen_started_mono = None
 
     def flush_burst(self):
+        if self._primary_sealed:
+            self._burst_thought.clear()
+            self._burst_text.clear()
+            return
         if self._burst_thought:
             joined = ''.join(self._burst_thought)
             self._burst_thought.clear()
@@ -1074,6 +1148,8 @@ class _Events:
             if sid != self.sid or not self.sid:
                 return False
             self.metadata(u)
+            if self._primary_sealed:
+                return True
             if self.in_prompt and kind in ('tool_call', 'tool_call_update', 'plan'):
                 if kind in ('tool_call', 'tool_call_update'):
                     self._close_segment_before_tool()
@@ -1235,9 +1311,11 @@ class _Events:
 
         def tick():
             nonlocal cancel_at
+            if self._primary_sealed:
+                return False
             if cancel_at is not None:
                 if time.monotonic() - cancel_at >= 3:
-                    raise InterruptedError('agy did not acknowledge cancellation')
+                    raise PromptInterrupted('agy did not acknowledge cancellation', cancel_acked=False)
                 return False
             if cancelled and cancelled():
                 self.client.send({'method': 'session/cancel', 'params': {'sessionId': self.sid}})
@@ -1247,6 +1325,7 @@ class _Events:
 
         if cancelled and cancelled():
             return 'cancelled'
+        self._primary_sealed = False
         self.in_prompt = True
         # A card open on the human blocks the loop, so the permission branch calls this itself.
         self.stop = tick
@@ -1471,7 +1550,8 @@ class _PooledSession:
 
     def __init__(self, *, sid, client, exe, cwd, full_access, managed_home, mcp_signature,
                  hello, append_meta, elicitation_advertised, events, idle_deadline,
-                 pool_scope='', on_evict=None, applied_model=None, applied_thought=None):
+                 pool_scope='', on_evict=None, applied_model=None, applied_thought=None,
+                 sandbox=True, cloud_code_url='', proxy_sig=(), generation=0):
         self.sid = sid
         self.client = client
         self.exe = exe
@@ -1493,6 +1573,10 @@ class _PooledSession:
         self.on_evict = on_evict
         self.applied_model = applied_model
         self.applied_thought = applied_thought
+        self.sandbox = bool(sandbox)
+        self.cloud_code_url = str(cloud_code_url or '')
+        self.proxy_sig = tuple(proxy_sig or ())
+        self.generation = int(generation)
 
     def restore_onto(self, events):
         events.sid = self.sid
@@ -1531,8 +1615,29 @@ class _SessionPool:
     def __init__(self):
         self._lock = threading.Lock()
         self._idle: dict[str, _PooledSession] = {}
+        self._checked_out: set[str] = set()
+        self._doomed_sids: set[str] = set()
+        self._generation: int = 0
         self._reaper: threading.Thread | None = None
         self._wake = threading.Event()
+
+    def generation(self):
+        with self._lock:
+            return self._generation
+
+    def mark_checked_out(self, sid):
+        if not sid:
+            return
+        with self._lock:
+            self._checked_out.add(str(sid))
+
+    def release_checked_out(self, sid):
+        if not sid:
+            return
+        key = str(sid)
+        with self._lock:
+            self._checked_out.discard(key)
+            self._doomed_sids.discard(key)
 
     def _collect_expired_locked(self, now):
         doomed = []
@@ -1553,50 +1658,74 @@ class _SessionPool:
 
     def _reap_loop(self):
         while True:
+            now = time.monotonic()
             with self._lock:
                 if not self._idle:
                     self._reaper = None
-                    return
-                now = time.monotonic()
+                    break
                 doomed = self._collect_expired_locked(now)
                 if not self._idle and not doomed:
                     self._reaper = None
-                    return
+                    break
                 next_due = min((e.idle_deadline for e in self._idle.values()), default=now + _REAPER_POLL_S)
                 wait_s = max(0.2, min(_REAPER_POLL_S, next_due - now))
             for entry in doomed:
                 entry.close(close_bridges=True)
+            _PREWARM.reap_expired(now)
             with self._lock:
                 if not self._idle:
                     self._reaper = None
                     return
             self._wake.wait(wait_s)
             self._wake.clear()
+        _PREWARM.reap_expired(time.monotonic())
 
     def checkout(self, sid, *, exe, cwd, full_access, managed_home, mcp_signature,
-                 elicitation_advertised, pool_scope=''):
+                 elicitation_advertised, pool_scope='', sandbox=True, cloud_code_url='', proxy_sig=()):
         if not sid:
             return None
         now = time.monotonic()
         with self._lock:
             doomed = self._collect_expired_locked(now)
             entry = self._idle.pop(sid, None)
+            matches = (
+                entry is not None
+                and entry.exe == exe
+                and entry.cwd == cwd
+                and entry.full_access == full_access
+                and entry.managed_home == managed_home
+                and entry.mcp_signature == mcp_signature
+                and entry.elicitation_advertised == elicitation_advertised
+                and entry.sandbox == bool(sandbox)
+                and entry.cloud_code_url == str(cloud_code_url or '')
+                and entry.proxy_sig == tuple(proxy_sig or ())
+            )
+            if matches:
+                self._checked_out.add(sid)
+                self._doomed_sids.discard(sid)
         _close_entries_async(doomed, keep_scope=pool_scope)
         if entry is None:
             return None
-        if (entry.exe != exe or entry.cwd != cwd or entry.full_access != full_access
-                or entry.managed_home != managed_home or entry.mcp_signature != mcp_signature
-                or entry.elicitation_advertised != elicitation_advertised):
+        if not matches:
             _close_entries_async([entry], keep_scope=pool_scope)
             return None
         return entry
 
     def checkin(self, entry):
-        if not entry.client.alive():
+        with self._lock:
+            self._checked_out.discard(entry.sid)
+            doomed_sid = entry.sid in self._doomed_sids
+            self._doomed_sids.discard(entry.sid)
+            wrong_gen = entry.generation != self._generation
+        if doomed_sid or wrong_gen or not entry.client.alive():
             _close_entries_async([entry])
             return False
         evicted = []
         with self._lock:
+            if entry.sid in self._doomed_sids or entry.generation != self._generation:
+                self._doomed_sids.discard(entry.sid)
+                _close_entries_async([entry])
+                return False
             evicted.extend(self._collect_expired_locked(time.monotonic()))
             old = self._idle.pop(entry.sid, None)
             if old is not None and old is not entry:
@@ -1615,15 +1744,20 @@ class _SessionPool:
             return False
         with self._lock:
             entry = self._idle.pop(sid, None)
+            in_flight = sid in self._checked_out
+            if in_flight:
+                self._doomed_sids.add(sid)
             if not self._idle:
                 self._wake.set()
         if entry is None:
-            return False
+            return in_flight
         entry.close(close_bridges=close_bridges)
         return True
 
     def evict_all(self):
         with self._lock:
+            self._generation += 1
+            self._doomed_sids.update(self._checked_out)
             entries = list(self._idle.values())
             self._idle.clear()
             self._wake.set()
@@ -1672,7 +1806,7 @@ class _PrewarmSlot:
 
     def __init__(self):
         self._lock = threading.Lock()
-        self._slot = None  # (client, hello, full_access, http_mcp, want_elicitation, expires_at)
+        self._slot = None  # (client, hello, full_access, http_mcp, want_elicitation, sandbox, cc_url, proxy_sig, expires_at)
         self._warming = False
 
     def close(self):
@@ -1685,24 +1819,49 @@ class _PrewarmSlot:
             except Exception:
                 pass
 
-    def take(self, *, cwd, full_access, http_mcp, want_elicitation):
+    def reap_expired(self, now=None):
+        ts = time.monotonic() if now is None else now
+        stale = None
+        with self._lock:
+            slot = self._slot
+            if slot is not None:
+                client, exp = slot[0], slot[-1]
+                if not client.alive() or ts >= exp:
+                    self._slot = None
+                    stale = client
+        if stale is not None:
+            try:
+                stale.close()
+            except Exception:
+                pass
+            return True
+        return False
+
+    def take(self, *, cwd, full_access, http_mcp, want_elicitation, sandbox=False,
+             cloud_code_url='', proxy_sig=None):
         now = time.monotonic()
         stale = None
+        req_proxy = _proxy_signature() if proxy_sig is None else tuple(proxy_sig)
+        req_cc = str(cloud_code_url or '')
         with self._lock:
             slot = self._slot
             if slot is None:
                 return None, None
-            client, hello, s_fa, s_http, s_elic, exp = slot
+            client, hello, s_fa, s_http, s_elic, s_sbx, s_cc, s_proxy, exp = slot
             if not client.alive() or now >= exp:
                 self._slot = None
                 stale = client
             elif (s_fa == bool(full_access) and s_http == bool(http_mcp)
-                  and s_elic == bool(want_elicitation)):
+                  and s_elic == bool(want_elicitation)
+                  and s_sbx == bool(sandbox)
+                  and s_cc == req_cc
+                  and s_proxy == req_proxy):
                 self._slot = None
-                client.cwd = cwd
+                client.cwd = os.path.realpath(cwd)
                 return client, hello
             else:
-                return None, None
+                self._slot = None
+                stale = client
         if stale is not None:
             threading.Thread(target=stale.close, daemon=True).start()
         return None, None
@@ -1713,7 +1872,7 @@ class _PrewarmSlot:
         with self._lock:
             if self._warming:
                 return
-            if self._slot is not None and self._slot[0].alive() and time.monotonic() < self._slot[5]:
+            if self._slot is not None and self._slot[0].alive() and time.monotonic() < self._slot[-1]:
                 return
             self._warming = True
 
@@ -1723,9 +1882,12 @@ class _PrewarmSlot:
                     time.sleep(delay_s)
                 if not _prewarm_enabled():
                     return
-                pool_ttl = float(runtime_settings().get('pool_idle_ttl_seconds') or 0.0)
+                rt = runtime_settings()
+                pool_ttl = float(rt.get('pool_idle_ttl_seconds') or 0.0)
                 if pool_ttl <= 0:
                     return
+                cc_url = _reachable_cloud_code_url(rt.get('cloud_code_url')) or ''
+                proxy_sig = _proxy_signature()
                 home_cwd = os.path.expanduser('~')
                 client = Connection(home_cwd, full_access=full_access, managed_home=None,
                                     http_mcp=http_mcp, sandbox=False)
@@ -1741,7 +1903,10 @@ class _PrewarmSlot:
                 with self._lock:
                     if self._slot is not None:
                         old = self._slot[0]
-                    self._slot = (client, hello, bool(full_access), bool(http_mcp), bool(want_elicitation), exp)
+                    self._slot = (
+                        client, hello, bool(full_access), bool(http_mcp), bool(want_elicitation),
+                        False, cc_url, proxy_sig, exp,
+                    )
                 if old is not None:
                     try:
                         old.close()
@@ -1913,6 +2078,10 @@ def _chat_turn_impl(*, text, cwd, session_id=None, on_text=None, on_permission=N
     mcp_sig = _mcp_signature(mcp_servers)
     elicitation_adv = on_elicitation is not None
     scope_id = str(pool_scope or '')
+    sandbox_flag = bool(cfg['sandbox'])
+    cc_url = _reachable_cloud_code_url(cfg.get('cloud_code_url')) or ''
+    proxy_sig = _proxy_signature()
+    turn_generation = _POOL.generation()
 
     entry = _POOL.checkout(
         session_id,
@@ -1923,6 +2092,9 @@ def _chat_turn_impl(*, text, cwd, session_id=None, on_text=None, on_permission=N
         mcp_signature=mcp_sig,
         elicitation_advertised=elicitation_adv,
         pool_scope=scope_id,
+        sandbox=sandbox_flag,
+        cloud_code_url=cc_url,
+        proxy_sig=proxy_sig,
     ) if session_id else None
 
     if entry is not None:
@@ -1932,6 +2104,7 @@ def _chat_turn_impl(*, text, cwd, session_id=None, on_text=None, on_permission=N
         _LAST_TURN_DIAG.events = events
         entry.restore_onto(events)
         if not entry.client.drain_idle(events.handle):
+            _POOL.release_checked_out(entry.sid)
             _close_entries_async([entry], keep_scope=scope_id)
             entry = None
         else:
@@ -1943,6 +2116,7 @@ def _chat_turn_impl(*, text, cwd, session_id=None, on_text=None, on_permission=N
                 _POOL.checkin(entry)
                 raise
             if prepared_warm.get('append_meta') != entry.append_meta or repeat_rules:
+                _POOL.release_checked_out(entry.sid)
                 _close_entries_async([entry], keep_scope=scope_id)
                 prepared.clear()
                 entry = None
@@ -1968,6 +2142,7 @@ def _chat_turn_impl(*, text, cwd, session_id=None, on_text=None, on_permission=N
                                  take_steer=take_steer, on_steer_failure=on_steer_failure, mark_sent=mark_sent)
             result, official_error = finish_turn(entry.sid, current, stop, events, pooled=True, before_step=before_step)
         except BaseException:
+            _POOL.release_checked_out(entry.sid)
             _close_entries_async([entry])
             raise
         if official_error is None and entry.client.alive():
@@ -1976,6 +2151,7 @@ def _chat_turn_impl(*, text, cwd, session_id=None, on_text=None, on_permission=N
             if not _POOL.checkin(entry):
                 result['pooled'] = False
         else:
+            _POOL.release_checked_out(entry.sid)
             _close_entries_async([entry])
             result['pooled'] = False
         return result
@@ -1987,6 +2163,9 @@ def _chat_turn_impl(*, text, cwd, session_id=None, on_text=None, on_permission=N
             full_access=full_access is True,
             http_mcp=_needs_http(mcp_servers),
             want_elicitation=on_elicitation is not None,
+            sandbox=sandbox_flag,
+            cloud_code_url=cc_url,
+            proxy_sig=proxy_sig,
         )
     if prewarm_client is not None:
         client = prewarm_client
@@ -2001,12 +2180,22 @@ def _chat_turn_impl(*, text, cwd, session_id=None, on_text=None, on_permission=N
         client = Connection(cwd, full_access=full_access, managed_home=managed_home,
                             **({'http_mcp': True} if _needs_http(mcp_servers) else {}))
         client.__enter__()
+
+    tracked_sid = None
+
+    def _on_session_tracked(bound_sid):
+        nonlocal tracked_sid
+        tracked_sid = str(bound_sid)
+        _POOL.mark_checked_out(tracked_sid)
+        if on_session:
+            on_session(bound_sid)
+
     try:
         events = _Events(client, on_usage, on_text, on_permission, on_activity, on_thought=on_thought,
                          on_elicitation=on_elicitation, on_unsupported_elicitation=on_unsupported_elicitation,
                          on_segment_end=on_segment_end)
         _LAST_TURN_DIAG.events = events
-        sid, _, opened = _open(client, events, session_id, on_session, mcp_servers=mcp_servers,
+        sid, _, opened = _open(client, events, session_id, _on_session_tracked, mcp_servers=mcp_servers,
                                prepare=prepare, cancelled=cancelled, preinitialized_hello=prewarm_hello)
         hello = (opened or {}).get('hello')
         current = _select_turn_model(client, events, sid, model, thought_level)
@@ -2017,6 +2206,7 @@ def _chat_turn_impl(*, text, cwd, session_id=None, on_text=None, on_permission=N
         keep_warm = _is_poolable_peer(hello, pool_flag) and client.alive()
         result, official_error = finish_turn(sid, current, stop, events, pooled=keep_warm, before_step=before_step)
     except BaseException:
+        _POOL.release_checked_out(tracked_sid or session_id)
         client.close()
         raise
     if keep_warm and official_error is None and client.alive():
@@ -2037,10 +2227,15 @@ def _chat_turn_impl(*, text, cwd, session_id=None, on_text=None, on_permission=N
             on_evict=on_pool_evict,
             applied_model=current,
             applied_thought=thought_level,
+            sandbox=sandbox_flag,
+            cloud_code_url=cc_url,
+            proxy_sig=proxy_sig,
+            generation=turn_generation,
         )
         if not _POOL.checkin(warm):
             result['pooled'] = False
     else:
+        _POOL.release_checked_out(tracked_sid or sid)
         client.close()
         result['pooled'] = False
     return result

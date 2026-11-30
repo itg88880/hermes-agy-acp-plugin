@@ -91,6 +91,11 @@ def compact(agent: Any, hermes_session_id: str, request: Any = None) -> dict[str
     chat's stored handle there is nothing to compact, and that is reported, not papered over.
     """
     hermes_session_id = str(hermes_session_id or "")
+    if bool(getattr(request, "preview", False)):
+        return {
+            "status": "preview",
+            "text": "Preview — no changes made. Native Antigravity /compact was not run.",
+        }
     if _cancelled(agent)():
         return {"status": "cancelled", "text": "Compress was cancelled."}  # stopped before it began
     state = _adapter()._read_state(agent, hermes_session_id)

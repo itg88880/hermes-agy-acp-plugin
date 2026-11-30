@@ -13,6 +13,7 @@ import logging
 import os
 import signal
 import subprocess
+import sys
 import threading
 import time
 from datetime import UTC, datetime
@@ -29,13 +30,32 @@ QUOTA_FAILURE_TTL_S = 60.0
 PROBE_TIMEOUT_S = 8.5
 
 _lock = threading.Lock()
-_cache: dict[tuple[str, str, str], tuple[float, Any]] = {}
+_cache: dict[tuple[str, ...], tuple[float, Any]] = {}
+_inflight: dict[tuple[str, str], threading.Event] = {}
+_generation = 0
+
+
+def _drop_host_legacy_slot() -> None:
+    """Clear the host's identity-less 900s slot so an account switch never mislabels."""
+    mod = sys.modules.get("agent.account_usage_cache")
+    if mod is None:
+        return
+    try:
+        with mod._lock:
+            for slug in ("agy-acp", "antigravity-native"):
+                mod._snapshots.pop(mod._key(slug, None, None), None)
+                mod._last_try.pop(mod._key(slug, None, None), None)
+    except Exception:
+        pass
 
 
 def invalidate() -> None:
     """Clear the cached quota snapshots across all routes."""
+    global _generation
     with _lock:
+        _generation += 1
         _cache.clear()
+    _drop_host_legacy_slot()
 
 
 def _probe_system_groups(binary: str, timeout: float = PROBE_TIMEOUT_S) -> list[dict[str, Any]]:
@@ -136,40 +156,62 @@ def _groups_to_snapshot(groups: list[dict[str, Any]], *, identity: str):
 
 def fetch_account_usage():
     """Return a cached or freshly probed ``AccountUsageSnapshot`` for the active default route."""
-    from . import account_runtime, catalog
+    from . import account_runtime, account_store, catalog
 
     binary = catalog._resolve_binary()
     if not binary:
         return None
     try:
+        store = account_store.get_store()
+        active_id, revision = store.active()
+        profile = str(store.profile)
+    except Exception:
+        active_id, revision, profile = None, 0, ""
+    try:
         account, home = account_runtime.route_for_turn({})
     except Exception:
         return None
-    account_id = account or "system"
-    key = (binary, account_id, str(home) if home is not None else "system")
-    now = time.monotonic()
+    account_id = account or active_id or "system"
+    key = (profile, binary, account_id, str(home) if home is not None else "system", str(revision))
+    inflight_key = (profile, account_id)
 
-    with _lock:
-        cached = _cache.get(key)
-        if cached is not None:
-            at, snap = cached
-            ttl = QUOTA_CACHE_TTL_S if snap is not None else QUOTA_FAILURE_TTL_S
-            if now - at < ttl:
-                return snap
+    while True:
+        now = time.monotonic()
+        with _lock:
+            cached = _cache.get(key)
+            if cached is not None:
+                at, snap = cached
+                ttl = QUOTA_CACHE_TTL_S if snap is not None else QUOTA_FAILURE_TTL_S
+                if now - at < ttl:
+                    return snap
+            wait_ev = _inflight.get(inflight_key)
+            if wait_ev is None:
+                my_ev = threading.Event()
+                _inflight[inflight_key] = my_ev
+                my_gen = _generation
+                break
+        wait_ev.wait(timeout=PROBE_TIMEOUT_S + 2.0)
 
     try:
-        if home is not None:
-            groups = _probe_managed_groups(Path(home))
-        else:
-            groups = _probe_system_groups(binary)
-        snapshot = _groups_to_snapshot(groups, identity=account_id)
-    except Exception as exc:
-        logger.debug("AGY quota probe failed (%s): %s", account_id, exc)
-        snapshot = None
+        try:
+            if home is not None:
+                groups = _probe_managed_groups(Path(home))
+            else:
+                groups = _probe_system_groups(binary)
+            snapshot = _groups_to_snapshot(groups, identity=account_id)
+        except Exception as exc:
+            logger.debug("AGY quota probe failed (%s): %s", account_id, exc)
+            snapshot = None
 
-    with _lock:
-        _cache[key] = (time.monotonic(), snapshot)
-    return snapshot
+        with _lock:
+            if _generation == my_gen:
+                _cache[key] = (time.monotonic(), snapshot)
+        return snapshot
+    finally:
+        with _lock:
+            if _inflight.get(inflight_key) is my_ev:
+                _inflight.pop(inflight_key, None)
+        my_ev.set()
 
 
 def _compact_reset_countdown(reset_at: Optional[datetime], now: Optional[datetime] = None) -> str:
@@ -215,6 +257,19 @@ def format_picker_usage_note(
     if "本聊天绑定账号" in base:
         if not ident or ident == "system" or ident[:8] not in base:
             return base
+    elif ident:
+        try:
+            from . import account_store
+
+            store = account_store.get_store()
+            if store.exists:
+                active_acct = store.active()[0] or "system"
+                if ident != active_acct:
+                    return base or None
+            elif store.managed_only:
+                return base or None
+        except Exception:
+            pass
 
     windows = list(getattr(snapshot, "windows", ()) or ())
     if not windows:
