@@ -694,6 +694,8 @@ function Chip({ctx, connection, profile, sessionId, runtimeId}) {
   const rawHeat = bound ? binding.data?.cache_heat : null
   const heatFetchedAtMs = binding.dataUpdatedAt || rawHeat?.fetched_at_ms || null
   const hasHeat = Number.isFinite(Number(rawHeat?.last_step_ts_ms)) && Number(rawHeat?.last_step_ts_ms) > 0
+  const auditHealth = bound ? binding.data?.audit_health : null
+  const showAuditWarn = Boolean(auditHealth?.overheated && Number(auditHealth?.severe_calls) >= 3)
   const boundDisp = boundRow?.email || boundLabel
   const defaultDisp = query.data?.account?.email || query.data?.label || (query.data?.managed_only ? '未选默认账号' : '读取中')
   const showSeparateDefault = !!sessionId && ((bound && !sameAsActive) || !bound)
@@ -761,8 +763,19 @@ function Chip({ctx, connection, profile, sessionId, runtimeId}) {
             jsx('span', {style: tipMuted, children: '账号额度'}, 'gk'),
             jsx('span', {style: tipVal, children: quotaTail}, 'gv')
           ]}, 'g-bound-empty')] : [])),
-      (hasHeat || (tipUsage?.all && (tipUsage.all.requests > 0 || tipUsage.all.total_tokens > 0))) && jsx('div', {style: tipDivider}, 'd2'),
+      (hasHeat || showAuditWarn || (tipUsage?.all && (tipUsage.all.requests > 0 || tipUsage.all.total_tokens > 0))) && jsx('div', {style: tipDivider}, 'd2'),
       hasHeat && jsx(CacheHeatCountdown, {heat: rawHeat, fetchedAtMs: heatFetchedAtMs, mode: 'tip'}, 'r-heat'),
+      showAuditWarn && jsxs('div', {
+        style: {...tipRow, marginTop: '2px'},
+        title: '长对话高频终端/运维命令会触发官方后台安全复审，建议执行 /compress 或切换 Hermes 子代理分流',
+        children: [
+          jsx('span', {style: tipMuted, children: '后台复审'}, 'ak'),
+          jsx('span', {
+            style: {...tipVal, color: '#f59e0b'},
+            children: `已触发 ${auditHealth.severe_calls}次${auditHealth.severe_chars >= 10000 ? ` (~${(auditHealth.severe_chars / 10000).toFixed(0)}万字)` : ''} · 建议 /compress`
+          }, 'av')
+        ]
+      }, 'r-audit'),
       tipUsage?.all && (tipUsage.all.requests > 0 || tipUsage.all.total_tokens > 0) && (() => {
         const a = tipUsage.all
         const t = tipUsage.today

@@ -23,6 +23,8 @@ from collections.abc import Mapping
 from contextlib import ExitStack, contextmanager, suppress
 from contextvars import copy_context
 from dataclasses import dataclass
+import hashlib
+import json
 import logging
 import os
 import re
@@ -51,6 +53,12 @@ else:
     _LIFECYCLE_IMPORT_ERROR = None
 
 from hermes_constants import get_hermes_home
+
+try:
+    from ..features.activity import redact_secrets
+except Exception:
+    def redact_secrets(text: str) -> str:
+        return str(text or "")
 
 _MAX_CHILDREN = 6
 _MAX_GOAL = 12_000
@@ -437,7 +445,9 @@ class _Scope:
         clean_ctx = context.strip() if isinstance(context, str) and context.strip() else None
         return key, goal, clean_ctx, target_name
 
-    def _approve_delegation(self, tool_name: str, target_name: str) -> tuple[bool, str]:
+    def _approve_delegation(
+        self, tool_name: str, target_name: str, *, goal: str = "", context: str | None = None
+    ) -> tuple[bool, str]:
         if _is_full_access(self.agent):
             return True, ""
         try:
@@ -447,8 +457,29 @@ class _Scope:
             return False, "BLOCKED: host approval gate is unavailable."
         if str(_get_approval_mode() or "manual").strip().lower() == "off":
             return True, ""
-        rule = f"agy-delegation/{tool_name}/{target_name}"
+
+        def _preview(text: str, limit: int) -> str:
+            cleaned = " ".join(redact_secrets(text).split())
+            if len(cleaned) > limit:
+                return cleaned[: max(limit - 1, 0)].rstrip() + "…"
+            return cleaned
+
+        resolved_toolsets = self._resolve_toolsets()
+        toolsets_norm = sorted(resolved_toolsets) if resolved_toolsets is not None else None
+        digest_payload = json.dumps(
+            [tool_name, target_name, self.mode, toolsets_norm, goal.strip(), (context or "").strip()],
+            separators=(",", ":"),
+            ensure_ascii=True,
+        )
+        digest = hashlib.sha256(digest_payload.encode("utf-8")).hexdigest()[:16]
+        rule = f"agy-delegation/{tool_name}/{target_name}/{digest}"
+        goal_preview = _preview(goal, 160)
+        ctx_preview = _preview(context or "", 80) if context else ""
         reason = f"AGY asks Hermes to run {tool_name} on target '{target_name}' (mode={self.mode})"
+        if goal_preview:
+            reason += f": goal={goal_preview!r}"
+        if ctx_preview:
+            reason += f", context={ctx_preview!r}"
         started = monotonic()
         try:
             decision = request_tool_approval(
@@ -485,7 +516,7 @@ class _Scope:
                     return {"error": "JOB_KEY_CONFLICT"}
                 return prior
 
-        approved, deny_msg = self._approve_delegation(tool_name, target_name)
+        approved, deny_msg = self._approve_delegation(tool_name, target_name, goal=goal, context=_clean_ctx)
         if not approved:
             return {"error": "NOT_APPROVED", "message": deny_msg}
 

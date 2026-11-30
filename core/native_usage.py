@@ -285,16 +285,24 @@ def estimate_text_tokens(text: Any) -> int:
     return cjk + (other + 3) // 4
 
 
+_MAX_TRANSCRIPT_SCAN_LINES = 50_000
+_MAX_TRANSCRIPT_LINE_BYTES = 4 * 1024 * 1024
+
+
 def _read_transcript_steps(path: Path) -> list[dict[str, Any]]:
     steps: list[dict[str, Any]] = []
     try:
-        with path.open("r", encoding="utf-8", errors="replace") as fh:
-            for line in fh:
-                line = line.strip()
+        with path.open("rb") as fh:
+            for idx, raw_line in enumerate(fh):
+                if idx >= _MAX_TRANSCRIPT_SCAN_LINES:
+                    break
+                if len(raw_line) > _MAX_TRANSCRIPT_LINE_BYTES:
+                    continue
+                line = raw_line.strip()
                 if not line:
                     continue
                 try:
-                    obj = json.loads(line)
+                    obj = json.loads(line.decode("utf-8", errors="replace"))
                 except Exception:
                     continue
                 if isinstance(obj, dict):
@@ -302,6 +310,138 @@ def _read_transcript_steps(path: Path) -> list[dict[str, Any]]:
     except Exception:
         return []
     return steps
+
+
+def _compact_planner_row(obj: dict[str, Any]) -> dict[str, Any]:
+    """Keep only the minimal numeric/settlement fields needed for turn usage accounting."""
+    tool_calls = obj.get("tool_calls")
+    content = obj.get("content")
+    return {
+        "type": "PLANNER_RESPONSE",
+        "step_index": obj.get("step_index"),
+        "input_tokens": obj.get("input_tokens"),
+        "cache_read_tokens": obj.get("cache_read_tokens"),
+        "output_tokens": obj.get("output_tokens"),
+        "reasoning_tokens": obj.get("reasoning_tokens"),
+        "tool_calls": [None] * len(tool_calls) if isinstance(tool_calls, list) else None,
+        "content": "1" if isinstance(content, str) and bool(content.strip()) else "",
+    }
+
+
+def _scan_transcript_incremental(
+    path: Path,
+    *,
+    after_step: int,
+    state: dict[str, Any],
+) -> tuple[list[dict[str, Any]], Optional[str]]:
+    """Incrementally scan only newly appended bytes of ``transcript.jsonl`` after *after_step*."""
+    try:
+        st = path.stat()
+    except OSError:
+        return state["planner_rows"], state["last_trailing_type"]
+
+    size = st.st_size
+    offset = state["offset"]
+    if size == offset and st.st_mtime_ns == state["mtime_ns"]:
+        return state["planner_rows"], state["last_trailing_type"]
+
+    if size < offset:
+        # File truncated/rotated: reset incremental cursor.
+        offset = 0
+        state["planner_rows"] = []
+        state["last_trailing_type"] = None
+        state["seen_steps"] = set()
+
+    try:
+        with path.open("rb") as fh:
+            if offset == 0 and after_step >= 0 and size > 262_144:
+                # Start from an expanding tail window so large historic transcripts are not reparsed.
+                window = 262_144
+                seek_pos = 0
+                while True:
+                    if size <= window:
+                        seek_pos = 0
+                        break
+                    fh.seek(size - window)
+                    fh.readline()  # align to next full line
+                    candidate_pos = fh.tell()
+                    found_boundary = False
+                    for probe_idx in range(256):
+                        raw = fh.readline(_MAX_TRANSCRIPT_LINE_BYTES + 1)
+                        if not raw:
+                            break
+                        if len(raw) > _MAX_TRANSCRIPT_LINE_BYTES:
+                            continue
+                        if b'"step_index"' not in raw:
+                            continue
+                        try:
+                            probe = json.loads(raw.decode("utf-8", errors="replace"))
+                        except Exception:
+                            continue
+                        if isinstance(probe, dict):
+                            pidx = probe.get("step_index")
+                            if isinstance(pidx, int) and not isinstance(pidx, bool) and pidx <= after_step:
+                                found_boundary = True
+                            break
+                    if found_boundary:
+                        seek_pos = candidate_pos
+                        break
+                    window *= 4
+                fh.seek(seek_pos)
+            else:
+                fh.seek(offset)
+
+            lines_read = 0
+            while lines_read < _MAX_TRANSCRIPT_SCAN_LINES:
+                line_start = fh.tell()
+                raw_line = fh.readline(_MAX_TRANSCRIPT_LINE_BYTES + 1)
+                if not raw_line:
+                    break
+                if len(raw_line) > _MAX_TRANSCRIPT_LINE_BYTES:
+                    # Drain rest of oversized line to stay aligned on newline boundary.
+                    if not raw_line.endswith(b"\n"):
+                        while True:
+                            chunk = fh.readline(65536)
+                            if not chunk or chunk.endswith(b"\n"):
+                                break
+                    lines_read += 1
+                    continue
+                if not raw_line.endswith(b"\n"):
+                    # Wait for writer to finish flushing the trailing line unless it's valid JSON at EOF.
+                    stripped_eof = raw_line.strip()
+                    if not stripped_eof:
+                        break
+                    try:
+                        obj = json.loads(stripped_eof.decode("utf-8", errors="replace"))
+                    except Exception:
+                        fh.seek(line_start)
+                        break
+                else:
+                    stripped = raw_line.strip()
+                    if not stripped:
+                        lines_read += 1
+                        continue
+                    try:
+                        obj = json.loads(stripped.decode("utf-8", errors="replace"))
+                    except Exception:
+                        lines_read += 1
+                        continue
+                lines_read += 1
+                if not isinstance(obj, dict):
+                    continue
+                idx = obj.get("step_index")
+                if not (isinstance(idx, int) and not isinstance(idx, bool) and idx > after_step):
+                    continue
+                rec_type = obj.get("type")
+                state["last_trailing_type"] = rec_type
+                if rec_type == "PLANNER_RESPONSE" and idx not in state["seen_steps"]:
+                    state["seen_steps"].add(idx)
+                    state["planner_rows"].append(_compact_planner_row(obj))
+            state["offset"] = fh.tell()
+            state["mtime_ns"] = st.st_mtime_ns
+    except OSError:
+        pass
+    return state["planner_rows"], state["last_trailing_type"]
 
 
 def _transcript_turn_settled(
@@ -312,6 +452,7 @@ def _transcript_turn_settled(
     thought_chars: int,
     text_chars: int,
     tool_calls: int,
+    last_trailing_type: Optional[str] = None,
 ) -> bool:
     """True when ``transcript.jsonl`` appears caught up with this turn's streamed events."""
     if not (thought_chars or text_chars or tool_calls):
@@ -328,8 +469,10 @@ def _transcript_turn_settled(
             return False
     if text_chars > 0:
         has_content = any(isinstance(row.get("content"), str) and bool(row["content"].strip()) for row in planner_rows)
-        trailing = [row for row in steps if isinstance(row.get("step_index"), int) and row["step_index"] > after_step]
-        if not has_content or (trailing and trailing[-1].get("type") != "PLANNER_RESPONSE"):
+        if last_trailing_type is None and steps:
+            trailing = [row for row in steps if isinstance(row.get("step_index"), int) and row["step_index"] > after_step]
+            last_trailing_type = trailing[-1].get("type") if trailing else None
+        if not has_content or (last_trailing_type is not None and last_trailing_type != "PLANNER_RESPONSE"):
             return False
     return True
 
@@ -353,22 +496,26 @@ def collect_turn_usage(
     path = transcript_path(agy_session_id, managed_home)
     planner_rows: list[dict[str, Any]] = []
     if path is not None:
+        scan_state: dict[str, Any] = {
+            "offset": 0,
+            "mtime_ns": -1,
+            "planner_rows": [],
+            "last_trailing_type": None,
+            "seen_steps": set(),
+        }
         settle_deadline = time.monotonic() + 0.30
         while True:
-            steps = _read_transcript_steps(path)
-            planner_rows = [
-                row for row in steps
-                if row.get("type") == "PLANNER_RESPONSE"
-                and isinstance(row.get("step_index"), int)
-                and row["step_index"] > after_step
-            ]
+            planner_rows, last_trailing_type = _scan_transcript_incremental(
+                path, after_step=after_step, state=scan_state
+            )
             if _transcript_turn_settled(
-                steps,
+                [],
                 planner_rows,
                 after_step=after_step,
                 thought_chars=thought_chars,
                 text_chars=text_chars,
                 tool_calls=tool_calls,
+                last_trailing_type=last_trailing_type,
             ) or time.monotonic() >= settle_deadline:
                 break
             time.sleep(0.025)

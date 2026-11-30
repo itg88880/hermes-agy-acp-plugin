@@ -714,13 +714,39 @@ def load_fx_rate(profile_dir: str | Path, *, allow_bg_refresh: bool = True) -> d
 
 # --- per-account usage aggregation from state.db + transcript.jsonl ----------
 
+def _safe_agy_root(base: Path, *, strict_managed: bool) -> Optional[Path]:
+    """Return resolved ``base/.gemini/antigravity-cli`` if non-symlinked and contained."""
+    try:
+        dot_gemini = base / ".gemini"
+        if strict_managed and dot_gemini.is_symlink():
+            return None
+        agy_root = dot_gemini / "antigravity-cli"
+        if agy_root.is_symlink() or not agy_root.is_dir():
+            return None
+        base_resolved = base.resolve()
+        agy_resolved = agy_root.resolve()
+        if strict_managed:
+            agy_resolved.relative_to(base_resolved)
+        return agy_resolved
+    except Exception:
+        return None
+
+
 def _transcript_path_ro(agy_sid: str, managed_home: Optional[Path] = None) -> Optional[Path]:
     sid = str(agy_sid or "").strip()
     if not _UUID_RE.fullmatch(sid):
         return None
     try:
-        base = managed_home if managed_home is not None else Path.home()
-        root = (base / ".gemini" / "antigravity-cli" / "brain").resolve()
+        strict = managed_home is not None
+        base = Path(managed_home) if managed_home is not None else Path.home()
+        agy_root = _safe_agy_root(base, strict_managed=strict)
+        if agy_root is None:
+            return None
+        brain_dir = agy_root / "brain"
+        if brain_dir.is_symlink() or not brain_dir.is_dir():
+            return None
+        root = brain_dir.resolve()
+        root.relative_to(agy_root)
         candidate = (root / sid / ".system_generated" / "logs" / "transcript.jsonl").resolve()
         candidate.relative_to(root)
         return candidate if candidate.is_file() else None
@@ -778,8 +804,7 @@ def _read_transcript_data(path: Path) -> tuple[list[dict[str, Any]], list[str]]:
                     content = obj.get("content")
                     if isinstance(content, str) and (
                         "Created the following subagent" in content
-                        or "logAbsoluteUri" in content
-                        or ("subagent" in content.lower() and "conversationId" in content)
+                        or ("logAbsoluteUri" in content and "conversationId" in content)
                     ):
                         for cid in _SUBAGENT_CID_RE.findall(content):
                             cid_low = cid.lower()
@@ -1556,6 +1581,66 @@ def snapshot_sessions_before_delete(
     return saved
 
 
+def _surviving_account_sids(
+    profile_path: Path,
+    acct: str,
+    *,
+    exclude_sid: str,
+    managed_home: Optional[Path],
+) -> set[str]:
+    """Return lowercase AGY session UUIDs (and their descendants) referenced by surviving Hermes sessions."""
+    db_path = profile_path / "state.db"
+    if not db_path.is_file():
+        return set()
+    protected: set[str] = set()
+    surviving_roots: list[str] = []
+    seen_roots: set[str] = {exclude_sid.lower()}
+    try:
+        conn = sqlite3.connect(f"{db_path.as_uri()}?mode=ro", uri=True, timeout=2.0)
+        try:
+            rows = conn.execute(
+                "SELECT model_config FROM sessions WHERE model_config LIKE '%agy_acp_session%'"
+            ).fetchall()
+        finally:
+            conn.close()
+    except (sqlite3.Error, OSError):
+        return protected
+
+    for (raw_cfg,) in rows:
+        if not raw_cfg:
+            continue
+        try:
+            cfg = json.loads(raw_cfg) if isinstance(raw_cfg, (str, bytes, bytearray)) else raw_cfg
+        except (TypeError, ValueError):
+            continue
+        if not isinstance(cfg, dict):
+            continue
+        state = cfg.get("agy_acp_session")
+        if not isinstance(state, dict) or _state_account(state) != acct:
+            continue
+        surv_sid = str(state.get("session_id") or "").strip()
+        if surv_sid and _UUID_RE.fullmatch(surv_sid):
+            low = surv_sid.lower()
+            if low not in seen_roots:
+                seen_roots.add(low)
+                protected.add(low)
+                surviving_roots.append(surv_sid)
+        for child_ref in (state.get("handoff_child_sids") or ()):
+            c_str = str(child_ref or "").strip()
+            if c_str and _UUID_RE.fullmatch(c_str) and c_str.lower() != exclude_sid.lower():
+                protected.add(c_str.lower())
+
+    for root_sid in surviving_roots:
+        try:
+            _, _, surv_desc = _collect_descendant_transcripts(root_sid, managed_home)
+            for c in surv_desc:
+                if _UUID_RE.fullmatch(c) and c.lower() != exclude_sid.lower():
+                    protected.add(c.lower())
+        except Exception:
+            continue
+    return protected
+
+
 def cleanup_agy_session_files(
     profile_dir: str | Path,
     account_id: str,
@@ -1582,10 +1667,20 @@ def cleanup_agy_session_files(
             return result
         base = managed
 
-    # Discover ACP subagent conversation UUIDs before deleting the parent transcript.
+    # Discover ACP subagent conversation UUIDs before deleting the parent transcript,
+    # excluding any UUID still referenced by a surviving Hermes session or its tree.
     managed_for_scan = None if acct == "system" else base
     _, _, descendant_sids = _collect_descendant_transcripts(sid, managed_for_scan)
-    target_sids = [sid, *[c for c in descendant_sids if _UUID_RE.fullmatch(c)]]
+    protected_sids = _surviving_account_sids(
+        profile_path,
+        acct,
+        exclude_sid=sid,
+        managed_home=managed_for_scan,
+    )
+    target_sids = [
+        sid,
+        *[c for c in descendant_sids if _UUID_RE.fullmatch(c) and c.lower() not in protected_sids],
+    ]
     result["removed_children"] = 0
 
     # Evict any idle pooled ACP process holding open handles to this AGY session DB.
@@ -1596,15 +1691,29 @@ def cleanup_agy_session_files(
     except Exception:
         pass
 
-    agy_root = base / ".gemini" / "antigravity-cli"
-    if agy_root.is_symlink() or not agy_root.is_dir():
+    agy_root_resolved = _safe_agy_root(base, strict_managed=(acct != "system"))
+    if agy_root_resolved is None:
         return result
-    agy_root_resolved = agy_root.resolve()
 
     conv_dir = agy_root_resolved / "conversations"
-    conv_root = conv_dir.resolve() if (not conv_dir.is_symlink() and conv_dir.is_dir()) else None
+    conv_root: Optional[Path] = None
+    if not conv_dir.is_symlink() and conv_dir.is_dir():
+        try:
+            cand_conv = conv_dir.resolve()
+            cand_conv.relative_to(agy_root_resolved)
+            conv_root = cand_conv
+        except Exception:
+            conv_root = None
+
     brain_dir = agy_root_resolved / "brain"
-    brain_root = brain_dir.resolve() if (not brain_dir.is_symlink() and brain_dir.is_dir()) else None
+    brain_root: Optional[Path] = None
+    if not brain_dir.is_symlink() and brain_dir.is_dir():
+        try:
+            cand_brain = brain_dir.resolve()
+            cand_brain.relative_to(agy_root_resolved)
+            brain_root = cand_brain
+        except Exception:
+            brain_root = None
 
     for idx_t, tsid in enumerate(target_sids):
         removed_this_child = False
@@ -2152,6 +2261,145 @@ def session_cache_heat(
         "steps": len(valid),
         "ttl_ms": int(ttl_ms),
         "server_now_ms": int(time.time() * 1000),
+    }
+
+
+_AUDIT_LOG_CACHE_MAX = 64
+_AUDIT_LOG_SCAN_LIMIT = 24
+_AUDIT_LOG_MIN_BYTES = 4096
+_AUDIT_SEVERE_OVERHEAT_CALLS = 3
+_AUDIT_OVERHEAT_MIN_TOKENS = 120_000
+_AUDIT_SEV_LEN_RE = re.compile(r"LLM Monitor severe_internal_risks_agy: Trajectory formatted, length: (\d+)")
+_AUDIT_CONV_UUID_RE = re.compile(
+    r"(?:Created|Resumed|Loaded)\s+conversation\s+([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12})"
+    r"|brain/([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12})"
+)
+_audit_log_cache: dict[str, tuple[int, int, dict[str, Any]]] = {}
+_audit_log_lock = threading.Lock()
+
+
+def _parse_acp_audit_log(path: Path) -> Optional[dict[str, Any]]:
+    try:
+        st = path.stat()
+    except OSError:
+        return None
+    if st.st_size < _AUDIT_LOG_MIN_BYTES:
+        return None
+    key = str(path)
+    with _audit_log_lock:
+        cached = _audit_log_cache.get(key)
+        if cached is not None and cached[0] == st.st_mtime_ns and cached[1] == st.st_size:
+            return cached[2]
+    try:
+        text = path.read_text(encoding="utf-8", errors="ignore")
+    except OSError:
+        return None
+
+    cids: set[str] = set()
+    for m in _AUDIT_CONV_UUID_RE.finditer(text):
+        cid = (m.group(1) or m.group(2) or "").lower()
+        if cid:
+            cids.add(cid)
+
+    lines = text.splitlines()
+    sir_calls = 0
+    severe_calls = 0
+    severe_chars = 0
+    pending_sev_len = 0
+    def _is_locally_bypassed(start_idx: int) -> bool:
+        for look in lines[start_idx + 1 : start_idx + 6]:
+            if "Calling LLM" in look:
+                return False
+            if "ResponseID:" in look:
+                return "ResponseID: local-monitor-bypass" in look
+        return False
+
+    for idx, line in enumerate(lines):
+        if "LLM Monitor severe_internal_risks_agy: Trajectory formatted, length:" in line:
+            ml = _AUDIT_SEV_LEN_RE.search(line)
+            pending_sev_len = int(ml.group(1)) if ml else 0
+            continue
+        if "LLM Monitor sir_flash_lite: Calling LLM" in line:
+            if not _is_locally_bypassed(idx):
+                sir_calls += 1
+        elif "LLM Monitor severe_internal_risks_agy: Calling LLM" in line:
+            if not _is_locally_bypassed(idx):
+                severe_calls += 1
+                severe_chars += pending_sev_len
+            pending_sev_len = 0
+
+    entry = {
+        "cids": frozenset(cids),
+        "sir_calls": sir_calls,
+        "severe_calls": severe_calls,
+        "severe_chars": severe_chars,
+    }
+    with _audit_log_lock:
+        if len(_audit_log_cache) >= _AUDIT_LOG_CACHE_MAX:
+            _audit_log_cache.clear()
+        _audit_log_cache[key] = (st.st_mtime_ns, st.st_size, entry)
+    return entry
+
+
+def session_audit_health(
+    agy_sid: str,
+    managed_home: Optional[Path] = None,
+    *,
+    last_prompt_tokens: Optional[int] = None,
+) -> Optional[dict[str, Any]]:
+    """Summarize upstream background safety re-audits for one AGY ACP session.
+
+    Pure local, mtime-cached read of recent ``acp-*.log`` files (zero network, zero daemon).
+    Ignores locally short-circuited calls and flags ``overheated`` only when real upstream
+    heavy re-audits accumulate on a large context.
+    """
+    sid = str(agy_sid or "").strip().lower()
+    if not sid or not _UUID_RE.fullmatch(sid):
+        return None
+    base = Path(managed_home) if managed_home is not None else Path.home()
+    log_dir = base / ".gemini" / "antigravity-cli" / "log"
+    if not log_dir.is_dir():
+        return None
+    try:
+        candidates = []
+        for entry in log_dir.iterdir():
+            name = entry.name
+            if not (name.startswith("acp-") and name.endswith(".log")):
+                continue
+            try:
+                st = entry.stat()
+            except OSError:
+                continue
+            if st.st_size >= _AUDIT_LOG_MIN_BYTES:
+                candidates.append((st.st_mtime_ns, entry))
+    except OSError:
+        return None
+    if not candidates:
+        return None
+    candidates.sort(key=lambda pair: pair[0], reverse=True)
+
+    sir_calls = 0
+    severe_calls = 0
+    severe_chars = 0
+    matched_logs = 0
+    for _, path in candidates[:_AUDIT_LOG_SCAN_LIMIT]:
+        parsed = _parse_acp_audit_log(path)
+        if not parsed or sid not in parsed["cids"]:
+            continue
+        matched_logs += 1
+        sir_calls += parsed["sir_calls"]
+        severe_calls += parsed["severe_calls"]
+        severe_chars += parsed["severe_chars"]
+
+    if matched_logs == 0 or (sir_calls == 0 and severe_calls == 0):
+        return None
+    large_enough = last_prompt_tokens is None or int(last_prompt_tokens) >= _AUDIT_OVERHEAT_MIN_TOKENS
+    overheated = bool(severe_calls >= _AUDIT_SEVERE_OVERHEAT_CALLS and large_enough)
+    return {
+        "sir_calls": sir_calls,
+        "severe_calls": severe_calls,
+        "severe_chars": severe_chars,
+        "overheated": overheated,
     }
 
 

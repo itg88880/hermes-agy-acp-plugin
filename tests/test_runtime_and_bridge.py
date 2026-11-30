@@ -175,6 +175,39 @@ class TestManagedSandboxAndSelectors(unittest.TestCase):
 
             self.assertEqual(len(seen_argv), 1)
             self.assertIn("--sandbox", seen_argv[0])
+            self.assertIn("--include-default-customizations=false", seen_argv[0])
+
+    def test_unmanaged_home_allows_opt_in_default_customizations(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            seen_argv: list[list[str]] = []
+
+            class _DummyProc:
+                stdin = io.BytesIO()
+                stdout = io.BytesIO()
+                stderr = None
+                pid = 999999
+
+                def poll(self):
+                    return 0
+
+                def wait(self, timeout=None):
+                    return 0
+
+            def fake_popen(argv, **kwargs):
+                seen_argv.append(list(argv))
+                return _DummyProc()
+
+            with patch.object(
+                acp_client,
+                "runtime_settings",
+                return_value={"sandbox": False, "cloud_code_url": "", "include_default_customizations": True},
+            ), patch.object(acp_client.subprocess, "Popen", side_effect=fake_popen):
+                conn = acp_client.Connection(tmp, managed_home=None, sandbox=False)
+                conn.__enter__()
+                conn._closed = True
+
+            self.assertEqual(len(seen_argv), 1)
+            self.assertNotIn("--include-default-customizations=false", seen_argv[0])
 
     def test_receive_and_drain_idle_support_fd_ge_1024(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -1637,6 +1670,139 @@ class TestTurnCoreAuditRegressions(unittest.TestCase):
                 adapter.run_turn(agent, req)
             self.assertEqual(len(entered), 1)
             self.assertEqual(entered[0][1], "hs-h4")
+
+    def test_batch_command_permission_full_scan_and_fail_closed(self):
+        cmds_10 = [{"command": f"echo ok-{i}"} for i in range(9)] + [{"command": "rm -rf /"}]
+        call_10 = {
+            "toolCallId": "tc-batch-10",
+            "kind": "execute",
+            "name": "run_command",
+            "title": "Run batch",
+            "rawInput": {"commands": cmds_10},
+        }
+        extracted, malformed = adapter._extract_exec_commands(call_10)
+        self.assertFalse(malformed)
+        self.assertEqual(len(extracted), 10)
+        self.assertEqual(extracted[9], "rm -rf /")
+
+        seen_cmds: list[str] = []
+
+        def _guard(cmd, *_a, **_k):
+            seen_cmds.append(cmd)
+            if "rm -rf" in cmd:
+                return {"approved": False}
+            return {"approved": True, "remember": True, "scope": "always"}
+
+        opts = [
+            {"kind": "allow_once", "optionId": "allow"},
+            {"kind": "allow_always", "optionId": "always"},
+            {"kind": "reject_once", "optionId": "deny"},
+        ]
+        with patch("tools.approval_context._get_approval_mode", return_value="smart"), \
+             patch("tools.approval.check_all_command_guards", side_effect=_guard), \
+             patch("tools.terminal_tool._get_approval_callback", return_value=None):
+            res = adapter._permission(SimpleNamespace(), {"toolCall": call_10, "options": opts}, frozenset())
+        self.assertEqual(res, "deny")
+        self.assertEqual(len(seen_cmds), 10)
+        self.assertEqual(seen_cmds[9], "rm -rf /")
+
+        # Multi-command batch approval must never upgrade to allow_always (manual or smart)
+        long_cmds = [{"command": f"echo step-{i}-" + ("a" * 50)} for i in range(10)]
+        call_long = {"toolCallId": "tc-batch-ok", "kind": "execute", "name": "run_command", "rawInput": {"commands": long_cmds}}
+        manual_reasons: list[str] = []
+        with patch("tools.approval_context._get_approval_mode", return_value="manual"), \
+             patch("tools.approval.request_tool_approval", side_effect=lambda _t, reason, **k: (manual_reasons.append(reason), {"approved": True, "remember": True, "scope": "always"})[1]), \
+             patch("tools.terminal_tool._get_approval_callback", return_value=None):
+            res_manual = adapter._permission(SimpleNamespace(), {"toolCall": call_long, "options": opts}, frozenset())
+        self.assertEqual(res_manual, "allow")
+        self.assertIn("[10 commands] ", manual_reasons[0])
+        self.assertIn("chars)", manual_reasons[0])
+
+        with patch("tools.approval_context._get_approval_mode", return_value="smart"), \
+             patch("tools.approval.check_all_command_guards", return_value={"approved": True, "remember": True, "scope": "always"}), \
+             patch("tools.terminal_tool._get_approval_callback", return_value=None):
+            res_smart = adapter._permission(SimpleNamespace(), {"toolCall": call_long, "options": opts}, frozenset())
+        self.assertEqual(res_smart, "allow")
+
+        # Malformed batch entries fail closed
+        for bad_raw in ({"commands": "echo hi"}, {"commands": [{"command": "echo ok"}, 123]}, {"commands": [{"command": ""}]}):
+            bad_call = {"toolCallId": "tc-bad", "kind": "execute", "name": "run_command", "rawInput": bad_raw}
+            _, bad_flag = adapter._extract_exec_commands(bad_call)
+            self.assertTrue(bad_flag)
+            self.assertEqual(
+                adapter._permission(SimpleNamespace(), {"toolCall": bad_call, "options": opts}, frozenset()),
+                "deny",
+            )
+
+    def test_native_usage_incremental_settle_and_large_transcript(self):
+        # 1. Incremental read across settle polls must not reparse earlier lines
+        sid = "12345678-aaaa-bbbb-cccc-1234567890ab"
+        with tempfile.TemporaryDirectory() as tmp:
+            log_path = Path(tmp) / ".gemini" / "antigravity-cli" / "brain" / sid / ".system_generated" / "logs" / "transcript.jsonl"
+            log_path.parent.mkdir(parents=True)
+            log_path.write_text(
+                json.dumps({"step_index": 2, "type": "PLANNER_RESPONSE", "input_tokens": 30, "output_tokens": 5, "tool_calls": [{"id": "t1"}]}) + "\n",
+                encoding="utf-8",
+            )
+
+            seen_offsets: list[int] = []
+            orig_scan = native_usage._scan_transcript_incremental
+            orig_compact = native_usage._compact_planner_row
+            compacted_steps: list[int] = []
+
+            def spy_scan(path, *, after_step, state):
+                seen_offsets.append(state["offset"])
+                return orig_scan(path, after_step=after_step, state=state)
+
+            def spy_compact(row):
+                compacted_steps.append(row.get("step_index"))
+                return orig_compact(row)
+
+            def delayed_append():
+                time.sleep(0.06)
+                with log_path.open("a", encoding="utf-8") as fh:
+                    fh.write(json.dumps({"step_index": 3, "type": "PLANNER_RESPONSE", "input_tokens": 45, "output_tokens": 15, "content": "done"}) + "\n")
+
+            t = threading.Thread(target=delayed_append, daemon=True)
+            t.start()
+            with patch.object(native_usage, "_scan_transcript_incremental", side_effect=spy_scan), \
+                 patch.object(native_usage, "_compact_planner_row", side_effect=spy_compact):
+                u = native_usage.collect_turn_usage(sid, after_step=1, text_chars=4, tool_calls=1, managed_home=tmp)
+            t.join(timeout=2)
+            self.assertIsNotNone(u)
+            self.assertEqual(u["api_calls"], 2)
+            self.assertEqual(u["output_tokens"], 20)
+            self.assertGreaterEqual(len(seen_offsets), 2)
+            self.assertEqual(seen_offsets[0], 0)
+            self.assertGreater(seen_offsets[1], 0)
+            self.assertEqual(compacted_steps, [2, 3])
+
+        # 2. Large transcript (>262 KiB) jumps via tail window and skips historic rows
+        sid_big = "87654321-bbbb-cccc-dddd-1234567890ab"
+        with tempfile.TemporaryDirectory() as tmp:
+            log_path = Path(tmp) / ".gemini" / "antigravity-cli" / "brain" / sid_big / ".system_generated" / "logs" / "transcript.jsonl"
+            log_path.parent.mkdir(parents=True)
+            filler = "x" * 600
+            with log_path.open("w", encoding="utf-8") as fh:
+                for step in range(501):
+                    fh.write(json.dumps({"step_index": step, "type": "PLANNER_RESPONSE", "input_tokens": 10, "output_tokens": 5, "content": filler}) + "\n")
+                fh.write(json.dumps({"step_index": 501, "type": "PLANNER_RESPONSE", "input_tokens": 120, "output_tokens": 30, "content": "final"}) + "\n")
+            self.assertGreater(log_path.stat().st_size, 262_144)
+
+            compacted_big: list[int] = []
+            orig_compact = native_usage._compact_planner_row
+
+            def spy_compact_big(row):
+                compacted_big.append(row.get("step_index"))
+                return orig_compact(row)
+
+            with patch.object(native_usage, "_compact_planner_row", side_effect=spy_compact_big):
+                u_big = native_usage.collect_turn_usage(sid_big, after_step=500, text_chars=5, managed_home=tmp)
+            self.assertIsNotNone(u_big)
+            self.assertEqual(u_big["api_calls"], 1)
+            self.assertEqual(u_big["input_tokens"], 120)
+            self.assertEqual(u_big["output_tokens"], 30)
+            self.assertEqual(compacted_big, [501])
 
 
 if __name__ == "__main__":

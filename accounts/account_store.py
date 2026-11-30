@@ -438,9 +438,21 @@ class AccountStore:
     @staticmethod
     def _preserve_session_dirs(old_home: Path, new_home: Path) -> None:
         """Preserve historical conversations/brain from *old_home* into *new_home* before swap."""
-        old_agy = old_home / ".gemini" / "antigravity-cli"
+        old_dot_gemini = old_home / ".gemini"
+        if old_dot_gemini.is_symlink() or not old_dot_gemini.is_dir():
+            return
+        old_agy = old_dot_gemini / "antigravity-cli"
         if old_agy.is_symlink() or not old_agy.is_dir():
             return
+        try:
+            old_agy.resolve().relative_to(old_home.resolve())
+        except Exception:
+            return
+
+        def _skip_symlinks(dirpath: str, names: list[str]) -> set[str]:
+            base_dir = Path(dirpath)
+            return {n for n in names if (base_dir / n).is_symlink()}
+
         new_agy = new_home / ".gemini" / "antigravity-cli"
         for sub in ("conversations", "brain"):
             src_sub = old_agy / sub
@@ -457,7 +469,13 @@ class AccountStore:
                 if target.exists() or target.is_symlink():
                     continue
                 if item.is_dir():
-                    shutil.copytree(item, target, symlinks=False, ignore_dangling_symlinks=True)
+                    shutil.copytree(
+                        item,
+                        target,
+                        symlinks=False,
+                        ignore=_skip_symlinks,
+                        ignore_dangling_symlinks=True,
+                    )
                 elif item.is_file():
                     shutil.copy2(item, target)
 

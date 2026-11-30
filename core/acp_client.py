@@ -287,6 +287,12 @@ def runtime_settings():
     sandbox_cfg = _optional_bool(entry.get('sandbox'))
     sandbox = sandbox_env if sandbox_env is not None else (sandbox_cfg if sandbox_cfg is not None else True)
 
+    cust_env = _optional_bool(os.environ.get('HERMES_AGY_INCLUDE_DEFAULT_CUSTOMIZATIONS'))
+    cust_cfg = _optional_bool(entry.get('include_default_customizations'))
+    include_default_customizations = (
+        cust_env if cust_env is not None else (cust_cfg if cust_cfg is not None else False)
+    )
+
     cc_raw = os.environ.get('HERMES_AGY_CLOUD_CODE_URL') or os.environ.get('CLOUD_CODE_URL') or entry.get('cloud_code_url')
     if not cc_raw and sys.platform == 'darwin':
         try:
@@ -306,6 +312,7 @@ def runtime_settings():
         'session_pool': session_pool,
         'pool_idle_ttl_seconds': pool_idle_ttl,
         'sandbox': sandbox,
+        'include_default_customizations': include_default_customizations,
         'cloud_code_url': cloud_code_url,
     }
 
@@ -451,11 +458,18 @@ class PromptInterrupted(InterruptedError):
 
 
 class Connection:
-    def __init__(self, cwd, *, full_access=False, managed_home=None, http_mcp=False, sandbox=None):
+    def __init__(self, cwd, *, full_access=False, managed_home=None, http_mcp=False, sandbox=None,
+                 include_default_customizations=None):
         self.http_mcp = http_mcp
         self.managed_home = managed_home
         self.full_access = full_access is True
-        self.sandbox = runtime_settings()['sandbox'] if sandbox is None else bool(sandbox)
+        rt = runtime_settings() if (sandbox is None or include_default_customizations is None) else None
+        self.sandbox = bool(rt['sandbox']) if sandbox is None else bool(sandbox)
+        self.include_default_customizations = (
+            bool(rt.get('include_default_customizations', False))
+            if include_default_customizations is None
+            else bool(include_default_customizations)
+        )
         self.cwd = str(Path(cwd).resolve(strict=True))
         self.proc: subprocess.Popen[bytes]
         self.seq = 0
@@ -513,8 +527,11 @@ class Connection:
         argv = [str(exe), 'acp', '--disable-telemetry']
         if self.managed_home is None and self.sandbox:
             argv.append('--sandbox')
-        if self.managed_home is not None:
-            # Isolated managed homes cannot read host ~/.gemini or ~/.hermes customizations.
+        if self.managed_home is not None or not self.include_default_customizations:
+            # Isolate ACP workers from Antigravity Desktop customizations (~/.gemini/config/plugins)
+            # by default so Hermes remains the single source of memory/skills/tools and third-party
+            # wrappers/MCPs do not slow startup or amplify background Sonar re-audits.
+            # Managed homes always enforce this isolation.
             argv.append('--include-default-customizations=false')
         if self.http_mcp:
             argv.append('--process-per-session')
@@ -1778,7 +1795,8 @@ class _PooledSession:
     def __init__(self, *, sid, client, exe, cwd, full_access, managed_home, mcp_signature,
                  hello, append_meta, elicitation_advertised, events, idle_deadline,
                  pool_scope='', on_evict=None, applied_model=None, applied_thought=None,
-                 sandbox=True, cloud_code_url='', proxy_sig=(), generation=0):
+                 sandbox=True, cloud_code_url='', proxy_sig=(), generation=0,
+                 include_default_customizations=False):
         self.sid = sid
         self.client = client
         self.exe = exe
@@ -1804,6 +1822,7 @@ class _PooledSession:
         self.cloud_code_url = str(cloud_code_url or '')
         self.proxy_sig = tuple(proxy_sig or ())
         self.generation = int(generation)
+        self.include_default_customizations = bool(include_default_customizations)
 
     def restore_onto(self, events):
         events.sid = self.sid
@@ -1921,7 +1940,8 @@ class _SessionPool:
             self._wake.clear()
 
     def checkout(self, sid, *, exe, cwd, full_access, managed_home, mcp_signature,
-                 elicitation_advertised, pool_scope='', sandbox=True, cloud_code_url='', proxy_sig=()):
+                 elicitation_advertised, pool_scope='', sandbox=True, cloud_code_url='', proxy_sig=(),
+                 include_default_customizations=False):
         if not sid:
             return None
         now = time.monotonic()
@@ -1939,6 +1959,7 @@ class _SessionPool:
                 and entry.sandbox == bool(sandbox)
                 and entry.cloud_code_url == str(cloud_code_url or '')
                 and entry.proxy_sig == tuple(proxy_sig or ())
+                and entry.include_default_customizations == bool(include_default_customizations)
             )
             if matches:
                 self._checked_out.add(sid)
@@ -2091,16 +2112,21 @@ class _PrewarmSlot:
         return False
 
     def take(self, *, cwd, full_access, http_mcp, want_elicitation, sandbox=False,
-             cloud_code_url='', proxy_sig=None):
+             cloud_code_url='', proxy_sig=None, include_default_customizations=False):
         now = time.monotonic()
         stale = None
         req_proxy = _proxy_signature() if proxy_sig is None else tuple(proxy_sig)
         req_cc = str(cloud_code_url or '')
+        req_cust = bool(include_default_customizations)
         with self._lock:
             slot = self._slot
             if slot is None:
                 return None, None
-            client, hello, s_fa, s_http, s_elic, s_sbx, s_cc, s_proxy, exp = slot
+            if len(slot) == 10:
+                client, hello, s_fa, s_http, s_elic, s_sbx, s_cc, s_proxy, s_cust, exp = slot
+            else:
+                client, hello, s_fa, s_http, s_elic, s_sbx, s_cc, s_proxy, exp = slot
+                s_cust = False
             if not client.alive() or now >= exp:
                 self._slot = None
                 stale = client
@@ -2108,7 +2134,8 @@ class _PrewarmSlot:
                   and s_elic == bool(want_elicitation)
                   and s_sbx == bool(sandbox)
                   and s_cc == req_cc
-                  and s_proxy == req_proxy):
+                  and s_proxy == req_proxy
+                  and s_cust == req_cust):
                 self._slot = None
                 client.cwd = os.path.realpath(cwd)
                 return client, hello
@@ -2141,9 +2168,11 @@ class _PrewarmSlot:
                     return
                 cc_url = _reachable_cloud_code_url(rt.get('cloud_code_url')) or ''
                 proxy_sig = _proxy_signature()
+                inc_cust = bool(rt.get('include_default_customizations', False))
                 home_cwd = os.path.expanduser('~')
                 client = Connection(home_cwd, full_access=full_access, managed_home=None,
-                                    http_mcp=http_mcp, sandbox=False)
+                                    http_mcp=http_mcp, sandbox=False,
+                                    include_default_customizations=inc_cust)
                 client.__enter__()
                 try:
                     init_caps = {'elicitation': {'form': {}}} if want_elicitation else None
@@ -2158,7 +2187,7 @@ class _PrewarmSlot:
                         old = self._slot[0]
                     self._slot = (
                         client, hello, bool(full_access), bool(http_mcp), bool(want_elicitation),
-                        False, cc_url, proxy_sig, exp,
+                        False, cc_url, proxy_sig, inc_cust, exp,
                     )
                 if old is not None:
                     try:
@@ -2341,6 +2370,7 @@ def _chat_turn_impl(*, text, cwd, session_id=None, on_text=None, on_permission=N
     elicitation_adv = on_elicitation is not None
     scope_id = str(pool_scope or '')
     sandbox_flag = bool(cfg['sandbox'])
+    inc_cust_flag = bool(cfg.get('include_default_customizations', False))
     cc_url = _reachable_cloud_code_url(cfg.get('cloud_code_url')) or ''
     proxy_sig = _proxy_signature()
     turn_generation = _POOL.generation()
@@ -2357,6 +2387,7 @@ def _chat_turn_impl(*, text, cwd, session_id=None, on_text=None, on_permission=N
         sandbox=sandbox_flag,
         cloud_code_url=cc_url,
         proxy_sig=proxy_sig,
+        include_default_customizations=inc_cust_flag,
     ) if session_id else None
 
     if entry is not None:
@@ -2428,6 +2459,7 @@ def _chat_turn_impl(*, text, cwd, session_id=None, on_text=None, on_permission=N
             sandbox=sandbox_flag,
             cloud_code_url=cc_url,
             proxy_sig=proxy_sig,
+            include_default_customizations=inc_cust_flag,
         )
     if prewarm_client is not None:
         client = prewarm_client
@@ -2440,6 +2472,7 @@ def _chat_turn_impl(*, text, cwd, session_id=None, on_text=None, on_permission=N
         )
     else:
         client = Connection(cwd, full_access=full_access, managed_home=managed_home,
+                            include_default_customizations=inc_cust_flag,
                             **({'http_mcp': True} if _needs_http(mcp_servers) else {}))
         client.__enter__()
 
@@ -2493,6 +2526,7 @@ def _chat_turn_impl(*, text, cwd, session_id=None, on_text=None, on_permission=N
             cloud_code_url=cc_url,
             proxy_sig=proxy_sig,
             generation=turn_generation,
+            include_default_customizations=inc_cust_flag,
         )
         if not _POOL.checkin(warm):
             result['pooled'] = False

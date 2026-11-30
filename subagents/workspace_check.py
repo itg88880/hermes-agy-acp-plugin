@@ -260,7 +260,11 @@ def _tool_prefix(cmd_argv, env_path: str) -> str:
     # e.g. ~/.hermes/tools/python-3.14.../bin/python3 -> ~/.hermes/tools/python-3.14...
     candidate = target.parent.parent if target.parent.name in ("bin", "sbin") else target.parent
     home = Path.home().resolve()
-    forbidden = {Path("/"), Path("/Users"), home, home / ".hermes", home / ".ssh", home / ".aws"}
+    forbidden = {
+        Path("/"), Path("/Users"), home,
+        home / ".hermes", home / ".ssh", home / ".aws",
+        home / ".local", home / ".config", home / ".cache", home / "Library",
+    }
     if candidate in forbidden or candidate.parent in {Path("/"), Path("/Users")}:
         return str(target.parent)
     return str(candidate)

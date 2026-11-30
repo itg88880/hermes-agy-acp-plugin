@@ -210,19 +210,42 @@ def _decode_text(data: bytes) -> Optional[str]:
         return None
 
 
-def _data_url(url: str) -> Optional[tuple[str, bytes]]:
-    """``(mime, bytes)`` from a base64 ``data:`` URL; ``None`` when it is not one."""
+def _data_url(url: str, *, max_bytes: Optional[int] = None) -> Optional[tuple[str, bytes]]:
+    """``(mime, bytes)`` from a base64 ``data:`` URL; ``None`` when invalid or above *max_bytes*."""
     if not url.startswith("data:"):
         return None
     header, _, body = url[5:].partition(",")
     if not body or ";base64" not in header:
         return None
+    if max_bytes is not None:
+        # base64.b64decode(..., validate=True) rejects whitespace, so exact decoded size is O(1).
+        b_len = len(body)
+        if b_len > ((max_bytes + 2) // 3) * 4:
+            return None
+        pad = 2 if body.endswith("==") else (1 if body.endswith("=") else 0)
+        if (b_len // 4) * 3 - pad > max_bytes:
+            return None
     mime = _mime_main(header.split(";", 1)[0])
     try:
         raw = base64.b64decode(body, validate=True)
     except (binascii.Error, ValueError):
         return None
+    if max_bytes is not None and len(raw) > max_bytes:
+        return None
     return (mime, raw) if raw else None
+
+
+def _data_url_too_large(url: str, max_bytes: int) -> bool:
+    if not url.startswith("data:"):
+        return False
+    header, _, body = url[5:].partition(",")
+    if not body or ";base64" not in header:
+        return False
+    b_len = len(body)
+    if b_len > ((max_bytes + 2) // 3) * 4:
+        return True
+    pad = 2 if body.endswith("==") else (1 if body.endswith("=") else 0)
+    return (b_len // 4) * 3 - pad > max_bytes
 
 
 def _as_path(url: str) -> tuple[Optional[Path], str]:
@@ -553,7 +576,10 @@ class _Build:
             self.fail(handle, _NO_CAP["image"])
             return
         if part.source.startswith("data:"):
-            info = _data_url(part.source)
+            if _data_url_too_large(part.source, MAX_IMAGE_BYTES):
+                self.fail(handle, f"over the {_mib(MAX_IMAGE_BYTES)} image limit")
+                return
+            info = _data_url(part.source, max_bytes=MAX_IMAGE_BYTES)
             if info is None:
                 self.fail(handle, "not base64 data")
                 return
@@ -594,7 +620,10 @@ class _Build:
             self.fail(handle, _NO_CAP["audio"])
             return
         if part.source.startswith("data:"):
-            info = _data_url(part.source)
+            if _data_url_too_large(part.source, MAX_AUDIO_BYTES):
+                self.fail(handle, f"over the {_mib(MAX_AUDIO_BYTES)} audio limit")
+                return
+            info = _data_url(part.source, max_bytes=MAX_AUDIO_BYTES)
             if info is None:
                 self.fail(handle, "not base64 data")
                 return

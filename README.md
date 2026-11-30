@@ -123,11 +123,11 @@ flowchart LR
 # 推荐：追踪 main 分支（桌面端「插件」页会自动检测新提交并提示一键升级）
 hermes plugins install itg88880/hermes-agy-acp-plugin
 
-# 可选：锁定到指定稳定提交（Hermes v0.23.5 起 --ref 必须传入 40 位完整 commit SHA，传标签如 v0.4.3 会校验报错退出 1）
+# 可选：锁定到指定稳定提交（Hermes v0.23.5 起 --ref 必须传入 40 位完整 commit SHA，传标签如 v0.4.4 会校验报错退出 1）
 hermes plugins install itg88880/hermes-agy-acp-plugin --ref <40位完整commit_SHA>
 
-# 查看指定版本（如 0.4.3）或 main 分支对应的 40 位 commit SHA：
-git ls-remote https://github.com/itg88880/hermes-agy-acp-plugin.git refs/tags/v0.4.3^{} refs/heads/main
+# 查看指定版本（如 0.4.4）或 main 分支对应的 40 位 commit SHA：
+git ls-remote https://github.com/itg88880/hermes-agy-acp-plugin.git refs/tags/v0.4.4^{} refs/heads/main
 ```
 
 ### 升级与检查更新
@@ -193,6 +193,7 @@ hermes plugins adopt agy-acp-spike
 | 环境变量 | 说明 | 默认值 |
 | :--- | :--- | :--- |
 | `HERMES_AGY_SANDBOX` | 是否向 `agy acp` 传递 `--sandbox`（`true`/`false`）；与 `prewarm` 互斥：开启 `sandbox` 时会自动跳过后台预热 | `true` |
+| `HERMES_AGY_INCLUDE_DEFAULT_CUSTOMIZATIONS` | 系统账号下是否继承 `~/.gemini/config/plugins/` 桌面端扩展（默认 `false` 隔离，避免重复加载插件与放大后台复审；托管沙箱账号始终强制隔离） | `false` |
 | `HERMES_AGY_PREWARM` | 控制网关启动后是否后台预热空闲 `agy acp` 进程（仅在 `sandbox=false` 时生效） | 网关中当 `sandbox=false` 时开启 |
 | `HERMES_AGY_SESSION_POOL` | 启用/禁用按会话复用的 ACP 进程池（`true`/`false`） | 随 `pool_idle_ttl_seconds > 0` 自动启用 |
 | `HERMES_AGY_POOL_IDLE_TTL` | 进程池空闲进程回收 TTL（秒），设为 `0` 关闭进程池 | `300` |
@@ -259,11 +260,22 @@ hermes-agy-acp-plugin/
 
 ---
 
+## 配额与后台复审最佳实践
+
+Antigravity CLI（`agy`）内置了面向工具调用的安全预筛与重审机制（在非白名单终端命令或第三方包装工具上触发，重审时会随当前会话体量放大消耗）。本插件在不修改官方二进制的前提下，默认内置了三层合规减损设计：
+
+1. **默认隔离桌面端扩展（`--include-default-customizations=false`）**：Hermes 已原生统一托管记忆、技能与规则，ACP Worker 默认不再继承 `~/.gemini/config/plugins/` 下的桌面插件（如命令包装器或第三方 MCP），既加快冷启动、缩减前缀体积，也避免触发第三方工具误报；如需显式继承，可设置 `HERMES_AGY_INCLUDE_DEFAULT_CUSTOMIZATIONS=true`（或在 `plugins.entries.agy-acp-spike` 中配置 `include_default_customizations: true`）。
+2. **善用 Hermes 原生子代理分流运维任务**：在 AGY 多账号面板底部将子代理引擎切换为 **`Hermes`** 模式后，插件会在当轮尾注引导模型把 SSH、远程部署、接口探活与大日志扫盘等高敏 shell 子任务委派给 Hermes 配置的子代理后端执行，避免长主会话（150k+）反复触发整段上下文复审。
+3. **关注底栏 `AGY` 悬浮卡的「后台复审」过热提示**：平时完全静默、零常驻开销；当长会话（≥120k tokens）真实上游重审达到 3 次及以上时，悬浮卡会自动提示累计触发次数与字数，建议及时执行 `/compress` 或新开会话止损。
+
+---
+
 ## 安全与隐私设计
 
 - **永不越权调用 Google 内部私密接口**：会员等级标识（`Ultra`/`Pro`/`Free`）纯本地标注与持久化，额度查询仅调用官方 `agy -p /usage`，不使用提取出的 OAuth Token 请求非公开内部端点。
 - **Dashboard 路由鉴权**：所有 `/api/plugins/agy-acp-spike/*` 接口均强制校验 Hermes 原生本地 Principal 与 Profile 归属范围，拒绝跨 Profile 访问与非 Google HTTPS 登录链接。
 - **默认零外发翻译**：`thought_translate` 默认为 `false`，仅在用户显式启用时调用翻译服务。
+- **安全边界与非目标（Scope / Non-Goals）**：本插件面向单用户本地桌面与 CLI 场景；`sandbox-exec` 沙箱用于隔离多账号 OAuth 凭据并收窄子进程误操作爆炸半径，不提供操作系统级的多租户强隔离，也不保证在内核层防御同 UID 并发进程间的 TOCTOU 竞态。
 
 ---
 

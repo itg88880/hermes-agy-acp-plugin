@@ -274,12 +274,29 @@ def _format_child_tool(tc: dict[str, Any]) -> tuple[str, str]:
     return tname, preview
 
 
-def _brain_root(managed_home: Optional[Path]) -> Path:
-    base = Path(managed_home).expanduser() if managed_home is not None else Path.home()
-    return (base / ".gemini" / "antigravity-cli" / "brain").resolve()
+def _brain_root(managed_home: Optional[Path]) -> Optional[Path]:
+    try:
+        base = Path(managed_home).expanduser() if managed_home is not None else Path.home()
+        dot_gemini = base / ".gemini"
+        agy_root = dot_gemini / "antigravity-cli"
+        brain = agy_root / "brain"
+        if managed_home is not None:
+            if dot_gemini.is_symlink() or agy_root.is_symlink() or brain.is_symlink():
+                return None
+            base_resolved = base.resolve()
+            brain_resolved = brain.resolve()
+            brain_resolved.relative_to(base_resolved)
+            return brain_resolved
+        if agy_root.is_symlink() or brain.is_symlink():
+            return None
+        return brain.resolve()
+    except Exception:
+        return None
 
 
-def _transcript_for(brain_root: Path, sid: str) -> Optional[Path]:
+def _transcript_for(brain_root: Optional[Path], sid: str) -> Optional[Path]:
+    if brain_root is None or brain_root.is_symlink():
+        return None
     s = str(sid or "").strip()
     if not _UUID_RE.fullmatch(s):
         return None

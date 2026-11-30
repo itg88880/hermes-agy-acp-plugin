@@ -95,7 +95,7 @@ _NETWORK = '''(allow network-bind network-inbound (local ip "localhost:*"))
 _WORKSPACE_NETWORK = '''(allow process-fork)
 (allow network-outbound (remote ip (param "MCP")))
 '''
-_MODEL_REQUEST = re.compile(r'/v1beta/models/[a-z0-9][a-z0-9.-]{0,100}:streamGenerateContent\?alt=sse\Z')
+_MODEL_REQUEST = re.compile(r'/v1beta/models/([a-z0-9][a-z0-9.-]{0,100}):streamGenerateContent\?alt=sse\Z')
 _LIMIT = 16 * 1024 * 1024
 
 
@@ -246,10 +246,30 @@ def _text_request(raw, allowed=frozenset()):
 class _RelayServer(http.server.ThreadingHTTPServer):
     """A task-private URL; shutdown also interrupts any active Gemini stream."""
 
-    def __init__(self, api_key, allowed, catalog_checked):
+    def __init__(
+        self,
+        api_key,
+        allowed,
+        catalog_checked,
+        *,
+        allowed_model=None,
+        max_requests=128,
+        max_concurrency=8,
+        max_total_bytes=64 * 1024 * 1024,
+    ):
         self.api_key = api_key
+        self.relay_token = secrets.token_hex(32)
         self.allowed = allowed
         self.catalog_checked = catalog_checked
+        norm_model = allowed_model.strip() if isinstance(allowed_model, str) else ''
+        if norm_model.startswith('models/'):
+            norm_model = norm_model[len('models/'):]
+        self.allowed_model = norm_model or None
+        self.max_requests = int(max_requests)
+        self.max_total_bytes = int(max_total_bytes)
+        self.request_count = 0
+        self.total_bytes = 0
+        self.semaphore = threading.BoundedSemaphore(max(1, int(max_concurrency)))
         self.prefix = '/' + secrets.token_hex(32)
         self.lock = threading.Lock()
         self.upstreams: set[socket.socket] = set()
@@ -263,6 +283,8 @@ class _RelayServer(http.server.ThreadingHTTPServer):
     def stop_streams(self):
         with self.lock:
             self.stopping = True
+            self.api_key = ''
+            self.relay_token = ''
             for sock in self.upstreams:
                 try:
                     sock.shutdown(socket.SHUT_RDWR)
@@ -282,66 +304,102 @@ class _RelayHandler(http.server.BaseHTTPRequestHandler):
         server = cast(_RelayServer, self.server)
         prefix, _, route = self.path[1:].partition('/')
         supplied = self.headers.get('x-goog-api-key', '').encode('latin-1')
-        if (not hmac.compare_digest(('/' + prefix).encode('latin-1'), server.prefix.encode())
-                or not hmac.compare_digest(supplied, server.api_key.encode())
-                or not _MODEL_REQUEST.fullmatch('/' + route)):
+        with server.lock:
+            stopping = server.stopping
+            relay_token = server.relay_token
+            allowed_model = server.allowed_model
+        m_route = _MODEL_REQUEST.fullmatch('/' + route)
+        if (stopping
+                or not relay_token
+                or not hmac.compare_digest(('/' + prefix).encode('latin-1'), server.prefix.encode())
+                or not hmac.compare_digest(supplied, relay_token.encode('latin-1'))
+                or m_route is None
+                or (allowed_model is not None and m_route.group(1) != allowed_model)):
             self.send_error(403)
             return
-        try:
-            length = int(self.headers.get('Content-Length', ''))
-            if not 0 < length <= _LIMIT or self.headers.get('Transfer-Encoding'):
-                raise ValueError
-            raw = self.rfile.read(length)
-            if len(raw) != length:
-                raise ValueError
-            body, declared = _text_request(raw, server.allowed)
-            if declared and server.catalog_checked is not None:
-                server.catalog_checked.set()
-        except (OSError, ValueError, RecursionError):
-            self.send_error(400)
+        if not server.semaphore.acquire(blocking=False):
+            self.send_error(429)
             return
         conn = upstream = None
         try:
             with server.lock:
                 if server.stopping:
+                    self.send_error(403)
                     return
-            conn = _connect_gemini()
-            conn.connect()
-            upstream = conn.sock
-            assert upstream is not None
-            with server.lock:
-                if server.stopping:
+                if server.request_count >= server.max_requests or server.total_bytes >= server.max_total_bytes:
+                    self.send_error(429)
                     return
-                # HTTPConnection can clear its sock on a close-delimited stream.
-                # Keep the actual socket so teardown can still interrupt the reader.
-                server.upstreams.add(upstream)
-            upstream.settimeout(90)
-            conn.request('POST', '/' + route, body=body,
-                         headers={'Content-Type': 'application/json', 'x-goog-api-key': server.api_key})
-            with conn.getresponse() as response:
-                if response.status != 200 or response.headers.get_content_type() != 'text/event-stream':
-                    # Do not expose upstream error bodies, headers, redirects or credentials to ACP.
-                    self.send_error(response.status if 400 <= response.status <= 599 else 502)
-                    return
-                self.send_response(200)
-                self.send_header('Content-Type', 'text/event-stream')
-                self.end_headers()
-                self._stream(response, declared)
-        except (OSError, http.client.HTTPException, ValueError, RecursionError):
-            # Closing a broken stream cannot supply additional input to the agent.
-            return
-        finally:
-            if upstream is not None:
+                server.request_count += 1
+            try:
+                length = int(self.headers.get('Content-Length', ''))
+                if not 0 < length <= _LIMIT or self.headers.get('Transfer-Encoding'):
+                    raise ValueError
+                raw = self.rfile.read(length)
+                if len(raw) != length:
+                    raise ValueError
                 with server.lock:
-                    server.upstreams.discard(upstream)
-            if conn is not None:
-                conn.close()
+                    if server.total_bytes + length > server.max_total_bytes:
+                        self.send_error(429)
+                        return
+                    server.total_bytes += length
+                body, declared = _text_request(raw, server.allowed)
+                if declared and server.catalog_checked is not None:
+                    server.catalog_checked.set()
+            except (OSError, ValueError, RecursionError):
+                self.send_error(400)
+                return
+            try:
+                with server.lock:
+                    if server.stopping or not server.api_key:
+                        return
+                    upstream_key = server.api_key
+                conn = _connect_gemini()
+                conn.connect()
+                upstream = conn.sock
+                assert upstream is not None
+                with server.lock:
+                    if server.stopping or not server.api_key:
+                        return
+                    upstream_key = server.api_key
+                    # HTTPConnection can clear its sock on a close-delimited stream.
+                    # Keep the actual socket so teardown can still interrupt the reader.
+                    server.upstreams.add(upstream)
+                upstream.settimeout(90)
+                conn.request('POST', '/' + route, body=body,
+                             headers={'Content-Type': 'application/json', 'x-goog-api-key': upstream_key})
+                with conn.getresponse() as response:
+                    if response.status != 200 or response.headers.get_content_type() != 'text/event-stream':
+                        # Do not expose upstream error bodies, headers, redirects or credentials to ACP.
+                        self.send_error(response.status if 400 <= response.status <= 599 else 502)
+                        return
+                    self.send_response(200)
+                    self.send_header('Content-Type', 'text/event-stream')
+                    self.end_headers()
+                    self._stream(response, declared, server)
+            except (OSError, http.client.HTTPException, ValueError, RecursionError):
+                # Closing a broken stream cannot supply additional input to the agent.
+                return
+            finally:
+                if upstream is not None:
+                    with server.lock:
+                        server.upstreams.discard(upstream)
+                if conn is not None:
+                    conn.close()
+        finally:
+            server.semaphore.release()
 
-    def _stream(self, response: io.BufferedIOBase, declared):
+    def _stream(self, response: io.BufferedIOBase, declared, server: _RelayServer):
         # Forward only complete independently validated Gemini SSE events. In this
         # pinned API dialect an event is a single data line followed by a blank line.
         event = None
         while line := response.readline(_LIMIT + 1):
+            with server.lock:
+                if server.stopping:
+                    return
+                if server.total_bytes + len(line) > server.max_total_bytes:
+                    server.total_bytes = server.max_total_bytes
+                    return
+                server.total_bytes += len(line)
             if not line.strip():
                 if event is not None:
                     self.wfile.write(event + b'\n')
@@ -354,9 +412,26 @@ class _RelayHandler(http.server.BaseHTTPRequestHandler):
 
 
 @contextmanager
-def _relay(api_key, allowed=frozenset(), catalog_checked=None):
+def _relay(
+    api_key,
+    allowed=frozenset(),
+    catalog_checked=None,
+    *,
+    allowed_model=None,
+    max_requests=128,
+    max_concurrency=8,
+    max_total_bytes=64 * 1024 * 1024,
+):
     try:
-        server = _RelayServer(api_key, allowed, catalog_checked)
+        server = _RelayServer(
+            api_key,
+            allowed,
+            catalog_checked,
+            allowed_model=allowed_model,
+            max_requests=max_requests,
+            max_concurrency=max_concurrency,
+            max_total_bytes=max_total_bytes,
+        )
     except OSError:
         raise ChildSetupError('Could not open the private AGY model relay.') from None
     with server:
@@ -366,7 +441,7 @@ def _relay(api_key, allowed=frozenset(), catalog_checked=None):
         except RuntimeError:
             raise ChildSetupError('Could not start the private AGY model relay.') from None
         try:
-            yield server.server_port, f'http://127.0.0.1:{server.server_port}{server.prefix}/'
+            yield server.server_port, f'http://127.0.0.1:{server.server_port}{server.prefix}/', server.relay_token
         finally:
             server.stop_streams()
             server.shutdown()
@@ -599,7 +674,7 @@ class _ChildConnection(Connection):
 
 
 @contextmanager
-def child_workspace(*, workspace_server=None, workspace_names=None, session_id=None):
+def child_workspace(*, workspace_server=None, workspace_names=None, session_id=None, model=None):
     """Yield the isolated cwd and single-use ``acp_client.chat_turn`` factory.
 
     In workspace mode the host holds the MCP service open for this context,
@@ -644,13 +719,15 @@ def child_workspace(*, workspace_server=None, workspace_names=None, session_id=N
                 raise ChildSetupError('The isolated AGY child workspace is closed.')
             with ExitStack() as lifetime:
                 checked = threading.Event() if workspace else None
-                port, url = lifetime.enter_context(_relay(api_key, allowed, checked))
+                port, url, relay_token = lifetime.enter_context(
+                    _relay(api_key, allowed, checked, allowed_model=model)
+                )
                 args = [*_sandbox_argv(home.parent, exe, relay_port=port, workspace_port=workspace_port), *_ACP_ARGS]
                 if workspace:
                     args[args.index(f'--agent={_AGENT}')] = f'--agent={_MCP_AGENT}'
                     args.append('--process-per-session')
                 env = {'HOME': str(home), 'CFFIXED_USER_HOME': str(home), 'TMPDIR': str(temp),
-                       'PATH': '', 'GODEBUG': 'netdns=go', 'GEMINI_API_KEY': api_key, 'GOOGLE_GEMINI_BASE_URL': url}
+                       'PATH': '', 'GODEBUG': 'netdns=go', 'GEMINI_API_KEY': relay_token, 'GOOGLE_GEMINI_BASE_URL': url}
                 client = _ChildConnection(cwd, workspace_server, checked, expected_session_id=session_id)
                 try:
                     client.proc = subprocess.Popen(args, cwd=cwd, env=env, stdin=subprocess.PIPE,

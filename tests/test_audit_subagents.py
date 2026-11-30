@@ -3,6 +3,7 @@ from __future__ import annotations
 
 from contextlib import contextmanager
 import importlib
+import io
 import json
 import os
 from pathlib import Path
@@ -184,6 +185,67 @@ class AuditSubagentsDelegationTests(unittest.TestCase):
             gate.assert_called_once()
             scope.close()
 
+    def test_11_approve_delegation_redacts_goal_context_and_binds_rule_digest(self):
+        agent = self._fake_agent()
+        cfg = self._base_cfg(mode="full")
+        recorded = []
+
+        def fake_gate(_tool, reason, *, rule_key=None, approval_callback=None):
+            recorded.append((reason, rule_key))
+            return {"approved": True}
+
+        with (
+            mock.patch.object(self.db_mod, "get_active_subagent_parent", lambda: agent),
+            mock.patch.object(self.db_mod, "_is_full_access", return_value=False),
+            mock.patch("hermes_cli.config.load_config_readonly", return_value=cfg),
+            mock.patch("gateway.hosted_room_execution_policy.current_room_execution_policy", return_value=None),
+            mock.patch("tools.hosted_tool_policy.hosted_tool_refusal", return_value=None),
+            mock.patch(
+                "tools.delegate_tool_config._resolve_delegation_credentials",
+                return_value={
+                    "provider": "openai",
+                    "model": "gpt-4o-mini",
+                    "api_mode": "chat_completions",
+                    "api_key": "sk-test-key",
+                    "base_url": "https://api.openai.com/v1",
+                },
+            ),
+            mock.patch("tools.approval_context._get_approval_mode", return_value="manual"),
+            mock.patch("tools.approval.request_tool_approval", side_effect=fake_gate),
+        ):
+            scope = self.db_mod._Scope(agent, "sess-audit-1")
+            ok1, _ = scope._approve_delegation(
+                "delegate_run",
+                "worker",
+                goal="Inspect repo with sk-secret1234567890abcd\nand summarize",
+                context="Authorization: Bearer tok-abcdefghij123456",
+            )
+            ok2, _ = scope._approve_delegation(
+                "delegate_run",
+                "worker",
+                goal="Completely different hidden goal",
+                context="Authorization: Bearer tok-abcdefghij123456",
+            )
+            ok3, _ = scope._approve_delegation(
+                "delegate_run",
+                "worker",
+                goal="Inspect repo with sk-secret1234567890abcd\nand summarize",
+                context="Different context payload",
+            )
+            self.assertTrue(ok1 and ok2 and ok3)
+            self.assertEqual(len(recorded), 3)
+            reason1, rule1 = recorded[0]
+            _, rule2 = recorded[1]
+            _, rule3 = recorded[2]
+            self.assertIn("goal=", reason1)
+            self.assertIn("context=", reason1)
+            self.assertNotIn("\n", reason1)
+            self.assertNotIn("sk-secret1234567890abcd", reason1)
+            self.assertNotIn("tok-abcdefghij123456", reason1)
+            self.assertTrue(rule1.startswith("agy-delegation/delegate_run/worker/"))
+            self.assertEqual(len({rule1, rule2, rule3}), 3)
+            scope.close()
+
     def test_m1_preserve_bearer_idle_401_fence_and_deferred_close(self):
         agent = self._fake_agent(sid="sess-m1")
         cfg = self._base_cfg(mode="tool_free")
@@ -335,6 +397,19 @@ class AuditSubagentsWorkspaceTests(unittest.TestCase):
         self.assertFalse(self.wt_mod._sensitive("id_rsa.pub"))
         self.assertFalse(self.wt_mod._sensitive("README.md"))
 
+    def test_12_tool_prefix_does_not_expose_dot_local_tree(self):
+        with tempfile.TemporaryDirectory() as td:
+            fake_home = (Path(td) / "home").resolve()
+            local_bin = fake_home / ".local" / "bin"
+            local_bin.mkdir(parents=True)
+            pytest_bin = local_bin / "pytest"
+            pytest_bin.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+            pytest_bin.chmod(0o755)
+            with mock.patch.object(Path, "home", return_value=fake_home):
+                prefix = self.wc_mod._tool_prefix(["pytest"], str(local_bin))
+            self.assertEqual(prefix, str(local_bin))
+            self.assertNotEqual(prefix, str(fake_home / ".local"))
+
 
 class AuditSubagentsChildAndWatchTests(unittest.TestCase):
     def setUp(self):
@@ -400,9 +475,19 @@ class AuditSubagentsChildAndWatchTests(unittest.TestCase):
                 make_chat_turn({"text": "round2 ok", "stop_reason": "end_turn"}),
             ):
                 req2 = types.SimpleNamespace(session_id="child-sess-m3", text="round 2", model="gemini-2.5-pro")
-                res2 = self.cs_mod.run_turn(agent, req2)
+                seen_models = []
+
+                @contextmanager
+                def fake_child_workspace_with_model(**kw):
+                    seen_models.append(kw.get("model"))
+                    seen_session_ids.append(("ws", kw.get("session_id")))
+                    yield "/tmp/isolated-cwd", object()
+
+                with mock.patch.object(self.ct_mod, "child_workspace", fake_child_workspace_with_model):
+                    res2 = self.cs_mod.run_turn(agent, req2)
                 self.assertEqual(res2.get("final_response"), "round2 ok")
                 self.assertEqual(seen_session_ids, [("ws", None), ("chat", None)])
+                self.assertEqual(seen_models, ["gemini-2.5-pro"])
 
     def test_m6_low8_low9_subagent_watch(self):
         # Low #9: mirrored terminal output preserves real exit_code
@@ -465,6 +550,134 @@ class AuditSubagentsChildAndWatchTests(unittest.TestCase):
             watcher._poll_once()
             self.assertFalse(watcher._tracked["call-a"].done)
             watcher._stop.set()
+
+    def test_6_and_13_relay_bearer_model_pinning_and_budgets(self):
+        real_key = "AIzaRealUpstreamKey1234567890"
+        sse_payload = b'data: {"candidates":[{"content":{"parts":[{"text":"ok"}]}}]}\n\n'
+        seen_upstream_headers = []
+
+        class FakeResp:
+            def __init__(self, body_bytes):
+                self.status = 200
+                self.headers = types.SimpleNamespace(get_content_type=lambda: "text/event-stream")
+                self._buf = io.BytesIO(body_bytes)
+
+            def readline(self, limit=-1):
+                return self._buf.readline(limit)
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+        class FakeSock:
+            def settimeout(self, _t):
+                pass
+
+            def shutdown(self, _how):
+                pass
+
+        class FakeConn:
+            def __init__(self, body_bytes):
+                self.body_bytes = body_bytes
+                self.sock = FakeSock()
+
+            def connect(self):
+                pass
+
+            def request(self, _method, _path, body=None, headers=None):
+                seen_upstream_headers.append(dict(headers or {}))
+
+            def getresponse(self):
+                return FakeResp(self.body_bytes)
+
+            def close(self):
+                pass
+
+        valid_req = json.dumps({"contents": [{"role": "user", "parts": [{"text": "hi"}]}]}).encode()
+
+        def post(url, route, api_key, body=valid_req):
+            req = urllib.request.Request(
+                f"{url}{route}",
+                data=body,
+                headers={"Content-Type": "application/json", "x-goog-api-key": api_key},
+                method="POST",
+            )
+            return urllib.request.urlopen(req, timeout=3)
+
+        # #6: per-launch random relay_token != real_key; real_key rejected by relay and sent only upstream
+        # #13: model pinning + max_requests budget
+        created_servers = []
+        orig_server_cls = self.ct_mod._RelayServer
+
+        class SpyRelayServer(orig_server_cls):
+            def __init__(self, *args, **kwargs):
+                super().__init__(*args, **kwargs)
+                created_servers.append(self)
+
+        with (
+            mock.patch.object(self.ct_mod, "_RelayServer", SpyRelayServer),
+            mock.patch.object(self.ct_mod, "_connect_gemini", side_effect=lambda: FakeConn(sse_payload)),
+        ):
+            with self.ct_mod._relay(
+                real_key,
+                allowed_model="models/gemini-2.5-pro",
+                max_requests=2,
+            ) as (_port, url, relay_token):
+                self.assertTrue(relay_token)
+                self.assertNotEqual(relay_token, real_key)
+
+                # Real key must be rejected with 403 at the relay
+                with self.assertRaises(urllib.error.HTTPError) as ctx_real:
+                    post(url, "v1beta/models/gemini-2.5-pro:streamGenerateContent?alt=sse", real_key)
+                self.assertEqual(ctx_real.exception.code, 403)
+                ctx_real.exception.close()
+
+                # Unpinned model must be rejected with 403 even with valid relay_token
+                with self.assertRaises(urllib.error.HTTPError) as ctx_model:
+                    post(url, "v1beta/models/gemini-2.5-flash:streamGenerateContent?alt=sse", relay_token)
+                self.assertEqual(ctx_model.exception.code, 403)
+                ctx_model.exception.close()
+
+                # Pinned model succeeds up to max_requests (2), then returns 429
+                for _ in range(2):
+                    with post(url, "v1beta/models/gemini-2.5-pro:streamGenerateContent?alt=sse", relay_token) as resp:
+                        self.assertEqual(resp.status, 200)
+                        self.assertEqual(resp.read(), sse_payload)
+
+                with self.assertRaises(urllib.error.HTTPError) as ctx_cap:
+                    post(url, "v1beta/models/gemini-2.5-pro:streamGenerateContent?alt=sse", relay_token)
+                self.assertEqual(ctx_cap.exception.code, 429)
+                ctx_cap.exception.close()
+
+            # Teardown clears both api_key and relay_token
+            srv = created_servers[-1]
+            self.assertEqual(srv.api_key, "")
+            self.assertEqual(srv.relay_token, "")
+            self.assertTrue(srv.stopping)
+
+            # Upstream received ONLY real_key, never relay_token
+            self.assertEqual(len(seen_upstream_headers), 2)
+            for hdrs in seen_upstream_headers:
+                self.assertEqual(hdrs.get("x-goog-api-key"), real_key)
+
+            # #13: max_total_bytes budget returns 429 when exceeded
+            with self.ct_mod._relay(
+                real_key,
+                allowed_model="gemini-2.5-pro",
+                max_requests=10,
+                max_total_bytes=len(valid_req) + 10,
+            ) as (_port2, url2, relay_token2):
+                # 1st request fits body (len(valid_req)), response exceeds budget and stops stream
+                with post(url2, "v1beta/models/gemini-2.5-pro:streamGenerateContent?alt=sse", relay_token2) as resp:
+                    self.assertEqual(resp.status, 200)
+                    self.assertEqual(resp.read(), b"")
+                # Subsequent request sees exhausted total_bytes and returns 429
+                with self.assertRaises(urllib.error.HTTPError) as ctx_bytes:
+                    post(url2, "v1beta/models/gemini-2.5-pro:streamGenerateContent?alt=sse", relay_token2)
+                self.assertEqual(ctx_bytes.exception.code, 429)
+                ctx_bytes.exception.close()
 
 
 if __name__ == "__main__":

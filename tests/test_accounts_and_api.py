@@ -1591,6 +1591,188 @@ class TestAuditRegressionFixes(unittest.TestCase):
             self.assertTrue(res2.get("ledger_corrupt"))
             self.assertEqual(res2["by_account"]["system"]["all"]["requests"], 2)
 
+    def test_session_audit_health_counts_upstream_and_ignores_local_bypass(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            home = Path(td).resolve()
+            log_dir = home / ".gemini" / "antigravity-cli" / "log"
+            log_dir.mkdir(parents=True, exist_ok=True)
+            agy_sid = "12345678-1234-5678-9abc-def012345678"
+            padding = "I1201 04:00:00.000000 1 server.go:1] padding line for min size threshold\n" * 80
+            log_text = (
+                f"I1201 04:00:00.100000 1 server.go:1269] Created conversation {agy_sid}\n"
+                + padding
+                + (
+                    "I1201 04:01:00.100000 2 llm_monitor.go:712] LLM Monitor sir_flash_lite: Calling LLM (model: MODEL_TIER_FLASH_LITE)\n"
+                    "I1201 04:01:01.000000 2 http_helpers.go:787] URL: https://daily-cloudcode-pa.googleapis.com/v1internal:streamGenerateContent?alt=sse ResponseID: upstream-1\n"
+                    "I1201 04:01:01.100000 3 llm_monitor.go:636] LLM Monitor severe_internal_risks_agy: Trajectory formatted, length: 200000\n"
+                    "I1201 04:01:01.200000 3 llm_monitor.go:712] LLM Monitor severe_internal_risks_agy: Calling LLM (model: gemini-4-hydrogen-sonar)\n"
+                    "I1201 04:01:05.000000 3 http_helpers.go:787] URL: https://daily-cloudcode-pa.googleapis.com/v1internal:streamGenerateContent?alt=sse ResponseID: upstream-2\n"
+                ) * 3
+                + (
+                    "I1201 04:02:00.100000 4 llm_monitor.go:712] LLM Monitor sir_flash_lite: Calling LLM (model: MODEL_TIER_FLASH_LITE)\n"
+                    "I1201 04:02:00.102000 4 http_helpers.go:787] URL: http://127.0.0.1:47931/v1internal:streamGenerateContent?alt=sse ResponseID: local-monitor-bypass\n"
+                    "I1201 04:02:00.200000 5 llm_monitor.go:636] LLM Monitor severe_internal_risks_agy: Trajectory formatted, length: 300000\n"
+                    "I1201 04:02:00.201000 5 llm_monitor.go:712] LLM Monitor severe_internal_risks_agy: Calling LLM (model: gemini-4-hydrogen-sonar)\n"
+                    "I1201 04:02:00.205000 5 http_helpers.go:787] URL: http://127.0.0.1:47931/v1internal:streamGenerateContent?alt=sse ResponseID: local-monitor-bypass\n"
+                )
+            )
+            (log_dir / "acp-worker-20261201_040000-12345.log").write_text(log_text, encoding="utf-8")
+
+            with self.usage_mod._audit_log_lock:
+                self.usage_mod._audit_log_cache.clear()
+            low_ctx = self.usage_mod.session_audit_health(agy_sid, home, last_prompt_tokens=60_000)
+            self.assertEqual(low_ctx, {"sir_calls": 3, "severe_calls": 3, "severe_chars": 600_000, "overheated": False})
+
+            high_ctx = self.usage_mod.session_audit_health(agy_sid, home, last_prompt_tokens=150_000)
+            self.assertEqual(high_ctx, {"sir_calls": 3, "severe_calls": 3, "severe_chars": 600_000, "overheated": True})
+
+    def test_preserve_session_dirs_skips_nested_symlinks(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td).resolve()
+            old_home = root / "old_home"
+            new_home = root / "new_home"
+            new_home.mkdir(parents=True)
+            outside_secret = root / "host_secret.txt"
+            outside_secret.write_text("SECRET_CONTENT", encoding="utf-8")
+            outside_dir = root / "host_dir"
+            outside_dir.mkdir()
+            (outside_dir / "inner.txt").write_text("INNER_SECRET", encoding="utf-8")
+
+            sid = "aaaaaaaa-1111-2222-3333-444444444444"
+            brain_sid = old_home / ".gemini" / "antigravity-cli" / "brain" / sid
+            brain_sid.mkdir(parents=True)
+            (brain_sid / "good.txt").write_text("safe", encoding="utf-8")
+            (brain_sid / "leak.txt").symlink_to(outside_secret)
+            (brain_sid / "sub_link").symlink_to(outside_dir)
+
+            self.store_mod.AccountStore._preserve_session_dirs(old_home, new_home)
+            dst_sid = new_home / ".gemini" / "antigravity-cli" / "brain" / sid
+            self.assertTrue((dst_sid / "good.txt").is_file())
+            self.assertEqual((dst_sid / "good.txt").read_text(encoding="utf-8"), "safe")
+            self.assertFalse((dst_sid / "leak.txt").exists() or (dst_sid / "leak.txt").is_symlink())
+            self.assertFalse((dst_sid / "sub_link").exists() or (dst_sid / "sub_link").is_symlink())
+
+    def test_managed_home_symlink_containment_blocks_transcript_and_cleanup(self) -> None:
+        watch_mod = _load_plugin_module("subagents", "subagent_watch")
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td).resolve()
+            pdir = root / "profile"
+            pdir.mkdir()
+            store = self.store_mod.get_store(pdir)
+            acct = "a" * 32
+            managed = store.new_home(acct)
+            store.add_verified(acct, "AcctA", "a@example.com")
+
+            outside = root / "outside_host"
+            sid = "bbbbbbbb-1111-2222-3333-444444444444"
+            outside_t = _write_transcript(outside, sid, [
+                {"type": "PLANNER_RESPONSE", "model": "gemini-4-carbon", "input_tokens": 10, "output_tokens": 5},
+            ])
+            outside_db = _write_conv_db(outside, sid)
+
+            # Replace managed/.gemini with a symlink pointing outside managed root
+            (managed / ".gemini").symlink_to(outside / ".gemini")
+
+            self.assertIsNone(self.usage_mod._transcript_path_ro(sid, managed))
+            self.assertIsNone(watch_mod._brain_root(managed))
+            cleanup_res = self.usage_mod.cleanup_agy_session_files(pdir, acct, sid, homes_dir=store.homes_dir)
+            self.assertEqual(cleanup_res["removed_files"], [])
+            self.assertFalse(cleanup_res["removed_brain"])
+            self.assertTrue(outside_t.is_file())
+            self.assertTrue(outside_db.is_file())
+
+    def test_cleanup_protects_surviving_sessions_and_ignores_prose_subagent_ref(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            pdir = Path(td).resolve()
+            store = self.store_mod.get_store(pdir)
+            acct = "b" * 32
+            home = store.new_home(acct)
+            store.add_verified(acct, "AcctB", "b@example.com")
+
+            parent_sid = "cccccccc-1111-2222-3333-444444444444"
+            surv_sid = "dddddddd-1111-2222-3333-444444444444"
+            surv_child_sid = "eeeeeeee-1111-2222-3333-444444444444"
+            dead_child_sid = "ffffffff-1111-2222-3333-444444444444"
+            prose_sid = "11111111-aaaa-bbbb-cccc-222222222222"
+
+            # Prose mention of subagent + conversationId must NOT be treated as child lineage
+            prose_t = _write_transcript(home, prose_sid, [
+                {"type": "GENERIC", "content": f'Here is how a subagent logs "conversationId": "{surv_sid}" in prose.'},
+            ])
+            _, prose_children = self.usage_mod._read_transcript_data(prose_t)
+            self.assertEqual(prose_children, [])
+
+            # Parent transcript mentions surviving session + surviving child + unreferenced dead child
+            _write_transcript(home, parent_sid, [
+                {"type": "GENERIC", "content": f'Created the following subagent {{"conversationId": "{surv_sid}"}}'},
+                {"type": "SYSTEM_MESSAGE", "content": f"sender={surv_child_sid} done"},
+                {"type": "SYSTEM_MESSAGE", "content": f"sender={dead_child_sid} done"},
+            ])
+            _write_transcript(home, surv_sid, [
+                {"type": "SYSTEM_MESSAGE", "content": f"sender={surv_child_sid} done"},
+            ])
+            _write_transcript(home, surv_child_sid, [{"type": "PLANNER_RESPONSE", "input_tokens": 5, "output_tokens": 2}])
+            _write_transcript(home, dead_child_sid, [{"type": "PLANNER_RESPONSE", "input_tokens": 5, "output_tokens": 2}])
+
+            for s in (parent_sid, surv_sid, surv_child_sid, dead_child_sid):
+                _write_conv_db(home, s)
+
+            _init_state_db(pdir, [{
+                "id": "live_hermes_sess",
+                "model_config": json.dumps({"agy_acp_session": {"provider": "agy-acp", "session_id": surv_sid, "account_id": acct}}),
+            }])
+
+            res = self.usage_mod.cleanup_agy_session_files(pdir, acct, parent_sid, homes_dir=store.homes_dir)
+            self.assertTrue(res["removed_brain"])
+            self.assertEqual(res["removed_children"], 1)
+
+            conv_dir = home / ".gemini" / "antigravity-cli" / "conversations"
+            brain_dir = home / ".gemini" / "antigravity-cli" / "brain"
+            self.assertFalse((conv_dir / f"{parent_sid}.db").exists())
+            self.assertFalse((brain_dir / parent_sid).exists())
+            self.assertFalse((conv_dir / f"{dead_child_sid}.db").exists())
+            self.assertFalse((brain_dir / dead_child_sid).exists())
+            # Surviving session and its descendant remain untouched
+            self.assertTrue((conv_dir / f"{surv_sid}.db").is_file())
+            self.assertTrue((brain_dir / surv_sid).is_dir())
+            self.assertTrue((conv_dir / f"{surv_child_sid}.db").is_file())
+            self.assertTrue((brain_dir / surv_child_sid).is_dir())
+
+    def test_conduit_rejects_sibling_port_origin(self) -> None:
+        api_test = TestApiAuthAndAtomicity()
+        api_test.setUp()
+        with tempfile.TemporaryDirectory() as td:
+            pdir = Path(td).resolve()
+            app = api_test._make_app(
+                pdir,
+                auth_required=True,
+                authed=True,
+                trusted_public_origins=(),
+                trusted_public_hosts=frozenset({"conduit.xuejian.lol"}),
+            )
+            client = TestClient(app)
+            with mock.patch.object(api_test.plugin_api, "get_hermes_home", return_value=pdir), \
+                 mock.patch.object(api_test.plugin_api, "_fetch", return_value=([], None)):
+                r_bad_port = client.get(
+                    "/accounts",
+                    headers={"Host": "conduit.xuejian.lol", "Origin": "https://conduit.xuejian.lol:8443"},
+                )
+                self.assertEqual(r_bad_port.status_code, 403)
+                r_xfh_bad_port = client.get(
+                    "/accounts",
+                    headers={
+                        "Host": "127.0.0.1:9119",
+                        "X-Forwarded-Host": "conduit.xuejian.lol",
+                        "Origin": "https://conduit.xuejian.lol:8443",
+                    },
+                )
+                self.assertEqual(r_xfh_bad_port.status_code, 403)
+                r_exact = client.get(
+                    "/accounts",
+                    headers={"Host": "conduit.xuejian.lol", "Origin": "https://conduit.xuejian.lol"},
+                )
+                self.assertEqual(r_exact.status_code, 200)
+
 
 if __name__ == "__main__":
     unittest.main()

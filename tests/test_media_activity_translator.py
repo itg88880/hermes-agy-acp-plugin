@@ -705,6 +705,45 @@ class SurfaceAuditFixesTests(unittest.TestCase):
             self.assertEqual(self.tt.resolve_transport_chain("edge/google"), ("edge",))
             self.assertEqual(self.tt.resolve_transport_chain("google/edge", allow_fallback=True), ("google-gtx", "edge"))
 
+    def test_7_oversized_base64_data_url_rejected_before_b64decode(self):
+        caps = self.media.Caps(image=True, audio=False, embedded=True, advertised=True)
+        oversized_b64 = "A" * (((self.media.MAX_IMAGE_BYTES + 2) // 3) * 4 + 4)
+        data_url = f"data:image/png;base64,{oversized_b64}"
+        with mock.patch("base64.b64decode") as mock_decode:
+            blocks, notices = self.media.build_prompt(
+                "inspect",
+                [{"type": "image_url", "image_url": {"url": data_url}}],
+                caps,
+                cwd="/tmp",
+            )
+        mock_decode.assert_not_called()
+        self.assertFalse(any(b.get("type") == "image" for b in blocks))
+        self.assertTrue(any("image limit" in n for n in notices), msg=notices)
+
+    def test_9_projector_redacts_secrets_in_raw_output_extracted_path(self):
+        proj = self.activity.Projector(clock=lambda: 10.0)
+        proj.feed({
+            "sessionUpdate": "tool_call",
+            "toolCallId": "call-path-redact-1",
+            "kind": "read",
+            "title": "read",
+            "rawInput": {},
+        })
+        events = proj.feed({
+            "sessionUpdate": "tool_call_update",
+            "toolCallId": "call-path-redact-1",
+            "kind": "read",
+            "status": "completed",
+            "rawOutput": "Read file at /tmp/sk-secret1234567890/out.txt\n",
+        })
+        completed = [ev for ev in events if ev.phase == "completed"]
+        self.assertEqual(len(completed), 1)
+        state = proj.calls["agy_call-path-redact-1"]
+        self.assertEqual(state["path"], "/tmp/<key>/out.txt")
+        self.assertEqual(state["args"]["path"], "/tmp/<key>/out.txt")
+        self.assertEqual(completed[0].args["path"], "/tmp/<key>/out.txt")
+        self.assertNotIn("sk-secret1234567890", state["path"])
+
 
 if __name__ == "__main__":
     unittest.main()

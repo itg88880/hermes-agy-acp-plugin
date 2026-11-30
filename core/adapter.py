@@ -583,37 +583,59 @@ def _is_host_bridge_mcp_call(
     return False
 
 
-def _extract_exec_command(call: dict[str, Any]) -> str:
-    """Extract shell command text when AGY asks permission for command execution."""
+def _extract_exec_commands(call: dict[str, Any]) -> tuple[list[str], bool]:
+    """Extract shell commands when AGY asks permission for command execution.
+
+    Returns ``(commands, has_unrepresentable)`` so malformed batch entries fail closed.
+    """
     if not isinstance(call, dict):
-        return ""
+        return [], False
     name = str(call.get("name") or "")
     if call.get("kind") != "execute" and name != "run_command":
-        return ""
+        return [], False
     for src in (call.get("args"), call.get("rawInput")):
         if not isinstance(src, dict):
             continue
-        commands = src.get("commands")
-        if isinstance(commands, list) and commands:
-            parts: list[str] = []
-            for entry in commands[:8]:
-                if isinstance(entry, dict):
-                    cmd_val = entry.get("command") or entry.get("CommandLine") or entry.get("commandLine") or entry.get("cmd")
-                    if isinstance(cmd_val, str) and cmd_val.strip():
-                        parts.append(cmd_val.strip())
-                elif isinstance(entry, str) and entry.strip():
-                    parts.append(entry.strip())
-            if parts:
-                return "\n".join(parts)
+        if "commands" in src and src["commands"] is not None:
+            commands = src["commands"]
+            if not isinstance(commands, list):
+                return [], True
+            if commands:
+                parts: list[str] = []
+                malformed = False
+                for entry in commands:
+                    if isinstance(entry, dict):
+                        cmd_val = ""
+                        for key in ("command", "CommandLine", "commandLine", "cmd"):
+                            val = entry.get(key)
+                            if isinstance(val, str) and val.strip():
+                                cmd_val = val.strip()
+                                break
+                        if cmd_val:
+                            parts.append(cmd_val)
+                        else:
+                            malformed = True
+                    elif isinstance(entry, str) and entry.strip():
+                        parts.append(entry.strip())
+                    else:
+                        malformed = True
+                if parts or malformed:
+                    return parts, malformed
         for key in ("CommandLine", "commandLine", "command", "cmd"):
             val = src.get(key)
             if isinstance(val, str) and val.strip():
-                return val.strip()
+                return [val.strip()], False
         for k, val in src.items():
             if isinstance(k, str) and k.lower() in ("commandline", "command", "cmd") and isinstance(val, str) and val.strip():
-                return val.strip()
+                return [val.strip()], False
     title = str(call.get("title") or "").strip()
-    return title
+    return ([title], False) if title else ([], False)
+
+
+def _extract_exec_command(call: dict[str, Any]) -> str:
+    """Extract shell command text when AGY asks permission for command execution."""
+    cmds, _ = _extract_exec_commands(call)
+    return "\n".join(cmds)
 
 
 def _permission(
@@ -634,8 +656,22 @@ def _permission(
     if _is_host_bridge_mcp_call(call, active_bridge_servers):
         return allow
     label = str(call.get("title") or call.get("kind") or params.get("toolCallId") or "a tool call")
-    exec_cmd = _extract_exec_command(call)
-    display_label = _sanitize_error_text(exec_cmd)[:240] if (exec_cmd and exec_cmd != label) else label
+    exec_cmds, has_unrepresentable = _extract_exec_commands(call)
+    if has_unrepresentable:
+        logger.warning("agy acp: malformed command batch in permission request; declining")
+        return deny
+    if len(exec_cmds) > 1:
+        joined = _sanitize_error_text(" ; ".join(exec_cmds))
+        if len(joined) > 360:
+            preview = f"{joined[:360]}... (+{len(joined) - 360} chars)"
+        else:
+            preview = joined
+        display_label = f"[{len(exec_cmds)} commands] {preview}"
+    elif len(exec_cmds) == 1:
+        exec_cmd = exec_cmds[0]
+        display_label = _sanitize_error_text(exec_cmd)[:240] if (exec_cmd and exec_cmd != label) else label
+    else:
+        display_label = label
     reason = f"agy wants to run: {display_label}"
     warning = _security_warning(options, call)
     if warning:
@@ -647,18 +683,25 @@ def _permission(
 
         mode = str(_get_approval_mode() or "manual").strip().lower()
         cb = _get_approval_callback()
-        if exec_cmd and mode != "manual":
-            decision = check_all_command_guards(exec_cmd, "local", approval_callback=cb)
-        elif not exec_cmd and mode == "smart" and not warning and call.get("kind") in ("read", "search", "fetch"):
+        if exec_cmds and mode != "manual":
+            decision: dict[str, Any] = {"approved": True}
+            for cmd in exec_cmds:
+                step_decision = check_all_command_guards(cmd, "local", approval_callback=cb)
+                if not isinstance(step_decision, dict) or not step_decision.get("approved"):
+                    return deny
+                decision = step_decision
+        elif not exec_cmds and mode == "smart" and not warning and call.get("kind") in ("read", "search", "fetch"):
             return allow
         else:
             decision = request_tool_approval("agy-acp/tool", reason, approval_callback=cb)
     except Exception:
         logger.warning("agy acp: approval gate failed; declining the request", exc_info=True)
         return deny
-    if not decision.get("approved"):
+    if not isinstance(decision, dict) or not decision.get("approved"):
         return deny
-    if allow_always is not None and (
+    if len(exec_cmds) > 1:
+        decision = {k: v for k, v in decision.items() if k not in ("remember", "scope")}
+    if len(exec_cmds) <= 1 and allow_always is not None and (
         decision.get("remember") or decision.get("scope") in ("session", "always", "permanent")
     ):
         return allow_always
@@ -1440,7 +1483,10 @@ def _run_turn_inner(agent: Any, request: Any) -> dict[str, Any]:
             "When delegating subtasks to subagents, ALWAYS use the bridged `delegate_run` / "
             "`delegate_launch` + `delegate_result` MCP tools (running on the user's configured "
             "Hermes delegation models and tools) instead of built-in `invoke_subagent`. "
-            "Do NOT call `invoke_subagent` while bridged delegation tools are available.\n"
+            "Do NOT call `invoke_subagent` while bridged delegation tools are available. "
+            "For heavy remote ops (SSH/SCP, endpoint probing, large log scans, or multi-step shell "
+            "scripts), prefer offloading them via bridged delegation workers to keep this main "
+            "session lean, fast, and free of repeated full-trajectory safety re-audits.\n"
             "</context-reference>"
         )
 

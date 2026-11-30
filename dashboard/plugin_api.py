@@ -511,9 +511,6 @@ def _origin_matches_trusted(
         elif getattr(app_state, "bound_host", None) is None:
             return
 
-    if trusted_hosts and o_host in trusted_hosts:
-        return
-
     # Hosted plugin IPC strips the outer Host header and replaces it with ``plugin-host``.
     req_state = getattr(request, "state", None)
     if (
@@ -523,10 +520,16 @@ def _origin_matches_trusted(
     ):
         try:
             from hermes_cli.dashboard_auth.prefix import resolve_public_url
-            from hermes_cli.web_server_boundary import _LOOPBACK_HOST_VALUES, public_url_hosts
+            from hermes_cli.web_server_boundary import _LOOPBACK_HOST_VALUES
 
-            if o_host in _LOOPBACK_HOST_VALUES or o_host in public_url_hosts(resolve_public_url()):
+            if o_host in _LOOPBACK_HOST_VALUES:
                 return
+            pub_url = resolve_public_url()
+            pub_parsed = _parse_http_origin(pub_url) if pub_url else None
+            if pub_parsed is not None:
+                pub_port = pub_parsed[2] if pub_parsed[2] is not None else (443 if pub_parsed[0] == "https" else 80)
+                if (o_scheme, o_host, o_eff_port) == (pub_parsed[0], pub_parsed[1], pub_port):
+                    return
         except Exception:
             if o_host in {"localhost", "127.0.0.1", "::1"}:
                 return
@@ -1364,9 +1367,19 @@ def session_account(request: Request = None, session_id: str = ''):
             except Exception:
                 managed_home = None
         try:
-            heat = _load("account_usage", _PLUGIN_DIR).session_cache_heat(str(agy_sid), managed_home)
+            usage_mod = _load("account_usage", _PLUGIN_DIR)
+            heat = usage_mod.session_cache_heat(str(agy_sid), managed_home)
             if heat:
                 payload['cache_heat'] = heat
+            audit_fn = getattr(usage_mod, 'session_audit_health', None)
+            if callable(audit_fn):
+                audit = audit_fn(
+                    str(agy_sid),
+                    managed_home,
+                    last_prompt_tokens=heat.get('last_prompt_tokens') if isinstance(heat, dict) else None,
+                )
+                if audit:
+                    payload['audit_health'] = audit
         except Exception:
             pass
     return payload

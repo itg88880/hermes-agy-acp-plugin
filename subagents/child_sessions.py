@@ -63,16 +63,17 @@ def run_turn(agent, request):
     steer = {'unconfirmed': [], 'missed': []}
     try:
         with ExitStack() as task:
+            real_model = catalog.real_model(request.model)
             tools = {}
             if mode == 'workspace':
                 server, names, permission = task.enter_context(child_worktree.background_workspace(agent, settings))
                 cwd, connect = task.enter_context(child_transport.child_workspace(
-                    workspace_server=server, workspace_names=names))
+                    workspace_server=server, workspace_names=names, model=real_model))
                 tools = {'mcp_servers': [server], 'on_permission': permission}
             else:
-                cwd, connect = task.enter_context(child_transport.child_workspace())
+                cwd, connect = task.enter_context(child_transport.child_workspace(model=real_model))
             result = acp_client.chat_turn(
-                text=request.text, cwd=cwd, session_id=None, model=catalog.real_model(request.model),
+                text=request.text, cwd=cwd, session_id=None, model=real_model,
                 connection_factory=connect, on_session=link,
                 on_text=lambda text: _stream_text(agent, text), cancelled=lambda: agent._interrupt_requested,
                 take_steer=agent._drain_pending_steer,

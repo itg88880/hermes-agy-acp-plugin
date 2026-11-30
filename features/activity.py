@@ -1016,8 +1016,9 @@ class Projector:
                 flat_probe = _strip_timestamps(_extract_multiline_output(raw_output))
                 m_path = _PATH_IN_OUTPUT_RE.search(flat_probe)
                 if m_path:
-                    state["path"] = m_path.group(1)
-                    state["args"]["path"] = state["path"]
+                    safe_path = redact_secrets(m_path.group(1))
+                    state["path"] = safe_path
+                    state["args"]["path"] = safe_path
             is_err = status in ("failed", "cancelled")
             result = _format_native_result(
                 state["name"], state, raw_output, update.get("content"), is_err=is_err, status=status,
