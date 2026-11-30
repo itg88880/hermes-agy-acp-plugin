@@ -82,12 +82,21 @@ class MediaTests(unittest.TestCase):
         # NOTE_PREFIX must not label documents/PDFs as "[Image omitted: "
         self.assertEqual(self.media.NOTE_PREFIX, "[Attachment omitted: ")
         with tempfile.TemporaryDirectory() as td:
-            root = Path(td).resolve()
+            base = Path(td).resolve()
+            fake_home = base / "home"
+            fake_hermes = fake_home / ".hermes"
+            root = base / "project"
+            for d in (fake_home, fake_hermes, root):
+                d.mkdir(parents=True)
             pdf = root / "report.pdf"
             pdf.write_bytes(b"%PDF-1.4\n")
-            blocks_pdf, notices_pdf = self.media.build_prompt(
-                "check", [{"type": "file", "path": str(pdf)}], caps_no_img, cwd=str(root)
-            )
+            with (
+                mock.patch("pathlib.Path.home", return_value=fake_home),
+                mock.patch.object(self.media, "_home", return_value=fake_hermes),
+            ):
+                blocks_pdf, notices_pdf = self.media.build_prompt(
+                    "check", [{"type": "file", "path": str(pdf)}], caps_no_img, cwd=str(root)
+                )
             self.assertEqual(notices_pdf, ("report.pdf (linked, not read)",))
             note_texts = [b["text"] for b in blocks_pdf if b.get("type") == "text" and b["text"] != "check"]
             self.assertEqual(len(note_texts), 1)
@@ -125,12 +134,21 @@ class MediaTests(unittest.TestCase):
     def test_m3_oversized_local_text_degrades_to_resource_link_with_notice(self):
         caps = self.media.Caps(image=True, audio=False, embedded=True, advertised=True)
         with tempfile.TemporaryDirectory() as td:
-            root = Path(td).resolve()
+            base = Path(td).resolve()
+            fake_home = base / "home"
+            fake_hermes = fake_home / ".hermes"
+            root = base / "project"
+            for d in (fake_home, fake_hermes, root):
+                d.mkdir(parents=True)
             big = root / "huge.txt"
             big.write_bytes(b"a" * (self.media.MAX_TEXT_BYTES + 1))
-            blocks, notices = self.media.build_prompt(
-                "read this", [{"type": "file", "path": str(big)}], caps, cwd=str(root)
-            )
+            with (
+                mock.patch("pathlib.Path.home", return_value=fake_home),
+                mock.patch.object(self.media, "_home", return_value=fake_hermes),
+            ):
+                blocks, notices = self.media.build_prompt(
+                    "read this", [{"type": "file", "path": str(big)}], caps, cwd=str(root)
+                )
             links = [b for b in blocks if b.get("type") == "resource_link"]
             self.assertEqual(len(links), 1)
             self.assertEqual(links[0]["uri"], big.as_uri())
