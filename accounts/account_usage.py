@@ -1430,6 +1430,37 @@ def collect_accounts_usage(profile_dir: str | Path, *, store: Any = None) -> dic
     acc_today: dict[str, dict[str, Any]] = {}
     acc_week: dict[str, dict[str, Any]] = {}
     acc_models: dict[str, dict[str, dict[str, Any]]] = {}
+    acc_models_today: dict[str, dict[str, dict[str, Any]]] = {}
+    acc_models_week: dict[str, dict[str, dict[str, Any]]] = {}
+
+    def _add_model_stat(
+        m_map: dict[str, dict[str, Any]],
+        mk: str,
+        reqs: int,
+        total_tok: int,
+        cost: Optional[float],
+    ) -> None:
+        me = m_map.setdefault(mk, {"model": mk, "requests": 0, "total_tokens": 0, "cost_usd": 0.0})
+        me["requests"] += reqs
+        me["total_tokens"] += total_tok
+        if cost is not None:
+            me["cost_usd"] += cost
+
+    def _top_models(m_map: dict[str, dict[str, Any]]) -> list[dict[str, Any]]:
+        ranked = sorted(
+            m_map.values(),
+            key=lambda x: (x["cost_usd"], x["total_tokens"]),
+            reverse=True,
+        )[:4]
+        return [
+            {
+                "model": m["model"],
+                "requests": m["requests"],
+                "total_tokens": m["total_tokens"],
+                "cost_usd": round(m["cost_usd"], 4),
+            }
+            for m in ranked
+        ]
 
     for entry in all_entries:
         acct = entry.get("account_id")
@@ -1440,6 +1471,8 @@ def collect_accounts_usage(profile_dir: str | Path, *, store: Any = None) -> dic
         b_today = acc_today.setdefault(acct, _new_bucket())
         b_week = acc_week.setdefault(acct, _new_bucket())
         m_map = acc_models.setdefault(acct, {})
+        m_map_today = acc_models_today.setdefault(acct, {})
+        m_map_week = acc_models_week.setdefault(acct, {})
 
         saw_any = False
         saw_today = False
@@ -1457,7 +1490,8 @@ def collect_accounts_usage(profile_dir: str | Path, *, store: Any = None) -> dic
                 cr = max(0, int(vec[2] or 0))
                 cw = max(0, int(vec[3] or 0))
                 out = max(0, int(vec[4] or 0))
-                if reqs <= 0 and (inp + cr + cw + out) <= 0:
+                total_tok = inp + cr + cw + out
+                if reqs <= 0 and total_tok <= 0:
                     continue
                 saw_any = True
                 cost, saved = estimate_cost_detail(
@@ -1467,23 +1501,21 @@ def collect_accounts_usage(profile_dir: str | Path, *, store: Any = None) -> dic
                     b_all, requests=reqs, inp=inp, cr=cr, cw=cw, out=out,
                     cost=cost, saved=saved,
                 )
+                _add_model_stat(m_map, mk, reqs, total_tok, cost)
                 if in_today:
                     saw_today = True
                     _add_event(
                         b_today, requests=reqs, inp=inp, cr=cr, cw=cw, out=out,
                         cost=cost, saved=saved,
                     )
+                    _add_model_stat(m_map_today, mk, reqs, total_tok, cost)
                 if in_week:
                     saw_week = True
                     _add_event(
                         b_week, requests=reqs, inp=inp, cr=cr, cw=cw, out=out,
                         cost=cost, saved=saved,
                     )
-                me = m_map.setdefault(mk, {"model": mk, "requests": 0, "total_tokens": 0, "cost_usd": 0.0})
-                me["requests"] += reqs
-                me["total_tokens"] += inp + cr + cw + out
-                if cost is not None:
-                    me["cost_usd"] += cost
+                    _add_model_stat(m_map_week, mk, reqs, total_tok, cost)
         if saw_any:
             b_all["sessions"] += 1
         if saw_today:
@@ -1493,24 +1525,20 @@ def collect_accounts_usage(profile_dir: str | Path, *, store: Any = None) -> dic
 
     by_account: dict[str, dict[str, Any]] = {}
     for acct, b_all in acc_all.items():
-        top_models = sorted(
-            acc_models.get(acct, {}).values(),
-            key=lambda x: (x["cost_usd"], x["total_tokens"]),
-            reverse=True,
-        )[:4]
+        all_models = _top_models(acc_models.get(acct, {}))
+        today_models = _top_models(acc_models_today.get(acct, {}))
+        week_models = _top_models(acc_models_week.get(acct, {}))
+        all_bucket = _finalize_bucket(b_all, fx_rate)
+        today_bucket = _finalize_bucket(acc_today[acct], fx_rate)
+        week_bucket = _finalize_bucket(acc_week[acct], fx_rate)
+        all_bucket["models"] = all_models
+        today_bucket["models"] = today_models
+        week_bucket["models"] = week_models
         by_account[acct] = {
-            "all": _finalize_bucket(b_all, fx_rate),
-            "today": _finalize_bucket(acc_today[acct], fx_rate),
-            "week": _finalize_bucket(acc_week[acct], fx_rate),
-            "models": [
-                {
-                    "model": m["model"],
-                    "requests": m["requests"],
-                    "total_tokens": m["total_tokens"],
-                    "cost_usd": round(m["cost_usd"], 4),
-                }
-                for m in top_models
-            ],
+            "all": all_bucket,
+            "today": today_bucket,
+            "week": week_bucket,
+            "models": all_models,
         }
 
     result = {
@@ -1571,5 +1599,8 @@ def session_cache_heat(
 
 
 def empty_usage(fx_rate: float = _DEFAULT_FX_CNY) -> dict[str, Any]:
-    zero = _finalize_bucket(_new_bucket(), fx_rate)
-    return {"all": zero, "today": dict(zero), "week": dict(zero), "models": []}
+    def _zero():
+        b = _finalize_bucket(_new_bucket(), fx_rate)
+        b["models"] = []
+        return b
+    return {"all": _zero(), "today": _zero(), "week": _zero(), "models": []}

@@ -390,6 +390,7 @@ function Chip({ctx, connection, profile, sessionId, runtimeId}) {
   })
   // The default route answers /quota. A conversation that already ran on an
   // account keeps it, so the chip's numbers must come from the binding below.
+  const sessionBusy = !!useValue(host.state.busy || NULL_ATOM)
   const bindingKey = React.useMemo(() => ['agy-acp-spike', 'session-account', connection, profile, sessionId],
     [connection, profile, sessionId])
   const binding = useQuery({
@@ -397,7 +398,12 @@ function Chip({ctx, connection, profile, sessionId, runtimeId}) {
     queryFn: () => ctx.rest(`/accounts/session?session_id=${encodeURIComponent(sessionId)}`, {timeoutMs: 10_000}),
     // A negative read may predate the first turn. Revisiting that chat should
     // recheck it, including if its first turn finished in the background.
-    enabled: !!sessionId, staleTime: query => query.state.data?.bound ? FIVE_MIN : 30_000,
+    // While a turn is actively running, poll locally every 10s so the 5-min
+    // KV-cache countdown and step hit rate keep up with live PLANNER_RESPONSE steps.
+    enabled: !!sessionId,
+    staleTime: query => sessionBusy ? 0 : (query.state.data?.bound ? FIVE_MIN : 30_000),
+    refetchInterval: query => (sessionBusy && query.state.data?.bound ? 10_000 : false),
+    refetchIntervalInBackground: false,
     retry: false, refetchOnWindowFocus: true
   })
   React.useLayoutEffect(() => {
@@ -575,7 +581,6 @@ function Chip({ctx, connection, profile, sessionId, runtimeId}) {
   // Owned by the CHIP, not the popover: a confirm followed by an immediate
   // dismiss must still settle. Cache writes ride mutationFn, so they land even
   // if the chip unmounts on a connection/profile switch.
-  const sessionBusy = !!useValue(host.state.busy || NULL_ATOM)
   const applyBoundAccountCache = (vars, nextAccountId, nextLabel) => {
     if (!vars.handoffSessionId) return
     const key = ['agy-acp-spike', 'session-account', vars.connection, vars.profile, vars.handoffSessionId]
@@ -1291,7 +1296,9 @@ function AccountRow({account, selectedGroup, accountCount, usageScope, isDefault
   const when = checked ? relativeTime(checked) : '未检查'
   const usage = account.usage?.[usageScope] || account.usage?.all || null
   const hasUsageActivity = !!usage && (usage.requests > 0 || usage.total_tokens > 0)
-  const models = Array.isArray(account.usage?.models) ? account.usage.models : []
+  const models = Array.isArray(usage?.models)
+    ? usage.models
+    : (usageScope === 'all' && Array.isArray(account.usage?.models) ? account.usage.models : [])
   const cny = usage ? fmtCny(usage.cost_cny) : ''
   const tierMeta = tierMetaOf(account.tier)
   const usageDetailTitle = usage ? [
@@ -1450,7 +1457,7 @@ function AccountRow({account, selectedGroup, accountCount, usageScope, isDefault
                   cny && jsx('span', {className: 'ml-1 text-[0.5625rem] font-normal text-(--ui-text-quaternary)', children: cny}, 'cny')
                 ]}, 'cost')
               ]}, 'main'),
-              (typeof usage.cache_hit_pct === 'number' || (usageScope === 'all' && models.length > 0)) && jsxs('div', {
+              (typeof usage.cache_hit_pct === 'number' || models.length > 0) && jsxs('div', {
                 style: {display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '8px', minWidth: 0},
                 className: 'mt-0.5 text-[0.5625rem] text-(--ui-text-quaternary)',
                 children: [
@@ -1458,7 +1465,7 @@ function AccountRow({account, selectedGroup, accountCount, usageScope, isDefault
                     style: {flexShrink: 0, whiteSpace: 'nowrap'},
                     children: `缓存 ${usage.cache_hit_pct}%${usage.cache_saved_usd > 0 ? ` · 省 ${fmtUsd(usage.cache_saved_usd)}` : ''}`
                   }, 'cache'),
-                  usageScope === 'all' && models.length > 0 && jsx('span', {
+                  models.length > 0 && jsx('span', {
                     style: {minWidth: 0, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap', textAlign: 'right'},
                     children: `${models.slice(0, 2).map(m => compactModelName(m.model)).join(' / ')}${models.length > 2 ? ` +${models.length - 2}` : ''}`
                   }, 'models')
