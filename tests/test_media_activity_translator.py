@@ -81,7 +81,8 @@ class MediaTests(unittest.TestCase):
 
         # NOTE_PREFIX must not label documents/PDFs as "[Image omitted: "
         self.assertEqual(self.media.NOTE_PREFIX, "[Attachment omitted: ")
-        with tempfile.TemporaryDirectory() as td:
+        tmp_base = "/tmp" if Path("/tmp").is_dir() else None
+        with tempfile.TemporaryDirectory(dir=tmp_base) as td:
             base = Path(td).resolve()
             fake_home = base / "home"
             fake_hermes = fake_home / ".hermes"
@@ -133,7 +134,8 @@ class MediaTests(unittest.TestCase):
 
     def test_m3_oversized_local_text_degrades_to_resource_link_with_notice(self):
         caps = self.media.Caps(image=True, audio=False, embedded=True, advertised=True)
-        with tempfile.TemporaryDirectory() as td:
+        tmp_base = "/tmp" if Path("/tmp").is_dir() else None
+        with tempfile.TemporaryDirectory(dir=tmp_base) as td:
             base = Path(td).resolve()
             fake_home = base / "home"
             fake_hermes = fake_home / ".hermes"
