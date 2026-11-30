@@ -119,10 +119,10 @@ flowchart LR
 本插件符合 Hermes **Unified Agent+Desktop Package** 结构，通过官方 CLI 安装会自动完成仓库克隆、安全扫描以及 `desktop/plugin.js` 到桌面端目录的同步，无需手动复制文件：
 
 ```bash
-# 安装最新 main 分支
+# 推荐：追踪 main 分支（桌面端「插件」页会自动检测新提交并提示一键升级）
 hermes plugins install itg88880/hermes-agy-acp-plugin
 
-# 或锁定指定稳定版本（推荐生产使用）
+# 可选：锁定指定稳定版本（加 --ref 会固定版本，不再自动提示升级）
 hermes plugins install itg88880/hermes-agy-acp-plugin --ref v0.3.0
 ```
 

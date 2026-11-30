@@ -1532,7 +1532,7 @@ function DegradedChip() {
   })
 }
 
-export default { id: 'agy-acp-spike', name: 'Antigravity 额度', register(ctx) {
+export default { id: 'agy-acp-spike', name: 'Antigravity ACP', register(ctx) {
   if (typeof ctx.onEvent === 'function') {
     ctx.onEvent('session.info', event => {
       const provider = event?.payload?.provider
@@ -1550,7 +1550,7 @@ export default { id: 'agy-acp-spike', name: 'Antigravity 额度', register(ctx) 
     id: 'plan-quota',
     area: STATUSBAR_AREAS?.right || 'statusBar.right',
     order: 125,
-    title: 'Antigravity 额度',
+    title: 'Antigravity 账号与额度',
     render: () => host.state.focusedStoredSessionId && host.state.busy
       ? jsx(FocusedChip, {ctx})
       : jsx(DegradedChip, {})
