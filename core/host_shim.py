@@ -403,7 +403,7 @@ def _patch_inventory(inventory: Any) -> None:
 
         def _wrapped_signed_in(slug: str) -> bool:
             if _is_agy_provider(slug):
-                from . import catalog
+                from ..accounts import catalog
 
                 return bool(catalog._resolve_binary())
             return orig_signed_in(slug)
@@ -486,7 +486,7 @@ def _patch_models_validate(mv: Any) -> None:
         if _is_agy_provider(provider):
             with contextlib.suppress(Exception):
                 from providers import get_provider_profile
-                from . import catalog
+                from ..accounts import catalog
 
                 prof = get_provider_profile(provider)
                 ids, scope = catalog.scoped_listing(None, non_blocking=False)
@@ -509,7 +509,7 @@ def _patch_models_validate(mv: Any) -> None:
 
 
 def _extract_user_turn(original_user_message: Any, user_message: Any) -> tuple[str, tuple[Any, ...]]:
-    from . import media
+    from ..features import media
 
     raw = original_user_message if original_user_message is not None else user_message
     text, parts = media.coerce_message(raw)
@@ -1371,7 +1371,7 @@ def _finalize_deleted_agy_sessions(
     if not matched:
         return
     try:
-        from . import account_usage
+        from ..accounts import account_usage
 
         pdir = Path(profile_dir).resolve()
         # 1. Always snapshot usage into agy-usage-ledger.json BEFORE removing any transcript/DB!
@@ -1544,7 +1544,7 @@ def _clear_agy_rewind_caches(
     if old_agy_sid:
         if profile_dir is not None:
             with contextlib.suppress(Exception):
-                from . import account_usage
+                from ..accounts import account_usage
                 account_usage.snapshot_sessions_before_delete(
                     profile_dir.resolve(),
                     [{"account_id": old_account, "agy_sid": old_agy_sid}],

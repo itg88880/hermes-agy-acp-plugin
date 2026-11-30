@@ -166,44 +166,49 @@ launchctl kickstart -k gui/$(id -u)/ai.hermes.gateway
 ## 目录结构
 
 ```text
-agy-acp-spike/
-├── plugin.yaml                 # Hermes 插件元数据 (kind: model-provider)
-├── __init__.py                 # 插件入口与 provider 注册
-├── host_shim.py                # 零宿主补丁 MetaPathFinder 运行时挂接层
-├── acp_client.py               # ACP stdio JSON-RPC 2.0 客户端、进程池与预热
-├── adapter.py                  # 全轮次适配器、流式链接清洗与消息投影
-├── host_context.py             # 第 1 页前缀冻结、核心记忆/规则与增量水位线
-├── session_instructions.py     # systemPrompt.append 能力协商与降级
-├── host_tools.py               # 按轮次隔离的宿主工具 MCP 桥接与策略门禁
-├── host_tools_transport.py     # Loopback Streamable HTTP MCP 传输层
-├── approval_timer.py           # 审批等待耗时补偿计时器
-├── activity.py                 # ACP 工具/计划事件 → Hermes 原生活动卡片
-├── media.py                    # 多模态附件安全校验与 40 MiB 预算封装
-├── native_compact.py           # 原生 /compress ↔ AGY /compact 桥接
-├── native_usage.py             # 上下文占用、/context 细分与速度持久化
-├── account_runtime.py          # macOS sandbox-exec 账号级隔离沙箱
-├── account_store.py            # SQLite 多账号名册、CAS 切换与会话绑定
-├── account_usage.py            # 递归 ACP 子代理用量汇总、定价账本与缓存热窗
-├── login.py                    # Terminal.app 零凭据捕获原生登录与自动结算
-├── quota_usage.py              # agy -p /usage 零轮次额度探针
-├── quota_windows.py            # 5h / 周额度窗口解析与排序
-├── catalog.py                  # 按账号隔离的模型目录与思考档位折叠
-├── subagent_watch.py           # ACP 子代理监听、双模式偏好与会员标签存储
-├── delegation_bridge.py        # Hermes 委派 MCP 桥接
-├── delegation_transport.py     # 委派桥接 HTTP 传输层
-├── child_sessions.py           # 隔离叶节点子会话执行器
-├── child_transport.py          # codesign 校验与私有 Gemini SSE 中继
-├── child_worktree.py           # Git worktree 隔离边界管理
-├── workspace_tools.py          # O_NOFOLLOW 描述符锚定工作区文件工具
-├── workspace_check.py          # 快照隔离测试执行器
-├── thought_translator.py       # 可选保序流式思维链翻译器（默认关闭）
-├── dashboard/
-│   ├── manifest.json           # Dashboard 路由清单
-│   ├── plugin_api.py           # 额度/账号/用量/设置/缓存热窗 REST API
-│   └── login_routes.py         # 原生登录启动/轮询/取消 REST 路由
+hermes-agy-acp-plugin/
+├── plugin.yaml                     # Hermes 插件元数据 (kind: model-provider)
+├── __init__.py                     # 插件入口与 provider 注册
+├── core/                           # 核心运行时、ACP 协议、零补丁挂载与上下文
+│   ├── host_shim.py                # 零宿主补丁 MetaPathFinder 运行时挂接层
+│   ├── acp_client.py               # ACP stdio JSON-RPC 2.0 客户端、进程池与预热
+│   ├── adapter.py                  # 全轮次适配器、流式链接清洗与消息投影
+│   ├── host_context.py             # 第 1 页前缀冻结、核心记忆/规则与增量水位线
+│   ├── session_instructions.py     # systemPrompt.append 能力协商与降级
+│   ├── host_tools.py               # 按轮次隔离的宿主工具 MCP 桥接与策略门禁
+│   ├── host_tools_transport.py     # Loopback Streamable HTTP MCP 传输层
+│   ├── approval_timer.py           # 审批等待耗时补偿计时器
+│   ├── native_compact.py           # 原生 /compress ↔ AGY /compact 桥接
+│   └── native_usage.py             # 上下文占用、/context 细分与速度持久化
+├── accounts/                       # 多账号沙箱隔离、登录、额度与账本核算
+│   ├── account_runtime.py          # macOS sandbox-exec 账号级隔离沙箱
+│   ├── account_store.py            # SQLite 多账号名册、CAS 切换与会话绑定
+│   ├── account_usage.py            # 递归 ACP 子代理用量汇总、定价账本与缓存热窗
+│   ├── login.py                    # Terminal.app 零凭据捕获原生登录与自动结算
+│   ├── quota_usage.py              # agy -p /usage 零轮次额度探针
+│   ├── quota_windows.py            # 5h / 周额度窗口解析与排序
+│   └── catalog.py                  # 按账号隔离的模型目录与思考档位折叠
+├── subagents/                      # ACP / Hermes 双子代理引擎与隔离工作区
+│   ├── subagent_watch.py           # ACP 子代理监听、双模式偏好与会员标签存储
+│   ├── delegation_bridge.py        # Hermes 委派 MCP 桥接
+│   ├── delegation_transport.py     # 委派桥接 HTTP 传输层
+│   ├── child_sessions.py           # 隔离叶节点子会话执行器
+│   ├── child_transport.py          # codesign 校验与私有 Gemini SSE 中继
+│   ├── child_worktree.py           # Git worktree 隔离边界管理
+│   ├── workspace_tools.py          # O_NOFOLLOW 描述符锚定工作区文件工具
+│   └── workspace_check.py          # 快照隔离测试执行器
+├── features/                       # 活动卡片、多模态附件与可选思维链翻译
+│   ├── activity.py                 # ACP 工具/计划事件 → Hermes 原生活动卡片
+│   ├── media.py                    # 多模态附件安全校验与 40 MiB 预算封装
+│   └── thought_translator.py       # 可选保序流式思维链翻译器（默认关闭）
+├── dashboard/                      # Hermes Dashboard FastAPI 路由
+│   ├── manifest.json               # Dashboard 路由清单
+│   ├── plugin_api.py               # 额度/账号/用量/设置/缓存热窗 REST API
+│   └── login_routes.py             # 原生登录启动/轮询/取消 REST 路由
 ├── desktop/
-│   └── plugin.js               # Hermes Desktop 底栏胶囊、深色气泡与多账号弹窗
-└── MEDIA-ACTIVITY.md           # 媒体附件与活动流协议细节说明
+│   └── plugin.js                   # Hermes Desktop 底栏胶囊、深色气泡与多账号弹窗
+└── docs/
+    └── MEDIA-ACTIVITY.md           # 媒体附件与活动流协议细节说明
 ```
 
 ---

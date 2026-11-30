@@ -40,7 +40,7 @@ import re
 import time
 from typing import Any, Callable, Optional
 
-from . import catalog
+from ..accounts import catalog
 
 logger = logging.getLogger(__name__)
 
@@ -303,7 +303,7 @@ def _end_text_segment(agent: Any, text: str) -> None:
 
 
 def _sanitize_error_text(raw: Any) -> str:
-    from . import activity
+    from ..features import activity
     return activity.sanitize(str(raw or "").strip(), _MAX_ERROR_CHARS)
 
 
@@ -370,7 +370,7 @@ def _security_warning(options: list[dict[str, Any]], call: dict[str, Any]) -> st
             continue
         raw = str(warning.get("message") or warning.get("title") or "").strip()
         if raw:
-            from . import activity
+            from ..features import activity
             return activity.sanitize(raw, _MAX_WARNING_CHARS)
     return ""
 
@@ -797,7 +797,7 @@ def run_turn(agent: Any, request: Any) -> dict[str, Any]:
             "agy-acp was not run: this client cannot carry attachments, so nothing was sent."
         )}
 
-    from .account_runtime import route_for_turn
+    from ..accounts.account_runtime import route_for_turn
     try:
         account_id, home = route_for_turn(state)
     except (ValueError, OSError, RuntimeError):
@@ -861,13 +861,13 @@ def run_turn(agent: Any, request: Any) -> dict[str, Any]:
 
     subagent_mode = "acp"
     with suppress(Exception):
-        from .subagent_watch import get_subagent_mode
+        from ..subagents.subagent_watch import get_subagent_mode
         prof = getattr(getattr(request, "context", None), "profile_home", None)
         subagent_mode = get_subagent_mode(prof)
 
     subagent_watcher: Any = None
     with suppress(Exception):
-        from .subagent_watch import AgySubagentWatcher
+        from ..subagents.subagent_watch import AgySubagentWatcher
         subagent_watcher = AgySubagentWatcher(
             agent,
             parent_agy_sid=str(state.get("session_id") or ""),
@@ -895,7 +895,7 @@ def run_turn(agent: Any, request: Any) -> dict[str, Any]:
     # streaming and SQLite persistence in one place (avoiding double translation).
     if "_hermes_thought_translate_active" not in sys.modules:
         with suppress(Exception):
-            from . import thought_translator as _tt_mod
+            from ..features import thought_translator as _tt_mod
 
             tt_cfg = _tt_mod.load_settings()
             if tt_cfg.get("enabled", True):
@@ -939,7 +939,7 @@ def run_turn(agent: Any, request: Any) -> dict[str, Any]:
             return "".join(pending_thought).strip()
 
     def _on_activity(record: Any) -> None:
-        from . import activity
+        from ..features import activity
         phase = str(getattr(record, "phase", "") or "").strip()
         if phase == "started":
             _flush_thoughts(wait=True)
@@ -1180,7 +1180,7 @@ def run_turn(agent: Any, request: Any) -> dict[str, Any]:
                                   append_ok=append_ok or (plan.stable_delivered_before
                                                           and not plan.repeat_text))
 
-    from .delegation_bridge import close_session_mcp as _close_delegation_mcp, delegation_mcp
+    from ..subagents.delegation_bridge import close_session_mcp as _close_delegation_mcp, delegation_mcp
     from .host_tools import close_session_mcp as _close_host_tools_mcp, host_tools_mcp
 
     def _close_bridges(hsid: str = str(request.session_id or "")) -> None:

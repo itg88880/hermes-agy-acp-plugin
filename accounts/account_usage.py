@@ -1136,7 +1136,7 @@ def cleanup_agy_session_files(
 
     # Evict any idle pooled ACP process holding open handles to this AGY session DB.
     try:
-        from . import acp_client
+        from ..core import acp_client
         for tsid in target_sids:
             acp_client.evict_pooled_session(tsid, close_bridges=True)
     except Exception:

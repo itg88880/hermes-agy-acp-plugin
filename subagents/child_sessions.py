@@ -3,8 +3,9 @@ from __future__ import annotations
 
 from contextlib import ExitStack
 
-from . import acp_client, catalog
-from .adapter import _db_get_config, _db_patch_config, _stream_text
+from ..core import acp_client
+from ..accounts import catalog
+from ..core.adapter import _db_get_config, _db_patch_config, _stream_text
 
 # Attribution only. The interactive session resolver must never resume a disposable leaf under a daily login.
 STATE_KEY = 'agy_acp_leaf_session'

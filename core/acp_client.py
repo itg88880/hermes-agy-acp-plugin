@@ -177,14 +177,33 @@ def _accepts_kw(fn, name):
     return name in params or any(p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values())
 
 
+_SIBLING_SUBPKG = {
+    'account_runtime': 'accounts',
+    'account_store': 'accounts',
+    'account_usage': 'accounts',
+    'catalog': 'accounts',
+    'login': 'accounts',
+    'quota_usage': 'accounts',
+    'quota_windows': 'accounts',
+    'activity': 'features',
+    'media': 'features',
+    'thought_translator': 'features',
+    'subagent_watch': 'subagents',
+    'delegation_bridge': 'subagents',
+    'child_sessions': 'subagents',
+}
+
+
 def _sibling(name):
-    """Import sibling module ``name`` whether loaded as a package or bare module."""
+    """Import sibling plugin module ``name`` across subpackages."""
+    subpkg = _SIBLING_SUBPKG.get(name, 'core')
     if __package__:
+        root_pkg = __package__.rsplit('.', 1)[0] if '.' in __package__ else __package__
         try:
-            return importlib.import_module(f'.{name}', __package__)
+            return importlib.import_module(f'{root_pkg}.{subpkg}.{name}')
         except ImportError:
             pass
-    return importlib.import_module(f'plugins.model-providers.agy-acp-spike.{name}')
+    return importlib.import_module(f'{subpkg}.{name}')
 
 
 def _positive_float(raw, default, *, floor=1.0):

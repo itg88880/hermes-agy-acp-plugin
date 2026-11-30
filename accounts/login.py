@@ -83,13 +83,22 @@ class Unsupported(RuntimeError):
 # keeps their own relative imports (``account_runtime`` -> ``quota_windows``) working.
 
 def _package(name: str) -> str:
-    """The namespace siblings are imported through; registered once so ``from .x`` keeps working."""
-    package = __package__ or _PKG
-    if package not in sys.modules:
-        module = types.ModuleType(package)
-        module.__path__ = [str(_DIR)]  # type: ignore[attr-defined]
-        sys.modules[package] = module
-    return package
+    """The namespace siblings are imported through; registered once so ``from .x`` and ``from ..y`` keep working."""
+    if __package__:
+        return __package__
+    root_pkg = _PKG
+    if root_pkg not in sys.modules:
+        root_mod = types.ModuleType(root_pkg)
+        root_mod.__path__ = [str(_DIR.parent)]  # type: ignore[attr-defined]
+        root_mod.__package__ = root_pkg
+        sys.modules[root_pkg] = root_mod
+    sub_pkg = f'{root_pkg}.accounts'
+    if sub_pkg not in sys.modules:
+        sub_mod = types.ModuleType(sub_pkg)
+        sub_mod.__path__ = [str(_DIR)]  # type: ignore[attr-defined]
+        sub_mod.__package__ = sub_pkg
+        sys.modules[sub_pkg] = sub_mod
+    return sub_pkg
 
 
 def _sibling(name: str):

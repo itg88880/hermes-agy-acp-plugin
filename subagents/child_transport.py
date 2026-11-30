@@ -32,7 +32,7 @@ except ImportError as _exc:
 else:
     _SECRET_SCOPE_IMPORT_ERROR = None
 
-from .acp_client import Connection, RpcFailure
+from ..core.acp_client import Connection, RpcFailure
 
 
 class ChildSetupError(RuntimeError):

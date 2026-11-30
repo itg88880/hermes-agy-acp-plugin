@@ -117,24 +117,50 @@ def _plugin_package() -> types.ModuleType:
     return pkg
 
 
+_MODULE_SUBPKG = {
+    "account_runtime": "accounts",
+    "account_store": "accounts",
+    "account_usage": "accounts",
+    "catalog": "accounts",
+    "login": "accounts",
+    "quota_usage": "accounts",
+    "quota_windows": "accounts",
+    "acp_client": "core",
+    "adapter": "core",
+    "host_context": "core",
+    "host_shim": "core",
+    "native_compact": "core",
+    "native_usage": "core",
+    "subagent_watch": "subagents",
+    "delegation_bridge": "subagents",
+    "child_sessions": "subagents",
+    "activity": "features",
+    "media": "features",
+    "thought_translator": "features",
+}
+
+
 def _load(name: str, directory: Path):
-    """Import a plugin sibling, preferring the shared namespace package."""
+    """Import a plugin module, preferring the shared namespace package."""
     _plugin_package()
+    subpkg = _MODULE_SUBPKG.get(name) if directory == _PLUGIN_DIR else None
+    dotted = f"{subpkg}.{name}" if subpkg else name
+    full = f"{_PKG}.{dotted}"
     try:
-        return importlib.import_module(f"{_PKG}.{name}")
+        return importlib.import_module(full)
     except ModuleNotFoundError as exc:
-        if exc.name not in (f"{_PKG}.{name}", name):
+        if exc.name not in (full, dotted, name):
             raise
-    path = directory / f"{name}.py"
-    spec = importlib.util.spec_from_file_location(f"{_PKG}.{name}", path)
+    path = (directory / subpkg / f"{name}.py") if subpkg else (directory / f"{name}.py")
+    spec = importlib.util.spec_from_file_location(full, path)
     if spec is None or spec.loader is None:
         raise ImportError(f"cannot load {path}")
     module = importlib.util.module_from_spec(spec)
-    sys.modules[f"{_PKG}.{name}"] = module
+    sys.modules[full] = module
     try:
         spec.loader.exec_module(module)
     except Exception:
-        sys.modules.pop(f"{_PKG}.{name}", None)
+        sys.modules.pop(full, None)
         raise
     return module
 

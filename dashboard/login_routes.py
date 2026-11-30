@@ -23,7 +23,7 @@ from fastapi import APIRouter, HTTPException, Request
 from fastapi.responses import JSONResponse
 
 _PKG = '_hermes_agy_acp_spike_runtime'
-_MODULE = f'{_PKG}.login'
+_MODULE = f'{_PKG}.accounts.login'
 
 _LOADED = False
 
@@ -37,10 +37,17 @@ class _Login:
 def login_module():
     if _Login.module is not None:
         return _Login.module
+    plugin_root = Path(__file__).resolve().parent.parent
+    if _PKG not in sys.modules:
+        import types
+        root_mod = types.ModuleType(_PKG)
+        root_mod.__path__ = [str(plugin_root)]  # type: ignore[attr-defined]
+        root_mod.__package__ = _PKG
+        sys.modules[_PKG] = root_mod
     try:
         module = importlib.import_module(_MODULE)
     except ModuleNotFoundError:
-        path = Path(__file__).resolve().parent.parent / 'login.py'
+        path = plugin_root / 'accounts' / 'login.py'
         spec = importlib.util.spec_from_file_location(_MODULE, path)
         if spec is None or spec.loader is None:
             raise ImportError('sign-in driver missing') from None

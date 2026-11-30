@@ -15,15 +15,15 @@ identity survives a slug another provider also serves.
 from providers import register_provider
 from providers.base import ProviderProfile
 
-from . import host_shim
+from .core import host_shim
 host_shim.install()
 
 from agent.turn_runtime_registry import register_native_compactor, register_whole_turn_runtime
 
-from . import catalog
-from .adapter import run_turn
-from .child_sessions import run_turn as run_child_turn
-from .native_compact import compact as native_compact
+from .accounts import catalog
+from .core.adapter import run_turn
+from .subagents.child_sessions import run_turn as run_child_turn
+from .core.native_compact import compact as native_compact
 
 #: The api_mode this plugin owns. Declared on the profile so runtime resolution keeps it (see
 #: ``hermes_cli/runtime_provider_backends._external_process_api_mode``) and registered below so the
@@ -37,7 +37,7 @@ class AgyAcpProfile(ProviderProfile):
     picker_opt_in_package = "agy-acp-spike"
 
     def requires_delegated_worktree(self) -> bool:
-        from .child_sessions import _settings
+        from .subagents.child_sessions import _settings
         return _settings().get('delegated_children') == 'workspace'
 
     def fetch_models(self, **_kwargs) -> list[str] | None:
@@ -57,7 +57,7 @@ class AgyAcpProfile(ProviderProfile):
         ``None`` when the binding is unknown (or when ``non_blocking`` hits a cold cache); the
         caller then keeps the ``agy`` floor and still shows ``scope['note']``.
         """
-        from .adapter import _read_state
+        from .core.adapter import _read_state
 
         ctx = session_ctx if isinstance(session_ctx, dict) else {}
         session_id = str(ctx.get("session_id") or "").strip()
@@ -77,16 +77,16 @@ class AgyAcpProfile(ProviderProfile):
         return catalog.scoped_listing(state, force_refresh=force_refresh, non_blocking=cache_only)
 
     def fetch_account_usage(self, *, base_url=None, api_key=None):
-        from . import quota_usage
+        from .accounts import quota_usage
         return quota_usage.fetch_account_usage()
 
     def picker_usage_note(self, snapshot, existing_warning=None):
-        from . import quota_usage
+        from .accounts import quota_usage
         return quota_usage.format_picker_usage_note(snapshot, existing_warning)
 
     def invalidate_catalog_cache(self) -> None:
         catalog.invalidate()
-        from . import quota_usage
+        from .accounts import quota_usage
         quota_usage.invalidate()
 
     def external_auth_evidence(self):

@@ -105,7 +105,7 @@ def compact(agent: Any, hermes_session_id: str, request: Any = None) -> dict[str
     # The session's OWN cwd: a resumed ACP conversation must join the workspace it was started
     # in (the adapter refuses a mismatch), so the stored value wins over anything current.
     cwd = str(state.get("cwd") or "") or str(getattr(agent, "session_cwd", "") or "") or None
-    from .account_runtime import route_for_turn
+    from ..accounts.account_runtime import route_for_turn
     _, home = route_for_turn(state)
     try:
         result = compact_session(

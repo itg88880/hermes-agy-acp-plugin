@@ -76,7 +76,7 @@ _OPTION_KEYS = frozenset({
 
 def _turn_ttl() -> float:
     try:
-        from .acp_client import turn_timeout_seconds
+        from ..core.acp_client import turn_timeout_seconds
         return max(float(_TURN_TTL), float(turn_timeout_seconds()))
     except Exception:
         return float(_TURN_TTL)

@@ -405,7 +405,7 @@ class AccountStore:
             new_revision = int(conn.execute("SELECT revision FROM active WHERE id = 1").fetchone()["revision"])
             conn.execute("COMMIT")
             try:
-                from .acp_client import evict_all_pooled_sessions
+                from ..core.acp_client import evict_all_pooled_sessions
                 evict_all_pooled_sessions()
             except Exception:
                 pass
