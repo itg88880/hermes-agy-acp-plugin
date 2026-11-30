@@ -155,9 +155,11 @@ class DelegationBridgeTests(unittest.TestCase):
         with self.assertRaises(self.db_mod._Refused):
             run_with_cfg(self._base_cfg(mode="tool-free"))
 
-        # subagent_auto_approve=True in full mode must raise _Refused
+        # subagent_auto_approve=True is allowed in full mode (honoring Hermes config), refused in tool_free mode
+        scope_full = run_with_cfg(self._base_cfg(mode="full", toolsets=["web"], subagent_auto_approve=True))
+        scope_full.close()
         with self.assertRaises(self.db_mod._Refused):
-            run_with_cfg(self._base_cfg(mode="full", toolsets=["web"], subagent_auto_approve=True))
+            run_with_cfg(self._base_cfg(mode="tool_free", subagent_auto_approve=True))
 
     def test_non_full_access_requires_approval(self):
         agent = self._fake_agent()
@@ -187,6 +189,7 @@ class DelegationBridgeTests(unittest.TestCase):
                     "base_url": "https://api.openai.com/v1",
                 },
             ),
+            mock.patch("tools.approval_context._get_approval_mode", return_value="manual"),
             mock.patch("tools.approval.request_tool_approval", return_value={"approved": False, "message": "denied"}) as gate,
         ):
             scope = self.db_mod._Scope(agent, "sess-1")
@@ -343,27 +346,27 @@ class ChildTransportAndWorktreeTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 conn2.send({"method": "session/resume", "params": {"cwd": conn2.cwd, "mcpServers": [], "sessionId": "sid-other"}})
 
-    def test_choose_once_blocks_workspace_test_and_supports_mcp_tool(self):
+    def test_choose_once_supports_mcp_tool_and_rejects_external_servers(self):
         names = frozenset({"workspace_list", "workspace_read", "workspace_write", "workspace_test"})
         opts = [{"optionId": "allow-1", "kind": "allow_once"}]
 
-        # Must NEVER auto-approve workspace_test (legacy or agy 1.5.20)
+        # Rejects non-workspace MCP servers or shell execute calls
         self.assertIsNone(self.cw_mod.choose_once({
-            "toolCall": {"kind": "other", "title": "Run mcp_hermes_workspace_workspace_test", "name": "mcp_hermes_workspace_workspace_test"},
+            "toolCall": {"kind": "execute", "title": "Run mcp_hermes_workspace_workspace_test", "name": "run_command"},
             "options": opts,
         }, names))
         self.assertIsNone(self.cw_mod.choose_once({
-            "toolCall": {"kind": "other", "name": "mcp_tool", "rawInput": {"serverName": "hermes_workspace", "toolName": "workspace_test"}},
+            "toolCall": {"kind": "other", "name": "mcp_tool", "rawInput": {"serverName": "other_srv", "toolName": "workspace_test"}},
             "options": opts,
         }, names))
 
-        # Must auto-approve legacy workspace_read & agy 1.5.20 mcp_tool workspace_write
+        # Loopback bridge forwards workspace_* to Hermes host perform(), where Hermes's approval mode decides
         self.assertEqual(self.cw_mod.choose_once({
             "toolCall": {"kind": "other", "title": "Run mcp_hermes_workspace_workspace_read", "name": "mcp_hermes_workspace_workspace_read"},
             "options": opts,
         }, names), "allow-1")
         self.assertEqual(self.cw_mod.choose_once({
-            "toolCall": {"kind": "other", "name": "mcp_tool", "rawInput": {"serverName": "hermes_workspace", "toolName": "workspace_write"}},
+            "toolCall": {"kind": "other", "name": "mcp_tool", "rawInput": {"serverName": "hermes_workspace", "toolName": "workspace_test"}},
             "options": opts,
         }, names), "allow-1")
 

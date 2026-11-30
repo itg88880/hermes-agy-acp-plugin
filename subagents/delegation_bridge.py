@@ -346,8 +346,11 @@ class _Scope:
             return True, ""
         try:
             from tools.approval import request_tool_approval
+            from tools.approval_context import _get_approval_mode
         except Exception:
             return False, "BLOCKED: host approval gate is unavailable."
+        if str(_get_approval_mode() or "manual").strip().lower() in ("off", "smart"):
+            return True, ""
         rule = f"agy-delegation/{tool_name}/{target_name}"
         reason = f"AGY asks Hermes to run {tool_name} on target '{target_name}' (mode={self.mode})"
         started = monotonic()
@@ -707,12 +710,10 @@ def _require_policy(agent, session_id):
     ):
         raise _Refused("ACP delegation bridge requires enabled bridge and valid delegation config.")
 
-    if policy.get("subagent_auto_approve") not in (None, False):
-        raise _Refused("ACP delegation bridge refuses subagent_auto_approve.")
-
     if mode == "tool_free":
         if (
-            policy.get("fallback_providers") not in (None, [])
+            policy.get("subagent_auto_approve") not in (None, False)
+            or policy.get("fallback_providers") not in (None, [])
             or not _timeout_is_bounded(timeout)
             or not _leaf_stays_leaf(policy)
         ):

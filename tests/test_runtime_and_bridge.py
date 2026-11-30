@@ -663,8 +663,9 @@ class TestPermissionGateAndHostToolsSecurity(unittest.TestCase):
             self.assertFalse(adapter._is_host_bridge_mcp_call(evil, active), f"must reject {evil!r}")
         self.assertFalse(adapter._is_host_bridge_mcp_call({"name": "mcp_tool", "args": {"serverName": "host_tools_deadbeef", "name": "skill_view"}}, frozenset()))
 
-        # Verify _permission sends execute # host_tools through request_tool_approval and denies when rejected
-        with patch("tools.approval.request_tool_approval", return_value={"approved": False}) as mock_approve, \
+        # Verify _permission syncs with Hermes 3-mode approval (manual -> request_tool_approval; smart -> check_all_command_guards)
+        with patch("tools.approval_context._get_approval_mode", return_value="manual"), \
+             patch("tools.approval.request_tool_approval", return_value={"approved": False}) as mock_approve, \
              patch("tools.terminal_tool._get_approval_callback", return_value=None):
             choice = adapter._permission(
                 SimpleNamespace(),
@@ -677,6 +678,21 @@ class TestPermissionGateAndHostToolsSecurity(unittest.TestCase):
             )
             self.assertEqual(choice, "deny")
             mock_approve.assert_called_once()
+
+        with patch("tools.approval_context._get_approval_mode", return_value="smart"), \
+             patch("tools.approval.check_all_command_guards", return_value={"approved": True}) as mock_smart, \
+             patch("tools.terminal_tool._get_approval_callback", return_value=None):
+            choice_smart = adapter._permission(
+                SimpleNamespace(),
+                {
+                    "toolCallId": "tc2",
+                    "toolCall": {"kind": "execute", "name": "run_command", "args": {"commandLine": "pytest -q"}},
+                    "options": [{"kind": "allow_once", "optionId": "allow"}, {"kind": "reject_once", "optionId": "deny"}],
+                },
+                active,
+            )
+            self.assertEqual(choice_smart, "allow")
+            mock_smart.assert_called_once()
 
     def test_host_tools_sessions_default_off_and_update_gating_and_delete_no_remember(self):
         with tempfile.TemporaryDirectory() as tmp:

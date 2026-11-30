@@ -541,12 +541,29 @@ def _is_host_bridge_mcp_call(
     return False
 
 
+def _extract_exec_command(call: dict[str, Any]) -> str:
+    """Extract shell command text when AGY asks permission for command execution."""
+    if not isinstance(call, dict):
+        return ""
+    name = str(call.get("name") or "")
+    if call.get("kind") != "execute" and name != "run_command":
+        return ""
+    for src in (call.get("args"), call.get("rawInput")):
+        if isinstance(src, dict):
+            for key in ("commandLine", "command", "cmd"):
+                val = src.get(key)
+                if isinstance(val, str) and val.strip():
+                    return val.strip()
+    title = str(call.get("title") or "").strip()
+    return title
+
+
 def _permission(
     agent: Any,
     params: dict[str, Any],
     active_bridge_servers: set[str] | frozenset[str] = frozenset(),
 ) -> Optional[str]:
-    """Answer one ACP permission request through Hermes' human approval gate."""
+    """Answer one ACP permission request synced with Hermes' approval mode (manual / smart / off)."""
     options = [o for o in (params.get("options") or []) if isinstance(o, dict)]
     tool_call = params.get("toolCall")
     call = tool_call if isinstance(tool_call, dict) else {}
@@ -560,16 +577,23 @@ def _permission(
         return allow
     label = str(call.get("title") or call.get("kind") or params.get("toolCallId") or "a tool call")
     reason = f"agy wants to run: {label}"
-    if warning := _security_warning(options, call):
+    warning = _security_warning(options, call)
+    if warning:
         reason += f" — Warning: {warning}"
     try:
-        from tools.approval import request_tool_approval
+        from tools.approval import check_all_command_guards, request_tool_approval
+        from tools.approval_context import _get_approval_mode
         from tools.terminal_tool import _get_approval_callback
 
-        decision = request_tool_approval(
-            "agy-acp/tool", reason,
-            approval_callback=_get_approval_callback(),
-        )
+        mode = str(_get_approval_mode() or "manual").strip().lower()
+        cb = _get_approval_callback()
+        exec_cmd = _extract_exec_command(call)
+        if exec_cmd and mode != "manual":
+            decision = check_all_command_guards(exec_cmd, "local", approval_callback=cb)
+        elif not exec_cmd and mode == "smart" and not warning and call.get("kind") in ("read", "search", "fetch"):
+            return allow
+        else:
+            decision = request_tool_approval("agy-acp/tool", reason, approval_callback=cb)
     except Exception:
         logger.warning("agy acp: approval gate failed; declining the request", exc_info=True)
         return deny

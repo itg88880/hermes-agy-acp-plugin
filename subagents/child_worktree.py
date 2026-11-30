@@ -13,7 +13,7 @@ from .delegation_transport import open_mcp
 WIRE_PREFIX = 'Run mcp_hermes_workspace_'
 TOOLS = {'workspace_list': 'read_file', 'workspace_read': 'read_file',
          'workspace_write': 'write_file', 'workspace_test': 'terminal'}
-_AUTO_APPROVE_TOOLS = frozenset({'workspace_list', 'workspace_read', 'workspace_write'})
+_AUTO_APPROVE_TOOLS = frozenset(TOOLS)
 
 
 class WorkspaceGrantError(ValueError):
@@ -108,12 +108,35 @@ def background_workspace(agent, settings):
             raise WorkspaceGrantError('Unexpected AGY workspace tool registered.')
         scope = copy_context()
         def perform(name, args):
+            import shlex
             from tools.hosted_tool_policy import hosted_tool_refusal
 
             required = TOOLS.get(name)
             if (finished.is_set() or not required or name not in schemas or required not in allowed_tools(agent)
                     or hosted_tool_refusal(required)):
                 return {'error': 'OUTSIDE_TASK_GRANT'}
+            if name == 'workspace_test':
+                try:
+                    from tools.approval import check_all_command_guards, request_tool_approval
+                    from tools.approval_context import _get_approval_mode
+                    from tools.terminal_tool import _get_approval_callback
+
+                    mode = str(_get_approval_mode() or 'manual').strip().lower()
+                    cb = _get_approval_callback()
+                    argv_list = [str(x) for x in (settings.get('child_test_argv') or ())]
+                    cmd_str = shlex.join(argv_list) if argv_list else 'workspace_test'
+                    if mode == 'manual':
+                        decision = request_tool_approval(
+                            'agy-workspace/test',
+                            f'AGY subagent wants to run workspace_test: {cmd_str}',
+                            approval_callback=cb,
+                        )
+                    else:
+                        decision = check_all_command_guards(cmd_str, 'local', approval_callback=cb)
+                except Exception:
+                    return {'error': 'NOT_APPROVED'}
+                if not isinstance(decision, dict) or not decision.get('approved'):
+                    return {'error': 'NOT_APPROVED'}
             return handler(name, args)
         with open_mcp(schemas, lambda name,args: scope.copy().run(perform,name,args), name='hermes_workspace') as server:
             try:
