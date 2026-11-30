@@ -1081,6 +1081,11 @@ def _patch_session_usage(su: Any) -> None:
     su.snapshot_usage = _wrapped_snapshot_usage
 
 
+def _safe_publish_resume_usage(publish: Any, sid: str, payload: dict[str, Any]) -> None:
+    with contextlib.suppress(Exception):
+        publish(sid, payload, event_type="session.usage")
+
+
 def _patch_session_controls(sc: Any) -> None:
     conn_cls = getattr(sc, "AuthorityConnection", None)
     orig_resume = getattr(conn_cls, "resume", None) if conn_cls is not None else None
@@ -1089,14 +1094,32 @@ def _patch_session_controls(sc: Any) -> None:
 
     async def _wrapped_resume(self, ref, params):
         res = await orig_resume(self, ref, params)
-        if isinstance(res, dict) and "usage" not in res:
+        if isinstance(res, dict):
             info = res.get("info")
             usage = info.get("usage") if isinstance(info, dict) else None
-            if isinstance(usage, dict) and usage:
-                # Mirror `info.usage` onto top-level `usage` so Desktop's synthetic
-                # `session.info` event (CanonicalDesktopProtocol.snapshotResult) populates
-                # `state.usage` even when a session resumes inside a secondary/split tile.
-                res["usage"] = usage
+            sid = res.get("session_id") or getattr(ref, "session_id", None)
+            if isinstance(usage, dict) and usage and isinstance(sid, str) and sid:
+                # Never add top-level `usage` to `res` (CanonicalSnapshot forbids extra keys).
+                # Emit a contract-valid `session.usage` event right after resume settles so
+                # secondary/split Desktop tiles populate `state.usage` cleanly.
+                authority = getattr(self, "authority", None)
+                sessions = getattr(authority, "sessions", None) if authority is not None else None
+                live = sessions.get(sid) if isinstance(sessions, dict) else None
+                stream = getattr(live, "event_stream", None) if live is not None else None
+                publish = getattr(stream, "publish", None) if stream is not None else None
+                if callable(publish):
+                    payload = {"usage": dict(usage)}
+                    try:
+                        loop = asyncio.get_running_loop()
+                        loop.call_later(
+                            0.05,
+                            _safe_publish_resume_usage,
+                            publish,
+                            sid,
+                            payload,
+                        )
+                    except RuntimeError:
+                        _safe_publish_resume_usage(publish, sid, payload)
         return res
 
     _wrapped_resume._agy_shimmed = True  # type: ignore[attr-defined]
