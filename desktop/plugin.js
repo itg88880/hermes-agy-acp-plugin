@@ -575,11 +575,22 @@ function Chip({ctx, connection, profile, sessionId, runtimeId}) {
   // Owned by the CHIP, not the popover: a confirm followed by an immediate
   // dismiss must still settle. Cache writes ride mutationFn, so they land even
   // if the chip unmounts on a connection/profile switch.
+  const sessionBusy = useStore(host.state.busy)
+  const applyBoundAccountCache = (vars, nextAccountId, nextLabel) => {
+    if (!vars.handoffSessionId) return
+    const key = ['agy-acp-spike', 'session-account', vars.connection, vars.profile, vars.handoffSessionId]
+    queryClient.setQueryData(key, prev => {
+      if (!prev || typeof prev !== 'object') return prev
+      return {...prev, bound: true, account_id: nextAccountId, label: nextLabel, missing: false}
+    })
+    queryClient.invalidateQueries({queryKey: key, exact: true})
+  }
   const selectAccount = useMutation({
     mutationFn: async vars => {
+      const body = {account_id: vars.accountId, expected_revision: vars.revision, confirmed: true}
+      if (vars.handoffSessionId) body.handoff_session_id = vars.handoffSessionId
       const data = await ctx.rest('/accounts/select', {
-        method: 'POST', timeoutMs: 25_000,
-        body: {account_id: vars.accountId, expected_revision: vars.revision, confirmed: true}
+        method: 'POST', timeoutMs: 25_000, body
       })
       if (data && typeof data === 'object' && Array.isArray(data.accounts)) {
         queryClient.setQueryData(['agy-acp-spike', 'accounts', vars.connection, vars.profile], data)
@@ -588,15 +599,20 @@ function Chip({ctx, connection, profile, sessionId, runtimeId}) {
         queryClient.invalidateQueries({queryKey: ['agy-acp-spike', 'accounts', vars.connection, vars.profile]})
       }
       queryClient.invalidateQueries({queryKey: ['agy-acp-spike', 'plan-quota', vars.connection, vars.profile]})
-      if (data?.changed !== false) invalidateDefaultModelOptions(queryClient, vars)
+      if (data?.handoff?.changed) applyBoundAccountCache(vars, data.handoff.account_id || vars.accountId, data.handoff.label || vars.label)
+      if (data?.changed !== false || data?.handoff?.changed) invalidateDefaultModelOptions(queryClient, vars)
       return data
     },
-    onSuccess: (_data, vars) => {
+    onSuccess: (data, vars) => {
       if (!scoped(vars)) return
+      if (data?.handoff?.changed) {
+        setNotice({kind: 'success', text: `已切至 ${vars.label} 并接力本会话（原轨迹无损迁移，热窗内可续吃缓存）。`})
+        return
+      }
       const stays = vars.boundId
         ? vars.boundId === vars.accountId
           ? '本会话一致'
-          : `本会话仍锁定 ${shortAccountTag(vars.boundLabel) || vars.boundLabel}`
+          : `本会话仍留在 ${shortAccountTag(vars.boundLabel) || vars.boundLabel}`
         : ''
       setNotice({kind: 'success', text: `默认已切至 ${vars.label}${stays ? `（${stays}）` : ''}，新会话生效。`})
     },
@@ -608,6 +624,32 @@ function Chip({ctx, connection, profile, sessionId, runtimeId}) {
       } else {
         setNotice({kind: 'error', text: `切换失败：${errorText(error)}。选择已保留，可重试。`})
       }
+    }
+  })
+  const handoffAccount = useMutation({
+    mutationFn: async vars => {
+      const data = await ctx.rest('/accounts/handoff', {
+        method: 'POST', timeoutMs: 25_000,
+        body: {session_id: vars.handoffSessionId, account_id: vars.accountId}
+      })
+      if (data?.changed) applyBoundAccountCache(vars, data.account_id || vars.accountId, data.label || vars.label)
+      queryClient.invalidateQueries({queryKey: ['agy-acp-spike', 'accounts', vars.connection, vars.profile]})
+      queryClient.invalidateQueries({queryKey: ['agy-acp-spike', 'plan-quota', vars.connection, vars.profile]})
+      if (data?.changed) invalidateDefaultModelOptions(queryClient, vars)
+      return data
+    },
+    onSuccess: (data, vars) => {
+      if (!scoped(vars)) return
+      setNotice({
+        kind: 'success',
+        text: data?.changed
+          ? `本会话已无损迁至 ${vars.label}，下轮对话直接续聊（热窗内可续吃缓存）。`
+          : `本会话当前已在 ${vars.label}。`
+      })
+    },
+    onError: (error, vars) => {
+      if (!scoped(vars)) return
+      setNotice({kind: 'error', text: `本会话接力失败：${errorText(error)}`})
     }
   })
   const changeOpen = next => { setOpen(next); if (next) setNotice(null) }
@@ -677,14 +719,14 @@ function Chip({ctx, connection, profile, sessionId, runtimeId}) {
         onPickGroup: name => { select(name); ctx.storage.set('quotaGroup', name) },
         usageScope, onPickUsageScope: s => { setUsageScope(s); ctx.storage.set('usageScope', s) },
         activeFallback: query.data?.active_id || null, quotaLabel: query.data?.label || null,
-        onChanged: invalidateQuota, select: selectAccount, notice, setNotice, scoped,
+        onChanged: invalidateQuota, select: selectAccount, handoff: handoffAccount, sessionBusy, notice, setNotice, scoped,
         binding: binding.data || null, boundId, boundLabel, boundRow, bindingKnown, bindingUnknown,
         cacheHeat, sessionId, runtimeId, contentRef
       })}, 'content')
   ]})
 }
 
-function AccountPopover({ctx, connection, profile, titleId, groups, selected, onPickGroup, usageScope, onPickUsageScope, activeFallback, quotaLabel, onChanged, select, notice, setNotice, scoped, binding, boundId, boundLabel, boundRow, bindingKnown, bindingUnknown, cacheHeat, sessionId, runtimeId, contentRef}) {
+function AccountPopover({ctx, connection, profile, titleId, groups, selected, onPickGroup, usageScope, onPickUsageScope, activeFallback, quotaLabel, onChanged, select, handoff, sessionBusy, notice, setNotice, scoped, binding, boundId, boundLabel, boundRow, bindingKnown, bindingUnknown, cacheHeat, sessionId, runtimeId, contentRef}) {
   const hasSession = !!sessionId
   const scope = scopeKey(connection, profile)
   const [stagedId, setStagedId] = React.useState(null)
@@ -695,7 +737,7 @@ function AccountPopover({ctx, connection, profile, titleId, groups, selected, on
   const attemptRef = React.useRef(attempt)
   attemptRef.current = attempt
   const sent = React.useRef(false)
-  React.useEffect(() => { if (!select.isPending) sent.current = false })
+  React.useEffect(() => { if (!select.isPending && !handoff.isPending) sent.current = false })
   React.useEffect(() => { if (notice?.kind === 'success') setStagedId(null) }, [notice])
   const setAttempt = value => {
     attemptRef.current = value
@@ -807,10 +849,10 @@ function AccountPopover({ctx, connection, profile, titleId, groups, selected, on
     }
   }, [accounts, stagedId])
   React.useEffect(() => {
-    if (stagedId && stagedId === activeId) {
+    if (stagedId && stagedId === activeId && (!boundId || stagedId === boundId)) {
       setStagedId(null)
     }
-  }, [activeId, stagedId])
+  }, [activeId, boundId, stagedId])
 
   const applyLoginResult = (prev, res, {fromCancel = false} = {}) => {
     const status = String(res?.status || prev?.status || 'running')
@@ -876,10 +918,14 @@ function AccountPopover({ctx, connection, profile, titleId, groups, selected, on
     return () => { stop = true; clearTimeout(timer) }
   }, [attempt?.id, attempt?.status])
 
-  const busy = select.isPending || loginPending || cancelPending
-  const canConfirm = !!staged && staged.id !== activeId && revision !== undefined && revision !== null && !busy && !roster.isFetching
+  const busy = select.isPending || handoff.isPending || loginPending || cancelPending
+  const canConfirmDefault = !!staged && staged.id !== activeId && revision !== undefined && revision !== null && !busy && !roster.isFetching
+  const canHandoffToStaged = !!staged && !!boundId && !binding?.missing && staged.id !== boundId && !busy && !sessionBusy && !roster.isFetching
+  const stagedShort = staged ? (shortAccountTag(staged.email || staged.label) || staged.email || staged.label) : ''
   const confirmLabel = staged ? `确认切换到 ${staged.email || staged.label}` : '确认切换'
-  const showConfirm = (!!staged && staged.id !== activeId) || (!!activeId && !!accounts.length && !active)
+  const showSwitchAndHandoff = !!staged && staged.id !== activeId && !!boundId && !binding?.missing && staged.id !== boundId
+  const showHandoffOnly = !!staged && staged.id === activeId && !!boundId && !binding?.missing && staged.id !== boundId
+  const showConfirm = (!!staged && staged.id !== activeId) || showHandoffOnly || (!!activeId && !!accounts.length && !active)
 
   // Arrow keys move real focus between rows and stage as they go (radio semantics); Enter then
   // still needs the explicit confirm button, so a keyboard pass never switches by accident.
@@ -897,9 +943,17 @@ function AccountPopover({ctx, connection, profile, titleId, groups, selected, on
     if (id) { setNotice(null); setStagedId(id) }
   }
 
-  const confirm = () => {
-    if (!canConfirm || sent.current || !scoped({connection, profile}) ||
-        host.state.focusedStoredSessionId.get() !== sessionId || host.state.focusedSessionId.get() !== runtimeId) return
+  const sameFocus = () => {
+    if (!scoped({connection, profile})) return false
+    if (host.state.focusedStoredSessionId.get() !== sessionId) return false
+    const liveFocused = host.state.focusedSessionId.get()
+    if (liveFocused && runtimeId && liveFocused !== runtimeId) return false
+    return true
+  }
+
+  const confirm = ({withHandoff = false} = {}) => {
+    if (!canConfirmDefault || sent.current || !sameFocus()) return
+    if (withHandoff && !canHandoffToStaged) return
     sent.current = true
     setNotice(null)
     const unboundSessionIds = []
@@ -908,7 +962,19 @@ function AccountPopover({ctx, connection, profile, titleId, groups, selected, on
     }
     select.mutate({
       accountId: staged.id, revision, label: staged.email || staged.label || staged.id, connection, profile,
-      boundId, boundLabel: boundEmail || boundLabel || null, unboundSessionIds
+      boundId, boundLabel: boundEmail || boundLabel || null, unboundSessionIds,
+      handoffSessionId: withHandoff ? sessionId : null
+    })
+  }
+
+  const triggerHandoff = target => {
+    if (!target || !sessionId || !boundId || binding?.missing || target.id === boundId || busy || sessionBusy || sent.current || !sameFocus()) return
+    sent.current = true
+    setNotice(null)
+    handoff.mutate({
+      accountId: target.id, label: target.email || target.label || target.id,
+      connection, profile, handoffSessionId: sessionId,
+      unboundSessionIds: typeof runtimeId === 'string' && runtimeId ? [runtimeId] : []
     })
   }
 
@@ -1000,12 +1066,31 @@ function AccountPopover({ctx, connection, profile, titleId, groups, selected, on
     ]}, 'header'),
     showScopeBanner && (boundId || (hasSession && bindingUnknown)
       ? jsxs('div', {'data-agy-scope-summary': boundId ? 'bound' : 'unknown', role: 'status',
-          style: {fontSize: '10.5px', padding: '4px 8px', margin: '0 10px 6px', borderRadius: '4px', background: 'var(--ui-bg-quaternary)', color: 'var(--ui-text-secondary)'},
+          style: {
+            display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '8px',
+            fontSize: '10.5px', padding: '4px 8px', margin: '0 10px 6px', borderRadius: '4px',
+            background: 'var(--ui-bg-quaternary)', color: 'var(--ui-text-secondary)'
+          },
           children: [
-          jsx('span', {className: 'font-medium text-(--ui-text-primary)', children: '本会话锁定 '}, 'label'),
-          boundId
-            ? jsx('span', {children: `${boundEmail || boundLabel || MISSING_LABEL}${binding?.missing ? '（已移除）' : ' · 切换默认仅对新会话生效'}`}, 'value')
-            : jsx('span', {children: '归属读取失败；下面展示新聊天默认账号。'}, 'value')
+          jsxs('div', {style: {minWidth: 0, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap'}, children: [
+            jsx('span', {className: 'font-medium text-(--ui-text-primary)', children: '本会话：'}, 'label'),
+            boundId
+              ? jsx('span', {children: `${shortAccountTag(boundEmail || boundLabel) || boundEmail || boundLabel || MISSING_LABEL}${binding?.missing ? '（已移除）' : ''}`}, 'value')
+              : jsx('span', {children: '归属读取失败；下面展示新聊天默认账号。'}, 'value')
+          ]}, 'scope-text'),
+          sessionDiffers && !binding?.missing && active && jsx('button', {
+            type: 'button', 'data-agy-handoff-default': '',
+            disabled: busy || sessionBusy,
+            title: sessionBusy ? '回复进行中，结束后可切号接力' : `将本会话轨迹无损迁至默认账号 ${active.email || active.label}（热窗内可续吃缓存）`,
+            onClick: () => triggerHandoff(active),
+            style: {
+              flexShrink: 0, fontSize: '10px', lineHeight: '16px', padding: '0 6px', borderRadius: '3px',
+              border: '1px solid var(--ui-stroke-secondary)', background: 'var(--ui-bg-primary)',
+              color: sessionBusy ? 'var(--ui-text-quaternary)' : 'var(--ui-text-primary)',
+              cursor: (busy || sessionBusy) ? 'not-allowed' : 'pointer'
+            },
+            children: handoff.isPending ? '迁移中…' : '迁至默认'
+          }, 'handoff-def')
         ]}, 'scope-summary')
       : jsxs('div', {'data-agy-scope-summary': 'unbound',
           style: {fontSize: '10.5px', padding: '4px 8px', margin: '0 10px 6px', borderRadius: '4px', background: 'var(--ui-bg-quaternary)', color: 'var(--ui-text-secondary)'},
@@ -1088,7 +1173,8 @@ function AccountPopover({ctx, connection, profile, titleId, groups, selected, on
           disabled: busy,
           onStage: () => {
             setNotice(null)
-            setStagedId(a.id === activeId ? null : a.id)
+            const alreadyBoth = a.id === activeId && (!boundId || a.id === boundId)
+            setStagedId(alreadyBoth ? null : (stagedId === a.id ? null : a.id))
           },
           onCycleTier: () => {
             if (setAccountTier.isPending) return
@@ -1117,8 +1203,43 @@ function AccountPopover({ctx, connection, profile, titleId, groups, selected, on
         style: {wordBreak: 'break-word', whiteSpace: 'normal'},
         className: `mb-1.5 text-[0.6875rem] ${notice?.kind === 'error' ? 'text-destructive' : 'text-(--ui-text-secondary)'}`, children: message}, 'message'),
       conflict && jsx('div', {className: 'mb-1 text-[0.625rem] text-amber-600 dark:text-amber-300', children: '版本已更新，确认按钮只在读取到最新列表后可用。'}, 'conflict'),
-      showConfirm && jsx(Button, {variant: 'default', size: 'sm', type: 'button', className: 'mb-2 w-full', 'data-agy-confirm': '',
-        disabled: !canConfirm, onClick: confirm, children: select.isPending ? '切换中…' : confirmLabel}, 'confirm'),
+      showConfirm && (showSwitchAndHandoff
+        ? jsxs('div', {className: 'mb-2 flex items-center gap-1.5', children: [
+            jsx(Button, {
+              variant: 'default', size: 'sm', type: 'button', style: {flex: 1, minWidth: 0},
+              'data-agy-confirm-handoff': '',
+              disabled: !canConfirmDefault || !canHandoffToStaged,
+              title: sessionBusy ? '回复进行中，结束后可切号接力' : `切换默认至 ${staged.email || staged.label}，并无损迁移本会话轨迹（热窗内可续吃缓存）`,
+              onClick: () => confirm({withHandoff: true}),
+              children: select.isPending ? '切换接力中…' : `切至 ${stagedShort} 并接力`
+            }, 'confirm-handoff'),
+            jsx(Button, {
+              variant: 'outline', size: 'sm', type: 'button', style: {flexShrink: 0},
+              'data-agy-confirm': '',
+              disabled: !canConfirmDefault,
+              title: '仅修改新会话默认账号，保留当前会话在原账号',
+              onClick: () => confirm({withHandoff: false}),
+              children: '仅切默认'
+            }, 'confirm-default-only')
+          ]}, 'confirm-pair')
+        : showHandoffOnly
+          ? jsx(Button, {
+              variant: 'default', size: 'sm', type: 'button', className: 'mb-2 w-full',
+              'data-agy-handoff-only': '',
+              disabled: !canHandoffToStaged,
+              title: sessionBusy ? '回复进行中，结束后可切号接力' : `将本会话轨迹无损迁至 ${staged.email || staged.label}（热窗内可续吃缓存）`,
+              onClick: () => triggerHandoff(staged),
+              children: handoff.isPending ? '迁移接力中…' : `将本会话迁至 ${stagedShort}（接力续聊）`
+            }, 'handoff-only')
+          : jsx(Button, {
+              variant: 'default', size: 'sm', type: 'button', className: 'mb-2 w-full', 'data-agy-confirm': '',
+              disabled: !canConfirmDefault, onClick: () => confirm({withHandoff: false}),
+              children: select.isPending ? '切换中…' : confirmLabel
+            }, 'confirm')),
+      sessionBusy && (showSwitchAndHandoff || showHandoffOnly) && jsx('div', {
+        className: 'mb-1.5 text-[0.625rem] text-amber-600 dark:text-amber-300',
+        children: '当前回复进行中，等本轮结束后可一键切号接力。'
+      }, 'busy-handoff-note'),
       jsxs('div', {
         className: 'flex items-center justify-between gap-2',
         children: [

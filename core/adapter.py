@@ -824,6 +824,10 @@ def run_turn(agent: Any, request: Any) -> dict[str, Any]:
             "session_id": str(session_id), "cwd": effective_cwd,
             "provider": agent.provider, "model": request.model, "account_id": account_id,
         }
+        # Preserve cross-account handoff accounting offsets across subsequent turns.
+        for _hk in ("usage_step_offset", "handoff_splits", "handoff_child_sids"):
+            if _hk in state:
+                next_state[_hk] = state[_hk]
         pending_state.clear()
         pending_state.update(next_state)
         if subagent_watcher is not None:

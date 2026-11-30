@@ -885,11 +885,16 @@ def _session_days_from_source(
     session_ts_ms: Optional[int],
     managed_home: Optional[Path],
     extra_child_sids: tuple[str, ...] | list[str] = (),
+    start_step: int = 0,
+    end_step: Optional[int] = None,
+    exclude_child_sids: set[str] | frozenset[str] = frozenset(),
 ) -> dict[str, dict[str, list[int]]]:
     """Build ``{YYYY-MM-DD: {display_model: [reqs, in, cr, cw, out]}}`` for one Hermes AGY session.
 
     Includes both the parent AGY session's ``PLANNER_RESPONSE`` events and any ACP subagent
-    transcripts spawned from it (recursively deduplicated by conversation UUID).
+    transcripts spawned from it (recursively deduplicated by conversation UUID). When a session
+    has been handed off across accounts, ``start_step``/``end_step`` and ``exclude_child_sids``
+    isolate each account's exact slice without double-counting.
     """
     days: dict[str, dict[str, list[int]]] = {}
 
@@ -921,12 +926,14 @@ def _session_days_from_source(
                 ev["out"],
             )
 
-    parent_events, child_events, _ = _collect_descendant_transcripts(
+    parent_events, child_events, descendant_sids = _collect_descendant_transcripts(
         agy_sid, managed_home, extra_child_sids=extra_child_sids,
     )
     if parent_events:
-        _accum_events(parent_events)
-    else:
+        lo = max(0, int(start_step or 0))
+        hi = int(end_step) if end_step is not None else None
+        _accum_events(parent_events[lo:hi])
+    elif start_step <= 0 and end_step is None:
         req_n = max(0, int(api_calls or 0))
         inp = max(0, int(s_in or 0))
         cr = max(0, int(s_cr or 0))
@@ -934,7 +941,17 @@ def _session_days_from_source(
         out = max(0, int(s_out or 0))
         _accum(_local_day_str(session_ts_ms), _display_model_key(sess_model), req_n, inp, cr, cw, out)
 
-    if child_events:
+    if exclude_child_sids and descendant_sids:
+        excl = {str(c).lower() for c in exclude_child_sids}
+        fresh_kids = [c for c in descendant_sids if c.lower() not in excl]
+        if fresh_kids:
+            for kid in fresh_kids:
+                kp = _transcript_path(kid, managed_home)
+                if kp is not None:
+                    kevs, _ = _read_transcript_data(kp)
+                    if kevs:
+                        _accum_events(kevs)
+    elif child_events:
         _accum_events(child_events)
     return days
 
@@ -990,11 +1007,12 @@ def _merge_ledger_entry(
     hermes_sid: str,
     days: dict[str, dict[str, list[int]]],
     mark_deleted: bool = False,
+    entry_key: Optional[str] = None,
 ) -> bool:
     """Upsert one session into *sessions*; returns True if the ledger changed."""
     if not days and not mark_deleted:
         return False
-    key = f"{account_id}:{agy_sid}" if agy_sid else f"{account_id}:hermes:{hermes_sid}"
+    key = entry_key or (f"{account_id}:{agy_sid}" if agy_sid else f"{account_id}:hermes:{hermes_sid}")
     existing = sessions.get(key)
     new_reqs, new_toks = _days_totals(days)
     changed = False
@@ -1028,6 +1046,66 @@ def _merge_ledger_entry(
         existing["updated_at"] = int(time.time())
         changed = True
     return changed
+
+
+def snapshot_handoff_segment(
+    profile_dir: str | Path,
+    *,
+    account_id: str,
+    agy_sid: str,
+    hermes_sid: str,
+    sess_model: str,
+    api_calls: int,
+    s_in: int,
+    s_cr: int,
+    s_cw: int,
+    s_out: int,
+    session_ts_ms: Optional[int],
+    managed_home: Optional[Path],
+    start_step: int = 0,
+    end_step: Optional[int] = None,
+    exclude_child_sids: set[str] | frozenset[str] = frozenset(),
+) -> bool:
+    """Lock a pre-handoff usage slice into ``agy-usage-ledger.json`` under a disjoint key."""
+    profile_path = Path(profile_dir).resolve()
+    days = _session_days_from_source(
+        agy_sid=agy_sid,
+        sess_model=sess_model,
+        api_calls=api_calls,
+        s_in=s_in,
+        s_cr=s_cr,
+        s_cw=s_cw,
+        s_out=s_out,
+        session_ts_ms=session_ts_ms,
+        managed_home=managed_home,
+        start_step=start_step,
+        end_step=end_step,
+        exclude_child_sids=exclude_child_sids,
+    )
+    if not days:
+        return False
+    seg_key = f"{account_id}:{agy_sid}:handoff:{max(0, int(start_step))}:{end_step if end_step is not None else 'all'}"
+    with _ledger_lock:
+        ledger = _read_ledger(profile_path)
+        sessions = ledger.setdefault("sessions", {})
+        # If the session previously lived under the plain live key for this account, drop that
+        # unsegmented live key so moving A->B->A never double-counts the pre-handoff segment.
+        plain_key = f"{account_id}:{agy_sid}"
+        dropped = sessions.pop(plain_key, None) is not None
+        merged = _merge_ledger_entry(
+            sessions,
+            account_id=account_id,
+            agy_sid=agy_sid,
+            hermes_sid=hermes_sid,
+            days=days,
+            mark_deleted=False,
+            entry_key=seg_key,
+        )
+        if merged or dropped:
+            _write_ledger(profile_path, ledger)
+    with _lock:
+        _usage_cache.pop(str(profile_path), None)
+    return bool(merged)
 
 
 def _resolve_managed_home(profile_path: Path, account_id: str, homes_dir: Optional[Path] = None) -> Optional[Path]:
@@ -1073,6 +1151,12 @@ def snapshot_sessions_before_delete(
             ts_s = rec.get("ts_s")
             ts_ms = int(float(ts_s) * 1000) if isinstance(ts_s, (int, float)) and ts_s > 0 else None
             extra_kids = rec.get("extra_child_sids")
+            step_offset = max(0, int(rec.get("usage_step_offset") or 0))
+            billed_kids = frozenset(
+                str(c).strip().lower()
+                for c in (rec.get("handoff_child_sids") or ())
+                if isinstance(c, str) and c.strip()
+            )
             days = _session_days_from_source(
                 agy_sid=agy_sid,
                 sess_model=str(rec.get("model") or ""),
@@ -1084,6 +1168,8 @@ def snapshot_sessions_before_delete(
                 session_ts_ms=ts_ms,
                 managed_home=managed_home,
                 extra_child_sids=list(extra_kids) if isinstance(extra_kids, (list, tuple, set)) else None,
+                start_step=step_offset,
+                exclude_child_sids=billed_kids,
             )
             if _merge_ledger_entry(
                 sessions,
@@ -1299,6 +1385,12 @@ def collect_accounts_usage(profile_dir: str | Path, *, store: Any = None) -> dic
         managed_home = _resolve_managed_home(profile_path, acct, homes_dir=Path(homes_dir) if homes_dir is not None else None)
         session_ts_s = last_act or ended_at or started_at
         session_ts_ms = int(float(session_ts_s) * 1000) if isinstance(session_ts_s, (int, float)) and session_ts_s > 0 else None
+        step_offset = max(0, int(state.get("usage_step_offset") or 0))
+        billed_kids = frozenset(
+            str(c).strip().lower()
+            for c in (state.get("handoff_child_sids") or [])
+            if isinstance(c, str) and c.strip()
+        )
         days = _session_days_from_source(
             agy_sid=agy_sid,
             sess_model=str(sess_model or ""),
@@ -1310,6 +1402,8 @@ def collect_accounts_usage(profile_dir: str | Path, *, store: Any = None) -> dic
             session_ts_ms=session_ts_ms,
             managed_home=managed_home,
             extra_child_sids=children_by_parent.get(str(sid or ""), ()),
+            start_step=step_offset,
+            exclude_child_sids=billed_kids,
         )
         live_updates.append((acct, agy_sid, str(sid or ""), days))
 

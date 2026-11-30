@@ -1355,6 +1355,8 @@ def _read_agy_sessions_map(profile_dir: Path) -> dict[str, dict[str, Any]]:
             "cache_write_tokens": int(s_cw or 0),
             "output_tokens": int(s_out or 0),
             "ts_s": last_act or ended_at or started_at,
+            "usage_step_offset": max(0, int(state.get("usage_step_offset") or 0)),
+            "handoff_child_sids": list(state.get("handoff_child_sids") or ()),
         }
     return out
 

@@ -13,7 +13,7 @@
 | **零宿主补丁接入** | 通过 `host_shim.py` (`MetaPathFinder` + post-import loader) 动态挂接 20 个 Hermes 运行时模块，不修改 `hermes-agent` 工作树，上游 `git pull` 升级无冲突 |
 | **多账号 macOS 沙箱隔离** | 每个托管账号独占 `0700` 目录与默认拒绝的 `sandbox-exec`（Seatbelt）沙箱，`HOME`/`CFFIXED_USER_HOME`/`TMPDIR` 完全隔离，阻断宿主 `~/.gemini` / `~/.hermes` / Keychain 跨账号串号；支持 `managed-only` 强制隔离模式 |
 | **零凭据窃取的原生登录** | 通过 `Terminal.app` + `env -i` 直接 TTY 交互运行 `agy acp --login`，插件永不截获 OAuth URL/Code；支持登录完成后自动核验、邮箱去重、以及弹窗关闭后重新打开自动结算 |
-| **会话级账号绑定 + CAS 切换** | 已有对话永久绑定其发起时的账号（切默认账号不会把旧会话搬家），切换默认账号采用 SQLite 修订号 CAS 乐观锁，自动淘汰连接池并刷新模型目录 |
+| **无缝切号接力 + CAS 切换** | 支持两种切换方式：**「切换并接力本会话」**（原子 `sqlite3.backup` 无损迁移当前会话的 `conversations/<uuid>.db` 与 `brain/<uuid>` 到新账号沙箱，保留原轨迹与 thought signatures，5 分钟热窗内可跨号续吃隐式 KV 缓存，并按步数分段记账杜绝重复计费）或**「仅切默认」**（只影响新会话）；全局默认切换采用 SQLite 修订号 CAS 乐观锁 |
 | **实时额度、用量、成本与缓存热窗** | 桌面端底栏常驻 `AGY` 胶囊：显示当前会话账号短名、会员等级标签（`Ultra`/`Pro`/`Free`）、**5 分钟隐式 KV 缓存热窗圆点与倒计时**（绿/黄/灰）、5h/周余量；悬停深色卡片对齐展示单步/累计缓存命中率、账号累计/今日消耗（USD & CNY）及缓存节省金额 |
 | **递归子代理用量核算与删除留档** | 单遍解析主会话及嵌套 ACP 子代理 `transcript.jsonl`（BFS 深度 ≤4、最多 64 棵子树），汇总 `PLANNER_RESPONSE` token/费用/缓存节省，并同步接入官方定价表与实时汇率；删除或回滚会话前先写入持久化账本（`agy-usage-ledger.json`），历史统计不丢失 |
 | **Prompt Prefix 冻结与 KV 缓存保护** | 首轮送达系统指令与核心记忆后冻结第 1 页 `systemPrompt.append`（直至 `/compress` 刷新），动态上下文（Hindsight 记忆召回、规则、工具补充）后置到当轮消息末尾，避免中途变更击穿 150k+ 长上下文缓存 |
@@ -180,9 +180,10 @@ hermes-agy-acp-plugin/
 │   ├── approval_timer.py           # 审批等待耗时补偿计时器
 │   ├── native_compact.py           # 原生 /compress ↔ AGY /compact 桥接
 │   └── native_usage.py             # 上下文占用、/context 细分与速度持久化
-├── accounts/                       # 多账号沙箱隔离、登录、额度与账本核算
+├── accounts/                       # 多账号沙箱隔离、登录、切号接力、额度与账本核算
 │   ├── account_runtime.py          # macOS sandbox-exec 账号级隔离沙箱
 │   ├── account_store.py            # SQLite 多账号名册、CAS 切换与会话绑定
+│   ├── session_handoff.py          # 跨沙箱无损切号接力（轨迹迁移 + 分段记账 + 保留缓存）
 │   ├── account_usage.py            # 递归 ACP 子代理用量汇总、定价账本与缓存热窗
 │   ├── login.py                    # Terminal.app 零凭据捕获原生登录与自动结算
 │   ├── quota_usage.py              # agy -p /usage 零轮次额度探针

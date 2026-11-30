@@ -125,6 +125,7 @@ _MODULE_SUBPKG = {
     "login": "accounts",
     "quota_usage": "accounts",
     "quota_windows": "accounts",
+    "session_handoff": "accounts",
     "acp_client": "core",
     "adapter": "core",
     "host_context": "core",
@@ -1078,7 +1079,20 @@ def select(request: Request = None, payload: dict = Body(...)):
     changed = revision != expected
     if changed:
         _invalidate_catalog()
-    return {
+    handoff_result = None
+    raw_handoff_sid = payload.get('handoff_session_id')
+    if isinstance(raw_handoff_sid, str) and raw_handoff_sid.strip():
+        hs = raw_handoff_sid.strip()
+        if not SESSION_ID_RE.fullmatch(hs):
+            raise HTTPException(status_code=400, detail="handoff_session_id must be a stored session id")
+        sh = _load("session_handoff", _PLUGIN_DIR)
+        try:
+            handoff_result = sh.handoff_session(_profile(), hs, account or 'system', store=store)
+        except sh.HandoffError as exc:
+            raise HTTPException(status_code=exc.status_code, detail=str(exc)) from None
+        except OSError as exc:
+            raise HTTPException(status_code=503, detail=str(exc)) from None
+    out = {
         'status': 'ok',
         'changed': changed,
         'active_id': account or 'system',
@@ -1086,6 +1100,38 @@ def select(request: Request = None, payload: dict = Body(...)):
         'account': _account(store, account),
         'revision': revision,
     }
+    if handoff_result is not None:
+        out['handoff'] = handoff_result
+    return out
+
+
+@router.post('/accounts/handoff', dependencies=[Depends(_private_response)])
+def handoff(request: Request = None, payload: dict = Body(...)):
+    """Hand off an existing bound AGY session to another signed-in account without losing trajectory/cache."""
+    _require_account_owner(request, payload)
+    if not isinstance(payload, dict):
+        raise HTTPException(status_code=400, detail="body must be an object")
+    sid = str(payload.get('session_id') or '').strip()
+    if not SESSION_ID_RE.fullmatch(sid):
+        raise HTTPException(status_code=400, detail="session_id must be a stored session id")
+    store_mod = account_store()
+    try:
+        account_id = store_mod.canon(payload.get('account_id'))
+    except store_mod.InvalidAccountId as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from None
+    if account_id is not None and not store_mod.ID_RE.fullmatch(account_id):
+        raise HTTPException(status_code=400, detail="account_id must be 32 lowercase hex or 'system'")
+    store = get_store()
+    sh = _load("session_handoff", _PLUGIN_DIR)
+    try:
+        res = sh.handoff_session(_profile(), sid, account_id or 'system', store=store)
+    except sh.HandoffError as exc:
+        raise HTTPException(status_code=exc.status_code, detail=str(exc)) from None
+    except OSError as exc:
+        raise HTTPException(status_code=503, detail=str(exc)) from None
+    if res.get('changed'):
+        _invalidate_catalog()
+    return res
 
 
 @router.post('/settings', dependencies=[Depends(_private_response)])
