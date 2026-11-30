@@ -304,6 +304,36 @@ def _read_transcript_steps(path: Path) -> list[dict[str, Any]]:
     return steps
 
 
+def _transcript_turn_settled(
+    steps: list[dict[str, Any]],
+    planner_rows: list[dict[str, Any]],
+    *,
+    after_step: int,
+    thought_chars: int,
+    text_chars: int,
+    tool_calls: int,
+) -> bool:
+    """True when ``transcript.jsonl`` appears caught up with this turn's streamed events."""
+    if not (thought_chars or text_chars or tool_calls):
+        return True
+    if not planner_rows:
+        return False
+    if tool_calls > 0:
+        tr_tools = sum(
+            len(row.get("tool_calls"))
+            for row in planner_rows
+            if isinstance(row.get("tool_calls"), list)
+        )
+        if tr_tools < tool_calls:
+            return False
+    if text_chars > 0:
+        has_content = any(isinstance(row.get("content"), str) and bool(row["content"].strip()) for row in planner_rows)
+        trailing = [row for row in steps if isinstance(row.get("step_index"), int) and row["step_index"] > after_step]
+        if not has_content or (trailing and trailing[-1].get("type") != "PLANNER_RESPONSE"):
+            return False
+    return True
+
+
 def collect_turn_usage(
     agy_session_id: Any,
     *,
@@ -323,7 +353,8 @@ def collect_turn_usage(
     path = transcript_path(agy_session_id, managed_home)
     planner_rows: list[dict[str, Any]] = []
     if path is not None:
-        for attempt in range(2):
+        settle_deadline = time.monotonic() + 0.30
+        while True:
             steps = _read_transcript_steps(path)
             planner_rows = [
                 row for row in steps
@@ -331,7 +362,14 @@ def collect_turn_usage(
                 and isinstance(row.get("step_index"), int)
                 and row["step_index"] > after_step
             ]
-            if planner_rows or attempt == 1 or not (thought_chars or text_chars or tool_calls):
+            if _transcript_turn_settled(
+                steps,
+                planner_rows,
+                after_step=after_step,
+                thought_chars=thought_chars,
+                text_chars=text_chars,
+                tool_calls=tool_calls,
+            ) or time.monotonic() >= settle_deadline:
                 break
             time.sleep(0.025)
 

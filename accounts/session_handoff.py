@@ -26,6 +26,7 @@ from __future__ import annotations
 
 import contextlib
 import fcntl
+import hashlib
 import json
 import logging
 import os
@@ -34,6 +35,7 @@ import re
 import shutil
 import sqlite3
 import stat
+import sys
 import threading
 import time
 from typing import Any, Optional
@@ -49,9 +51,18 @@ _O_NOFOLLOW = getattr(os, "O_NOFOLLOW", 0)
 class HandoffError(ValueError):
     """Domain error with an HTTP-friendly status code."""
 
-    def __init__(self, message: str, *, status_code: int = 400) -> None:
+    def __init__(
+        self,
+        message: str,
+        *,
+        status_code: int = 400,
+        applied: bool = False,
+        ledger_pending: bool = False,
+    ) -> None:
         super().__init__(message)
         self.status_code = status_code
+        self.applied = bool(applied)
+        self.ledger_pending = bool(ledger_pending)
 
 
 def _agy_root(base_home: Path) -> Path:
@@ -77,7 +88,7 @@ def _fsync_dir(directory: Path) -> None:
 def _locked_handoff(profile_path: Path):
     lock_path = profile_path / ".agy-handoff.lock"
     with _handoff_lock:
-        lock_fd = os.open(lock_path, os.O_CREAT | os.O_RDWR, 0o600)
+        lock_fd = os.open(lock_path, os.O_CREAT | os.O_RDWR | _O_NOFOLLOW | os.O_CLOEXEC, 0o600)
         try:
             fcntl.flock(lock_fd, fcntl.LOCK_EX)
             try:
@@ -86,6 +97,75 @@ def _locked_handoff(profile_path: Path):
                 with contextlib.suppress(OSError):
                     fcntl.flock(lock_fd, fcntl.LOCK_UN)
         finally:
+            os.close(lock_fd)
+
+
+def _turn_lease_path(profile_path: Path, hermes_sid: str) -> Path:
+    cache_dir = profile_path / "cache"
+    if cache_dir.is_symlink():
+        raise HandoffError("unsafe cache directory symlink", status_code=503)
+    lease_dir = cache_dir / "agy-turn-leases"
+    if lease_dir.is_symlink():
+        raise HandoffError("unsafe turn-lease directory symlink", status_code=503)
+    lease_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+    digest = hashlib.sha256(hermes_sid.encode("utf-8")).hexdigest()[:24]
+    return lease_dir / f"{digest}.lock"
+
+
+@contextlib.contextmanager
+def acquire_turn_lease(profile_dir: str | Path | None, hermes_sid: str | None):
+    """Acquire a cross-process shared turn lease for *hermes_sid* (blocks handoff ``LOCK_EX``)."""
+    sid = str(hermes_sid or "").strip()
+    if not profile_dir or not sid:
+        yield
+        return
+    profile_path = Path(profile_dir).resolve()
+    lock_fd = -1
+    try:
+        lock_path = _turn_lease_path(profile_path, sid)
+        if lock_path.is_symlink():
+            yield
+            return
+        lock_fd = os.open(lock_path, os.O_CREAT | os.O_RDWR | _O_NOFOLLOW | os.O_CLOEXEC, 0o600)
+        fcntl.flock(lock_fd, fcntl.LOCK_SH)
+    except OSError:
+        if lock_fd >= 0:
+            with contextlib.suppress(OSError):
+                os.close(lock_fd)
+        yield
+        return
+    try:
+        yield
+    finally:
+        with contextlib.suppress(OSError):
+            fcntl.flock(lock_fd, fcntl.LOCK_UN)
+        with contextlib.suppress(OSError):
+            os.close(lock_fd)
+
+
+@contextlib.contextmanager
+def _exclusive_turn_lease(profile_path: Path, hermes_sid: str):
+    """Hold an exclusive non-blocking turn lease across handoff staging + CAS + cleanup."""
+    sid = str(hermes_sid or "").strip()
+    if not sid:
+        yield
+        return
+    lock_path = _turn_lease_path(profile_path, sid)
+    if lock_path.is_symlink():
+        raise HandoffError("unsafe turn-lease lockfile symlink", status_code=503)
+    lock_fd = os.open(lock_path, os.O_CREAT | os.O_RDWR | _O_NOFOLLOW | os.O_CLOEXEC, 0o600)
+    try:
+        try:
+            fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            raise HandoffError("当前会话正在运行回合，请等待回合完成后再切换账号", status_code=409) from None
+        try:
+            yield
+        finally:
+            with contextlib.suppress(OSError):
+                fcntl.flock(lock_fd, fcntl.LOCK_UN)
+    finally:
+        with contextlib.suppress(OSError):
             os.close(lock_fd)
 
 
@@ -511,29 +591,78 @@ def _validate_managed_workspace(dst_base: Path, raw_cwd: str) -> None:
             )
 
 
-def _has_active_turn(profile_path: Path, hermes_sid: str, agy_sid: str) -> bool:
-    """Return True if an active turn in this process is currently using *agy_sid* or *hermes_sid*."""
+def _iter_loaded_plugin_modules(suffix: str) -> list[Any]:
+    """Return every loaded module instance matching *suffix* across all plugin namespace copies."""
+    seen_ids: set[int] = set()
+    mods: list[Any] = []
+    for name, mod in list(sys.modules.items()):
+        if mod is None or not name.endswith(suffix):
+            continue
+        if (
+            "agy_acp_spike" not in name
+            and "_hermes_agy_acp_spike_runtime" not in name
+        ):
+            continue
+        mid = id(mod)
+        if mid not in seen_ids:
+            seen_ids.add(mid)
+            mods.append(mod)
+    return mods
+
+
+def _evict_pooled_session_all(agy_sid: str) -> None:
+    targets = _iter_loaded_plugin_modules(".core.acp_client")
     try:
         from ..core import acp_client
-        pool = getattr(acp_client, "_POOL", None)
-        if pool is not None and hasattr(pool, "_lock") and hasattr(pool, "_checked_out"):
-            with pool._lock:
-                if agy_sid and agy_sid in pool._checked_out:
-                    return True
+        if id(acp_client) not in {id(m) for m in targets}:
+            targets.append(acp_client)
     except Exception:
         pass
+    for mod in targets:
+        fn = getattr(mod, "evict_pooled_session", None)
+        if callable(fn):
+            with contextlib.suppress(Exception):
+                fn(agy_sid, close_bridges=True)
+
+
+def _has_active_turn(profile_path: Path, hermes_sid: str, agy_sid: str) -> bool:
+    """Return True if an active turn in any loaded copy or process is using *agy_sid* or *hermes_sid*."""
+    acp_mods = _iter_loaded_plugin_modules(".core.acp_client")
+    try:
+        from ..core import acp_client
+        if id(acp_client) not in {id(m) for m in acp_mods}:
+            acp_mods.append(acp_client)
+    except Exception:
+        pass
+    for mod in acp_mods:
+        try:
+            pool = getattr(mod, "_POOL", None)
+            if pool is not None and hasattr(pool, "_lock") and hasattr(pool, "_checked_out"):
+                with pool._lock:
+                    if agy_sid and agy_sid in pool._checked_out:
+                        return True
+        except Exception:
+            pass
+
+    adp_mods = _iter_loaded_plugin_modules(".core.adapter")
     try:
         from ..core import adapter
-        lock = getattr(adapter, "_ACTIVE_BRIDGE_LOCK", None)
-        turns = getattr(adapter, "_ACTIVE_BRIDGE_TURNS", None)
-        if lock is not None and turns is not None:
-            prof_res = profile_path.resolve()
-            with lock:
-                for (p_key, s_key), cnt in turns.items():
-                    if s_key == hermes_sid and cnt > 0 and Path(p_key).resolve() == prof_res:
-                        return True
+        if id(adapter) not in {id(m) for m in adp_mods}:
+            adp_mods.append(adapter)
     except Exception:
         pass
+    prof_res = profile_path.resolve()
+    for mod in adp_mods:
+        try:
+            lock = getattr(mod, "_ACTIVE_BRIDGE_LOCK", None)
+            turns = getattr(mod, "_ACTIVE_BRIDGE_TURNS", None)
+            if lock is not None and turns is not None:
+                with lock:
+                    for (p_key, s_key), cnt in turns.items():
+                        if s_key == hermes_sid and cnt > 0 and Path(p_key).resolve() == prof_res:
+                            return True
+        except Exception:
+            pass
     return False
 
 
@@ -624,6 +753,8 @@ def _reconcile_pending_splits(
             raise HandoffError(
                 "补记历史用量账本失败，已保留源账号会话文件以便重试",
                 status_code=503,
+                applied=True,
+                ledger_pending=True,
             ) from exc
         if p_src_base is not None:
             reconciled_sources.append((idx, p_acct, p_agy_sid, p_src_base))
@@ -716,7 +847,6 @@ def handoff_session(
         if store.label(canon_dst) is None:
             raise HandoffError("target account not found", status_code=404)
     dst_key = canon_dst or "system"
-    dst_base = Path.home() if canon_dst is None else store.account_home(canon_dst)
     dst_label = "本机系统登录" if canon_dst is None else (store.label(canon_dst) or canon_dst)
 
     state_db = profile_path / "state.db"
@@ -724,6 +854,7 @@ def handoff_session(
         raise HandoffError("session store unavailable", status_code=404)
 
     with _locked_handoff(profile_path):
+        dst_base = Path.home() if canon_dst is None else store.account_home(canon_dst)
         # 1. Read the Hermes session row & current AGY binding.
         con = sqlite3.connect(f"{state_db.as_uri()}?mode=ro", uri=True, timeout=5.0)
         try:
@@ -758,177 +889,231 @@ def handoff_session(
                 res["reconciled_ledger"] = True
             return res
 
-        # Precheck A08: managed workspace policy BEFORE touching files, state.db, or account selection.
-        if canon_dst is not None:
-            _validate_managed_workspace(dst_base, str(agy_state.get("cwd") or db_cwd or "").strip())
+        with _exclusive_turn_lease(profile_path, sid):
+            # Precheck A08: managed workspace policy BEFORE touching files, state.db, or account selection.
+            if canon_dst is not None:
+                _validate_managed_workspace(dst_base, str(agy_state.get("cwd") or db_cwd or "").strip())
 
-        # Precheck A09: refuse handoff while an active turn lease is running.
-        if _has_active_turn(profile_path, sid, agy_sid):
-            raise HandoffError("当前会话正在运行回合，请等待回合完成后再切换账号", status_code=409)
+            # Precheck A09: refuse handoff while an active turn lease is running.
+            if _has_active_turn(profile_path, sid, agy_sid):
+                raise HandoffError("当前会话正在运行回合，请等待回合完成后再切换账号", status_code=409)
 
-        src_managed_home = None if src_key == "system" else account_usage._resolve_managed_home(
-            profile_path, src_key, homes_dir=getattr(store, "homes_dir", None),
-        )
-        if src_key != "system" and src_managed_home is None:
-            raise HandoffError("source account home unavailable", status_code=404)
-        src_base = Path.home() if src_key == "system" else src_managed_home  # type: ignore[assignment]
+            src_managed_home = None if src_key == "system" else account_usage._resolve_managed_home(
+                profile_path, src_key, homes_dir=getattr(store, "homes_dir", None),
+            )
+            if src_key != "system" and src_managed_home is None:
+                raise HandoffError("source account home unavailable", status_code=404)
+            src_base = Path.home() if src_key == "system" else src_managed_home  # type: ignore[assignment]
 
-        # 2. Evict any live pooled ACP process holding this session so WAL flushes cleanly.
-        try:
-            from ..core import acp_client
-            acp_client.evict_pooled_session(agy_sid, close_bridges=True)
-        except Exception:
-            pass
-        if _has_active_turn(profile_path, sid, agy_sid):
-            raise HandoffError("当前会话正在运行回合，请等待回合完成后再切换账号", status_code=409)
+            # 2. Evict any live pooled ACP process holding this session so WAL flushes cleanly.
+            _evict_pooled_session_all(agy_sid)
+            if _has_active_turn(profile_path, sid, agy_sid):
+                raise HandoffError("当前会话正在运行回合，请等待回合完成后再切换账号", status_code=409)
 
-        # 3. Stage conversations/<agy_sid>.db + brain/<agy_sid>/ in temporary files FIRST.
-        #    Destination files, account_store, ledger, and state.db remain untouched if staging fails.
-        dst_conv, dst_db, tmp_db = _stage_sqlite_backup(src_base, dst_base, agy_sid)
-        staged_brain: Optional[tuple[Path, Path, Path]] = None
-        try:
-            staged_brain = _stage_brain_copy(src_base, dst_base, agy_sid)
-            if before_commit is not None:
-                before_commit()
-        except Exception:
-            with contextlib.suppress(OSError):
-                if tmp_db.exists():
-                    tmp_db.unlink()
-            if staged_brain is not None and staged_brain[2].exists():
-                shutil.rmtree(staged_brain[2], ignore_errors=True)
-            raise
+            # 3. Stage conversations/<agy_sid>.db + brain/<agy_sid>/ in temporary files FIRST.
+            #    Destination files, account_store, ledger, and state.db remain untouched if staging fails.
+            dst_conv, dst_db, tmp_db = _stage_sqlite_backup(src_base, dst_base, agy_sid)
+            staged_brain: Optional[tuple[Path, Path, Path]] = None
+            try:
+                staged_brain = _stage_brain_copy(src_base, dst_base, agy_sid)
+                if before_commit is not None:
+                    before_commit()
+            except Exception:
+                with contextlib.suppress(OSError):
+                    if tmp_db.exists():
+                        tmp_db.unlink()
+                if staged_brain is not None and staged_brain[2].exists():
+                    shutil.rmtree(staged_brain[2], ignore_errors=True)
+                raise
 
-        # 4. Install staged artifacts into destination (keeping rollback backups until state.db commits).
-        old_db: Optional[Path] = None
-        old_dir: Optional[Path] = None
-        installed_db: Optional[Path] = None
-        installed_dir: Optional[Path] = None
-        migrated_db = False
-        migrated_brain = False
-        try:
-            old_db = _install_staged_db(dst_conv, dst_db, tmp_db)
-            installed_db = dst_db
-            migrated_db = True
-            if staged_brain is not None:
-                b_parent, b_dir, b_tmp = staged_brain
-                old_dir = _install_staged_brain(b_parent, b_dir, b_tmp)
-                installed_dir = b_dir
-                migrated_brain = True
-        except Exception:
-            with contextlib.suppress(OSError):
-                if tmp_db.exists():
-                    tmp_db.unlink()
-            if staged_brain is not None and staged_brain[2].exists():
-                shutil.rmtree(staged_brain[2], ignore_errors=True)
-            _rollback_installed_artifacts(installed_db, old_db, installed_dir, old_dir)
-            raise
+            # 4. Install staged artifacts into destination (keeping rollback backups until state.db commits).
+            old_db: Optional[Path] = None
+            old_dir: Optional[Path] = None
+            installed_db: Optional[Path] = None
+            installed_dir: Optional[Path] = None
+            migrated_db = False
+            migrated_brain = False
+            try:
+                old_db = _install_staged_db(dst_conv, dst_db, tmp_db)
+                installed_db = dst_db
+                migrated_db = True
+                if staged_brain is not None:
+                    b_parent, b_dir, b_tmp = staged_brain
+                    old_dir = _install_staged_brain(b_parent, b_dir, b_tmp)
+                    installed_dir = b_dir
+                    migrated_brain = True
+            except Exception:
+                with contextlib.suppress(OSError):
+                    if tmp_db.exists():
+                        tmp_db.unlink()
+                if staged_brain is not None and staged_brain[2].exists():
+                    shutil.rmtree(staged_brain[2], ignore_errors=True)
+                _rollback_installed_artifacts(installed_db, old_db, installed_dir, old_dir)
+                raise
 
-        # 5. Atomically update Hermes state.db binding via CAS + binding_epoch verification.
-        committed_meta: Optional[dict[str, Any]] = None
-        rw = sqlite3.connect(str(state_db), timeout=5.0)
-        try:
-            for _attempt in range(5):
-                rw.execute("BEGIN IMMEDIATE")
-                cur_row = _read_session_row(rw, sid)
-                c_model, c_raw_cfg, c_api, c_in, c_cr, c_cw, c_out, c_ts, c_db_cwd = cur_row
-                c_mc, c_agy_state, c_agy_sid, c_src_key = _parse_agy_binding(c_raw_cfg)
-                if c_agy_sid != agy_sid:
-                    rw.rollback()
-                    raise HandoffError(
-                        "会话在迁移期间已重新绑定到新的 AGY 会话，已中止迁移并保留新会话数据",
-                        status_code=409,
-                    )
-                if (
-                    int(c_agy_state.get("binding_epoch") or 0) != initial_epoch
-                    or int(c_mc.get("agy_acp_binding_epoch") or 0) != initial_top_epoch
-                ):
-                    rw.rollback()
-                    raise HandoffError("会话绑定世代在迁移期间已变化，请重试", status_code=409)
-                if _has_active_turn(profile_path, sid, c_agy_sid):
-                    rw.rollback()
-                    raise HandoffError("当前会话正在运行回合，已中止迁移", status_code=409)
-                if c_src_key == dst_key:
-                    rw.rollback()
-                    _rollback_installed_artifacts(installed_db, old_db, installed_dir, old_dir)
-                    return {
-                        "status": "ok",
-                        "changed": False,
-                        "session_id": sid,
-                        "agy_sid": c_agy_sid,
-                        "from_account_id": c_src_key,
-                        "account_id": dst_key,
-                        "label": dst_label,
-                        "migrated_db": False,
-                        "migrated_brain": False,
-                        "prior_steps": int(c_agy_state.get("usage_step_offset") or 0),
-                    }
-                if canon_dst is not None:
-                    _validate_managed_workspace(dst_base, str(c_agy_state.get("cwd") or c_db_cwd or "").strip())
-
-                c_src_home = None if c_src_key == "system" else account_usage._resolve_managed_home(
-                    profile_path, c_src_key, homes_dir=getattr(store, "homes_dir", None),
-                )
-                existing_splits = [
-                    dict(s) for s in (c_agy_state.get("handoff_splits") or [])
-                    if isinstance(s, dict) and isinstance(s.get("end"), int)
-                ]
-                prev_offset = max(
-                    int(c_agy_state.get("usage_step_offset") or 0),
-                    existing_splits[-1]["end"] if existing_splits else 0,
-                )
-                prev_children = {
-                    str(c).strip().lower()
-                    for c in (c_agy_state.get("handoff_child_sids") or [])
-                    if isinstance(c, str) and _UUID_RE.fullmatch(c.strip())
-                }
-                parent_events, _child_events, descendant_sids = account_usage._collect_descendant_transcripts(
-                    c_agy_sid, c_src_home,
-                )
-                step_count = len(parent_events)
-                has_parent_events = bool(parent_events)
-                prev_baseline = _db_baseline_from_splits(c_agy_state, existing_splits)
-                new_baseline = {
-                    "api_call_count": max(0, int(c_api or 0)),
-                    "input_tokens": max(0, int(c_in or 0)),
-                    "cache_read_tokens": max(0, int(c_cr or 0)),
-                    "cache_write_tokens": max(0, int(c_cw or 0)),
-                    "output_tokens": max(0, int(c_out or 0)),
-                }
-                d_api = max(0, new_baseline["api_call_count"] - prev_baseline["api_call_count"])
-                d_in = max(0, new_baseline["input_tokens"] - prev_baseline["input_tokens"])
-                d_cr = max(0, new_baseline["cache_read_tokens"] - prev_baseline["cache_read_tokens"])
-                d_cw = max(0, new_baseline["cache_write_tokens"] - prev_baseline["cache_write_tokens"])
-                d_out = max(0, new_baseline["output_tokens"] - prev_baseline["output_tokens"])
-                new_children = {c.lower() for c in descendant_sids if _UUID_RE.fullmatch(c)} - prev_children
-                has_db_delta = (not has_parent_events) and (d_api > 0 or d_in > 0 or d_cr > 0 or d_cw > 0 or d_out > 0)
-                needs_ledger = (step_count > prev_offset) or has_db_delta or bool(new_children)
-
-                c_ts_ms = int(float(c_ts) * 1000) if isinstance(c_ts, (int, float)) and c_ts > 0 else None
-                if has_parent_events:
-                    seg_key = f"{c_src_key}:{c_agy_sid}:handoff:{max(0, int(prev_offset))}:{step_count}"
-                else:
-                    db_seq = sum(
-                        1 for sp in existing_splits
-                        if sp.get("account_id") == c_src_key and not sp.get("has_parent_events", True)
-                    )
-                    base_seg = f"{c_src_key}:{c_agy_sid}:handoff:{max(0, int(prev_offset))}:all"
-                    seg_key = base_seg if db_seq == 0 else f"{base_seg}:{db_seq}"
-
-                next_splits = list(existing_splits)
-                if needs_ledger:
-                    next_splits.append({
-                        "account_id": c_src_key,
-                        "start": prev_offset,
-                        "end": step_count,
-                        "at": int(time.time()),
-                        "has_parent_events": has_parent_events,
-                        "db_usage_baseline": new_baseline,
-                        "ledger_persisted": False,
-                        "pending_ledger": {
-                            "seg_key": seg_key,
-                            "account_id": c_src_key,
+            # 5. Atomically update Hermes state.db binding via CAS + binding_epoch verification.
+            committed_meta: Optional[dict[str, Any]] = None
+            rw = sqlite3.connect(str(state_db), timeout=5.0)
+            try:
+                for _attempt in range(5):
+                    rw.execute("BEGIN IMMEDIATE")
+                    cur_row = _read_session_row(rw, sid)
+                    c_model, c_raw_cfg, c_api, c_in, c_cr, c_cw, c_out, c_ts, c_db_cwd = cur_row
+                    c_mc, c_agy_state, c_agy_sid, c_src_key = _parse_agy_binding(c_raw_cfg)
+                    if c_agy_sid != agy_sid:
+                        rw.rollback()
+                        raise HandoffError(
+                            "会话在迁移期间已重新绑定到新的 AGY 会话，已中止迁移并保留新会话数据",
+                            status_code=409,
+                        )
+                    if (
+                        int(c_agy_state.get("binding_epoch") or 0) != initial_epoch
+                        or int(c_mc.get("agy_acp_binding_epoch") or 0) != initial_top_epoch
+                    ):
+                        rw.rollback()
+                        raise HandoffError("会话绑定世代在迁移期间已变化，请重试", status_code=409)
+                    if _has_active_turn(profile_path, sid, c_agy_sid):
+                        rw.rollback()
+                        raise HandoffError("当前会话正在运行回合，已中止迁移", status_code=409)
+                    if c_src_key == dst_key:
+                        rw.rollback()
+                        _rollback_installed_artifacts(installed_db, old_db, installed_dir, old_dir)
+                        return {
+                            "status": "ok",
+                            "changed": False,
+                            "session_id": sid,
                             "agy_sid": c_agy_sid,
-                            "hermes_sid": sid,
+                            "from_account_id": c_src_key,
+                            "account_id": dst_key,
+                            "label": dst_label,
+                            "migrated_db": False,
+                            "migrated_brain": False,
+                            "prior_steps": int(c_agy_state.get("usage_step_offset") or 0),
+                        }
+                    if canon_dst is not None:
+                        _validate_managed_workspace(dst_base, str(c_agy_state.get("cwd") or c_db_cwd or "").strip())
+
+                    c_src_home = None if c_src_key == "system" else account_usage._resolve_managed_home(
+                        profile_path, c_src_key, homes_dir=getattr(store, "homes_dir", None),
+                    )
+                    existing_splits = [
+                        dict(s) for s in (c_agy_state.get("handoff_splits") or [])
+                        if isinstance(s, dict) and isinstance(s.get("end"), int)
+                    ]
+                    prev_offset = max(
+                        int(c_agy_state.get("usage_step_offset") or 0),
+                        existing_splits[-1]["end"] if existing_splits else 0,
+                    )
+                    prev_children = {
+                        str(c).strip().lower()
+                        for c in (c_agy_state.get("handoff_child_sids") or [])
+                        if isinstance(c, str) and _UUID_RE.fullmatch(c.strip())
+                    }
+                    parent_events, _child_events, descendant_sids = account_usage._collect_descendant_transcripts(
+                        c_agy_sid, c_src_home,
+                    )
+                    step_count = len(parent_events)
+                    has_parent_events = bool(parent_events)
+                    prev_baseline = _db_baseline_from_splits(c_agy_state, existing_splits)
+                    new_baseline = {
+                        "api_call_count": max(0, int(c_api or 0)),
+                        "input_tokens": max(0, int(c_in or 0)),
+                        "cache_read_tokens": max(0, int(c_cr or 0)),
+                        "cache_write_tokens": max(0, int(c_cw or 0)),
+                        "output_tokens": max(0, int(c_out or 0)),
+                    }
+                    d_api = max(0, new_baseline["api_call_count"] - prev_baseline["api_call_count"])
+                    d_in = max(0, new_baseline["input_tokens"] - prev_baseline["input_tokens"])
+                    d_cr = max(0, new_baseline["cache_read_tokens"] - prev_baseline["cache_read_tokens"])
+                    d_cw = max(0, new_baseline["cache_write_tokens"] - prev_baseline["cache_write_tokens"])
+                    d_out = max(0, new_baseline["output_tokens"] - prev_baseline["output_tokens"])
+                    new_children = {c.lower() for c in descendant_sids if _UUID_RE.fullmatch(c)} - prev_children
+                    has_db_delta = (not has_parent_events) and (d_api > 0 or d_in > 0 or d_cr > 0 or d_cw > 0 or d_out > 0)
+                    needs_ledger = (step_count > prev_offset) or has_db_delta or bool(new_children)
+
+                    c_ts_ms = int(float(c_ts) * 1000) if isinstance(c_ts, (int, float)) and c_ts > 0 else None
+                    if has_parent_events:
+                        seg_key = f"{c_src_key}:{c_agy_sid}:handoff:{max(0, int(prev_offset))}:{step_count}"
+                    else:
+                        db_seq = sum(
+                            1 for sp in existing_splits
+                            if sp.get("account_id") == c_src_key and not sp.get("has_parent_events", True)
+                        )
+                        base_seg = f"{c_src_key}:{c_agy_sid}:handoff:{max(0, int(prev_offset))}:all"
+                        seg_key = base_seg if db_seq == 0 else f"{base_seg}:{db_seq}"
+
+                    next_splits = list(existing_splits)
+                    if needs_ledger:
+                        next_splits.append({
+                            "account_id": c_src_key,
+                            "start": prev_offset,
+                            "end": step_count,
+                            "at": int(time.time()),
+                            "has_parent_events": has_parent_events,
+                            "db_usage_baseline": new_baseline,
+                            "ledger_persisted": False,
+                            "pending_ledger": {
+                                "seg_key": seg_key,
+                                "account_id": c_src_key,
+                                "agy_sid": c_agy_sid,
+                                "hermes_sid": sid,
+                                "sess_model": str(c_model or ""),
+                                "api_calls": new_baseline["api_call_count"],
+                                "s_in": new_baseline["input_tokens"],
+                                "s_cr": new_baseline["cache_read_tokens"],
+                                "s_cw": new_baseline["cache_write_tokens"],
+                                "s_out": new_baseline["output_tokens"],
+                                "ts_ms": c_ts_ms,
+                                "start_step": prev_offset,
+                                "end_step": step_count if has_parent_events else None,
+                                "exclude_child_sids": sorted(prev_children),
+                                "db_baseline": prev_baseline,
+                            },
+                        })
+                    elif any(new_baseline.values()) and new_baseline != prev_baseline:
+                        next_splits.append({
+                            "account_id": c_src_key,
+                            "start": prev_offset,
+                            "end": step_count,
+                            "at": int(time.time()),
+                            "has_parent_events": has_parent_events,
+                            "db_usage_baseline": new_baseline,
+                            "ledger_persisted": True,
+                        })
+
+                    all_billed_children = sorted(
+                        prev_children | {c.lower() for c in descendant_sids if _UUID_RE.fullmatch(c)}
+                    )
+                    new_agy_state = dict(c_agy_state)
+                    new_agy_state["account_id"] = dst_key
+                    new_agy_state["usage_step_offset"] = step_count
+                    new_agy_state["binding_epoch"] = int(c_agy_state.get("binding_epoch") or 0) + 1
+                    if next_splits:
+                        new_agy_state["handoff_splits"] = next_splits[-32:]
+                    if all_billed_children:
+                        new_agy_state["handoff_child_sids"] = all_billed_children[-128:]
+                    c_mc["agy_acp_session"] = new_agy_state
+                    c_mc["agy_acp_binding_epoch"] = max(
+                        int(c_mc.get("agy_acp_binding_epoch") or 0) + 1,
+                        int(new_agy_state["binding_epoch"]),
+                    )
+                    new_raw_cfg = json.dumps(c_mc, ensure_ascii=False)
+                    if c_raw_cfg is None:
+                        cur = rw.execute(
+                            "UPDATE sessions SET model_config = ? WHERE id = ? AND model_config IS NULL",
+                            (new_raw_cfg, sid),
+                        )
+                    else:
+                        cur = rw.execute(
+                            "UPDATE sessions SET model_config = ? WHERE id = ? AND model_config = ?",
+                            (new_raw_cfg, sid, c_raw_cfg),
+                        )
+                    if cur.rowcount == 1:
+                        rw.commit()
+                        committed_meta = {
+                            "src_key": c_src_key,
+                            "agy_sid": c_agy_sid,
+                            "src_home": c_src_home,
                             "sess_model": str(c_model or ""),
                             "api_calls": new_baseline["api_call_count"],
                             "s_in": new_baseline["input_tokens"],
@@ -936,161 +1121,108 @@ def handoff_session(
                             "s_cw": new_baseline["cache_write_tokens"],
                             "s_out": new_baseline["output_tokens"],
                             "ts_ms": c_ts_ms,
-                            "start_step": prev_offset,
-                            "end_step": step_count if has_parent_events else None,
-                            "exclude_child_sids": sorted(prev_children),
-                            "db_baseline": prev_baseline,
-                        },
-                    })
-                elif any(new_baseline.values()) and new_baseline != prev_baseline:
-                    next_splits.append({
-                        "account_id": c_src_key,
-                        "start": prev_offset,
-                        "end": step_count,
-                        "at": int(time.time()),
-                        "has_parent_events": has_parent_events,
-                        "db_usage_baseline": new_baseline,
-                        "ledger_persisted": True,
-                    })
-
-                all_billed_children = sorted(
-                    prev_children | {c.lower() for c in descendant_sids if _UUID_RE.fullmatch(c)}
-                )
-                new_agy_state = dict(c_agy_state)
-                new_agy_state["account_id"] = dst_key
-                new_agy_state["usage_step_offset"] = step_count
-                new_agy_state["binding_epoch"] = int(c_agy_state.get("binding_epoch") or 0) + 1
-                if next_splits:
-                    new_agy_state["handoff_splits"] = next_splits[-32:]
-                if all_billed_children:
-                    new_agy_state["handoff_child_sids"] = all_billed_children[-128:]
-                c_mc["agy_acp_session"] = new_agy_state
-                c_mc["agy_acp_binding_epoch"] = max(
-                    int(c_mc.get("agy_acp_binding_epoch") or 0) + 1,
-                    int(new_agy_state["binding_epoch"]),
-                )
-                new_raw_cfg = json.dumps(c_mc, ensure_ascii=False)
-                if c_raw_cfg is None:
-                    cur = rw.execute(
-                        "UPDATE sessions SET model_config = ? WHERE id = ? AND model_config IS NULL",
-                        (new_raw_cfg, sid),
-                    )
+                            "prev_offset": prev_offset,
+                            "step_count": step_count,
+                            "has_parent_events": has_parent_events,
+                            "prev_children": prev_children,
+                            "descendant_sids": descendant_sids,
+                            "prev_baseline": prev_baseline,
+                            "needs_ledger": needs_ledger,
+                            "seg_key": seg_key,
+                        }
+                        break
+                    rw.rollback()
                 else:
-                    cur = rw.execute(
-                        "UPDATE sessions SET model_config = ? WHERE id = ? AND model_config = ?",
-                        (new_raw_cfg, sid, c_raw_cfg),
-                    )
-                if cur.rowcount == 1:
-                    rw.commit()
-                    committed_meta = {
-                        "src_key": c_src_key,
-                        "agy_sid": c_agy_sid,
-                        "src_home": c_src_home,
-                        "sess_model": str(c_model or ""),
-                        "api_calls": new_baseline["api_call_count"],
-                        "s_in": new_baseline["input_tokens"],
-                        "s_cr": new_baseline["cache_read_tokens"],
-                        "s_cw": new_baseline["cache_write_tokens"],
-                        "s_out": new_baseline["output_tokens"],
-                        "ts_ms": c_ts_ms,
-                        "prev_offset": prev_offset,
-                        "step_count": step_count,
-                        "has_parent_events": has_parent_events,
-                        "prev_children": prev_children,
-                        "descendant_sids": descendant_sids,
-                        "prev_baseline": prev_baseline,
-                        "needs_ledger": needs_ledger,
-                        "seg_key": seg_key,
-                    }
-                    break
-                rw.rollback()
-            else:
-                raise HandoffError("session state changed concurrently during handoff", status_code=409)
-        except Exception:
+                    raise HandoffError("session state changed concurrently during handoff", status_code=409)
+            except Exception:
+                with contextlib.suppress(Exception):
+                    rw.rollback()
+                if src_base.resolve() != dst_base.resolve():
+                    _rollback_installed_artifacts(installed_db, old_db, installed_dir, old_dir)
+                raise
+            finally:
+                rw.close()
+
+            # Safe to delete destination rollback backups once state.db committed.
+            if old_db is not None and old_db.exists():
+                with contextlib.suppress(OSError):
+                    old_db.unlink()
+            if old_dir is not None and old_dir.exists():
+                shutil.rmtree(old_dir, ignore_errors=True)
+
+            assert committed_meta is not None
+            final_src_key = committed_meta["src_key"]
+            final_agy_sid = agy_sid  # Never clean an uncopied UUID
+            final_src_home = committed_meta["src_home"]
+            final_step_count = committed_meta["step_count"]
+            final_prev_offset = committed_meta["prev_offset"]
+            final_ts_ms = committed_meta["ts_ms"]
+
+            # 6. Clear in-process caches & evict stale pooled CLI across all loaded plugin copies.
+            for mod in _iter_loaded_plugin_modules(".core.adapter"):
+                with contextlib.suppress(Exception):
+                    mod._memory.pop((str(profile_path), sid), None)
+                    mod._memory.pop(mod._memory_key(sid), None)
             with contextlib.suppress(Exception):
-                rw.rollback()
-            if src_base.resolve() != dst_base.resolve():
-                _rollback_installed_artifacts(installed_db, old_db, installed_dir, old_dir)
-            raise
-        finally:
-            rw.close()
+                from ..core import adapter as _adp
+                _adp._memory.pop((str(profile_path), sid), None)
+                _adp._memory.pop(_adp._memory_key(sid), None)
+            with contextlib.suppress(Exception):
+                with account_usage._lock:
+                    account_usage._usage_cache.pop(str(profile_path), None)
+            _evict_pooled_session_all(final_agy_sid)
 
-        # Safe to delete destination rollback backups once state.db committed.
-        if old_db is not None and old_db.exists():
-            with contextlib.suppress(OSError):
-                old_db.unlink()
-        if old_dir is not None and old_dir.exists():
-            shutil.rmtree(old_dir, ignore_errors=True)
+            # 7. ONLY AFTER state.db commit succeeds, persist disjoint handoff segment BEFORE cleaning source.
+            if committed_meta["needs_ledger"]:
+                try:
+                    account_usage.snapshot_handoff_segment(
+                        profile_path,
+                        account_id=final_src_key,
+                        agy_sid=final_agy_sid,
+                        hermes_sid=sid,
+                        sess_model=committed_meta["sess_model"],
+                        api_calls=committed_meta["api_calls"],
+                        s_in=committed_meta["s_in"],
+                        s_cr=committed_meta["s_cr"],
+                        s_cw=committed_meta["s_cw"],
+                        s_out=committed_meta["s_out"],
+                        session_ts_ms=final_ts_ms,
+                        managed_home=final_src_home,
+                        start_step=final_prev_offset,
+                        end_step=final_step_count if committed_meta["has_parent_events"] else None,
+                        exclude_child_sids=committed_meta["prev_children"],
+                        db_baseline=committed_meta["prev_baseline"],
+                        seg_key_override=committed_meta["seg_key"],
+                        fallback_home=None if dst_key == "system" else dst_base,
+                    )
+                except OSError as exc:
+                    logger.warning("agy handoff: failed to persist handoff usage segment; keeping source", exc_info=True)
+                    raise HandoffError(
+                        "会话已切换至目标账号，但用量账本写入失败；源账号会话文件已保留，重试同一目标即可补账并完成清理",
+                        status_code=503,
+                        applied=True,
+                        ledger_pending=True,
+                    ) from exc
+                _mark_splits_persisted(state_db, sid, [committed_meta["seg_key"]])
 
-        assert committed_meta is not None
-        final_src_key = committed_meta["src_key"]
-        final_agy_sid = agy_sid  # Never clean an uncopied UUID
-        final_src_home = committed_meta["src_home"]
-        final_step_count = committed_meta["step_count"]
-        final_prev_offset = committed_meta["prev_offset"]
-        final_ts_ms = committed_meta["ts_ms"]
+            # 8. Remove ONLY the copied source session files AFTER ledger persistence succeeded.
+            final_src_base = Path.home() if final_src_key == "system" else (final_src_home or src_base)
+            if final_src_base.resolve() != dst_base.resolve():
+                _remove_single_session_files(final_src_base, final_agy_sid)
 
-        # 6. Clear in-process caches & evict stale pooled CLI.
-        with contextlib.suppress(Exception):
-            from ..core import adapter as _adp
-            _adp._memory.pop((str(profile_path), sid), None)
-            _adp._memory.pop(_adp._memory_key(sid), None)
-        with contextlib.suppress(Exception):
-            with account_usage._lock:
-                account_usage._usage_cache.pop(str(profile_path), None)
-        with contextlib.suppress(Exception):
-            from ..core import acp_client
-            acp_client.evict_pooled_session(final_agy_sid, close_bridges=True)
-
-        # 7. ONLY AFTER state.db commit succeeds, persist disjoint handoff segment BEFORE cleaning source.
-        if committed_meta["needs_ledger"]:
-            try:
-                account_usage.snapshot_handoff_segment(
-                    profile_path,
-                    account_id=final_src_key,
-                    agy_sid=final_agy_sid,
-                    hermes_sid=sid,
-                    sess_model=committed_meta["sess_model"],
-                    api_calls=committed_meta["api_calls"],
-                    s_in=committed_meta["s_in"],
-                    s_cr=committed_meta["s_cr"],
-                    s_cw=committed_meta["s_cw"],
-                    s_out=committed_meta["s_out"],
-                    session_ts_ms=final_ts_ms,
-                    managed_home=final_src_home,
-                    start_step=final_prev_offset,
-                    end_step=final_step_count if committed_meta["has_parent_events"] else None,
-                    exclude_child_sids=committed_meta["prev_children"],
-                    db_baseline=committed_meta["prev_baseline"],
-                    seg_key_override=committed_meta["seg_key"],
-                    fallback_home=None if dst_key == "system" else dst_base,
-                )
-            except OSError as exc:
-                logger.warning("agy handoff: failed to persist handoff usage segment; keeping source", exc_info=True)
-                raise HandoffError(
-                    "会话已切换至目标账号，但用量账本写入失败；源账号会话文件已保留，重试同一目标即可补账并完成清理",
-                    status_code=503,
-                ) from exc
-            _mark_splits_persisted(state_db, sid, [committed_meta["seg_key"]])
-
-        # 8. Remove ONLY the copied source session files AFTER ledger persistence succeeded.
-        final_src_base = Path.home() if final_src_key == "system" else (final_src_home or src_base)
-        if final_src_base.resolve() != dst_base.resolve():
-            _remove_single_session_files(final_src_base, final_agy_sid)
-
-        logger.info(
-            "agy handoff: session=%s agy_sid=%s %s -> %s (steps=%d, brain=%s)",
-            sid[:24], final_agy_sid[:12], final_src_key[:12], dst_key[:12], final_step_count, migrated_brain,
-        )
-        return {
-            "status": "ok",
-            "changed": True,
-            "session_id": sid,
-            "agy_sid": final_agy_sid,
-            "from_account_id": final_src_key,
-            "account_id": dst_key,
-            "label": dst_label,
-            "migrated_db": migrated_db,
-            "migrated_brain": migrated_brain,
-            "prior_steps": final_step_count,
-        }
+            logger.info(
+                "agy handoff: session=%s agy_sid=%s %s -> %s (steps=%d, brain=%s)",
+                sid[:24], final_agy_sid[:12], final_src_key[:12], dst_key[:12], final_step_count, migrated_brain,
+            )
+            return {
+                "status": "ok",
+                "changed": True,
+                "session_id": sid,
+                "agy_sid": final_agy_sid,
+                "from_account_id": final_src_key,
+                "account_id": dst_key,
+                "label": dst_label,
+                "migrated_db": migrated_db,
+                "migrated_brain": migrated_brain,
+                "prior_steps": final_step_count,
+            }

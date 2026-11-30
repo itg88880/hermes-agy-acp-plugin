@@ -57,16 +57,25 @@ _REDACTIONS: tuple[tuple[re.Pattern[str], str], ...] = (
     (re.compile(r"\bya29\.[A-Za-z0-9._-]{10,}"), "<token>"),
     (re.compile(r"\b(?:sk|pk|rk)-[A-Za-z0-9_-]{8,}"), "<key>"),
     (re.compile(r"\b(?:gh[pousr]_|github_pat_)[A-Za-z0-9_]{8,}"), "<token>"),
+    (re.compile(r"\bhf_[A-Za-z0-9]{10,}\b"), "<token>"),
+    (re.compile(r"\bGOCSPX-[A-Za-z0-9_-]{10,}"), "<token>"),
     (re.compile(r"\bAIza[A-Za-z0-9_-]{10,}"), "<key>"),
     (re.compile(r"\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{4,}"), "<jwt>"),
     (re.compile(r"(?i)\bauthorization\s*:\s*basic\s+[A-Za-z0-9+/=]{4,}"), "Authorization: Basic <redacted>"),
     (re.compile(r"(?i)\bbearer\s+[A-Za-z0-9._~+/-]{8,}"), "bearer <token>"),
     (re.compile(r"([a-zA-Z][a-zA-Z0-9+.-]*://)([^/\s:@\"']+:[^/\s@\"']+@)"), r"\1<redacted>@"),
-    (re.compile(r"(?i)(?<![A-Za-z0-9])([\"']?)([A-Za-z0-9_]*(?:key|token|secret|password|passwd|credential)[A-Za-z0-9_]*)(\1\s*[:=]\s*)([\"'])([^\r\n]+?)\4"),
+    (re.compile(r"(?i)\b(mysql|mariadb|mysqldump)\b([^\r\n]*?\s)-p([^\s\"';)}\]]{2,})"), r"\1\2-p<redacted>"),
+    (re.compile(r"(?i)(--?(?:api[-_]?key|client[-_]?secret|access[-_]?token|auth[-_]?token|token|secret|password|passwd)\s+)"
+                r"(?!<redacted>|<token>|<key>|<jwt>|<data>|<private_key>)(?!-)([^\s\"';)}\]]{4,})"),
+     r"\1<redacted>"),
+    (re.compile(r"(?i)(?<![A-Za-z0-9_])([\"']?)([A-Za-z0-9_]*(?:key|token|secret|password|passwd|credential|(?:^|_)pass\b)[A-Za-z0-9_]*)(\1\s*[:=]\s*)([\"'])([^\r\n]+?)\4"),
      r"\1\2\3\4<redacted>\4"),
-    (re.compile(r"(?i)(?<![A-Za-z0-9])(?!(?:total|input|output|cache_read|cache_write|max|prompt|completion|reasoning)_tokens\b)"
-                r"([A-Za-z0-9_]*(?:key|token|secret|password|passwd|credential)[A-Za-z0-9_]*)(\s*[=:]\s*)"
+    (re.compile(r"(?i)(?<![A-Za-z0-9_])(?!(?:total|input|output|cache_read|cache_write|max|prompt|completion|reasoning)_tokens\b)"
+                r"([A-Za-z0-9_]*(?:key|token|secret|password|passwd|credential|(?:^|_)pass\b)[A-Za-z0-9_]*)(\s*[=:]\s*)"
                 r"(?!<redacted>|<token>|<key>|<jwt>|<data>|<private_key>)([^\s\"',;)}\]]{3,})"),
+     r"\1\2<redacted>"),
+    (re.compile(r"(?<![A-Za-z0-9_])([A-Z][A-Z0-9_]*(?:_KEY|_TOKEN|_SECRET|_PASSWORD|_PASSWD|_PASS|_CREDENTIAL))([ \t]+)"
+                r"(?!<redacted>|<token>|<key>|<jwt>|<data>|<private_key>)(?!-)([^\s\"'=:,;)}\]]{8,})"),
      r"\1\2<redacted>"),
 )
 import hashlib

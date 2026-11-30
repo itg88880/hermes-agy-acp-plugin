@@ -137,11 +137,19 @@ def _collect_undefined_names(py_path: Path) -> list[tuple[int, str]]:
         if isinstance(node, (ast.ListComp, ast.SetComp, ast.DictComp, ast.GeneratorExp)):
             comp_defs = set(enclosing)
             missing: list[tuple[int, str]] = []
+
+            def _collect_walrus(expr: ast.AST) -> None:
+                for sub in ast.walk(expr):
+                    if isinstance(sub, ast.NamedExpr):
+                        _bound_in_target(sub.target, comp_defs)
+
             for gen in node.generators:
                 missing.extend(_check_expr(gen.iter, comp_defs))
+                _collect_walrus(gen.iter)
                 _bound_in_target(gen.target, comp_defs)
                 for if_clause in gen.ifs:
                     missing.extend(_check_expr(if_clause, comp_defs))
+                    _collect_walrus(if_clause)
             if isinstance(node, ast.DictComp):
                 missing.extend(_check_expr(node.key, comp_defs))
                 missing.extend(_check_expr(node.value, comp_defs))
@@ -281,6 +289,19 @@ class TestStaticAndContractGates(unittest.TestCase):
             if absent:
                 missing[mod_name] = absent
         self.assertEqual(missing, {}, f"Host target spec drift detected: {missing}")
+
+    def test_executor_gate_contract_matches_live_hermes_tool_executor(self) -> None:
+        hermes_root = next((p for p in HERMES_CANDIDATES if p is not None and (p / "hermes_cli").is_dir()), None)
+        if hermes_root is None:
+            self.skipTest("Local hermes-agent checkout not present")
+        if str(hermes_root) not in sys.path:
+            sys.path.insert(0, str(hermes_root))
+        import importlib
+        importlib.import_module("agent.tool_executor")
+        _ensure_pkg_loaded()
+        host_tools = importlib.import_module("agy_acp_spike_testpkg.core.host_tools")
+        ok, reason = host_tools.check_executor_gate_contract()
+        self.assertTrue(ok, f"Executor gate contract drift: {reason}")
 
 
 if __name__ == "__main__":

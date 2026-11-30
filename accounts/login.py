@@ -441,11 +441,31 @@ def _receipt_on_time(receipt: dict, deadline: int, expired: bool) -> bool:
 
 # ── start ────────────────────────────────────────────────────────────────────────────────────
 
-def _new_id(login_root: Path) -> str:
+def _new_id(login_root: Path, store: Any = None) -> str:
     while True:
         candidate = secrets.token_hex(16)
-        if not (login_root / candidate).exists():
+        if not (login_root / candidate).exists() and (store is None or _registered_by_id(store, candidate) is None):
             return candidate
+
+
+def _cleanup_staging_home(store: Any, attempt_id: str, meta: Optional[dict] = None) -> None:
+    """Remove an unregistered staging HOME after a terminal non-verified login outcome."""
+    if not ID.fullmatch(str(attempt_id or '')):
+        return
+    homes_dir = getattr(store, 'homes_dir', None)
+    discard = getattr(store, 'discard_home', None)
+    if not homes_dir or not callable(discard):
+        return
+    if meta is not None and meta.get('home'):
+        try:
+            if Path(str(meta['home'])) != Path(homes_dir) / attempt_id:
+                return
+        except Exception:
+            return
+    if _registered_by_id(store, attempt_id) is not None:
+        return
+    with contextlib.suppress(OSError, ValueError, RuntimeError):
+        discard(attempt_id)
 
 
 def _command_file(at: _At, directory: Path, home: Path, job: Path) -> Path:
@@ -490,7 +510,7 @@ def start(store: Any, attempt_id: Optional[str] = None, label: Optional[str] = N
         raise BadRequest('invalid attempt id')
 
     with _lock, contextlib.closing(_At(_open_dir(login_root))) as root:
-        attempt_id = attempt_id or _new_id(login_root)
+        attempt_id = attempt_id or _new_id(login_root, store)
         directory = login_root / attempt_id
         created = True
         try:
@@ -505,6 +525,13 @@ def start(store: Any, attempt_id: Optional[str] = None, label: Optional[str] = N
                     return _view(meta)  # duplicate start: one live attempt, one Terminal
                 if meta.get('status') == 'verified':
                     return _view(meta)
+            if _registered_by_id(store, attempt_id) is not None:
+                if created:
+                    at.close()
+                    with contextlib.suppress(OSError):
+                        os.rmdir(attempt_id, dir_fd=root.fd)
+                raise BadRequest('attempt id belongs to a registered account')
+            if meta is not None:
                 at.unlink('cancel.flag')
                 at.unlink('result.json')
                 at.unlink('worker.log')
@@ -548,6 +575,7 @@ def _start_locked(store: Any, at: _At, directory: Path, attempt_id: str, label: 
     except Exception:
         record['status'], record['detail'] = 'failed', 'launch_failed'
         at.write_json('meta.json', record)
+        _cleanup_staging_home(store, attempt_id, record)
         return _view(record)
 
     at.write_json('meta.json', record)
@@ -561,6 +589,7 @@ def _start_locked(store: Any, at: _At, directory: Path, attempt_id: str, label: 
     if failed:
         record['status'], record['detail'] = 'failed', 'launch_failed'
         at.write_json('meta.json', record)
+        _cleanup_staging_home(store, attempt_id, record)
     return _view(record)
 
 
@@ -592,7 +621,7 @@ def _log_identity(home: Path) -> Optional[str]:
         try:
             if not _owned(os.fstat(dir_fd), True):
                 continue
-            names = sorted(name for name in os.listdir(dir_fd) if name.endswith('.log'))[:20]
+            names = sorted((name for name in os.listdir(dir_fd) if name.endswith('.log')), reverse=True)[:200]
             for name in names:
                 try:
                     fd = os.open(name, os.O_RDONLY | o_nofollow | os.O_NONBLOCK, dir_fd=dir_fd)
@@ -659,29 +688,36 @@ def _verify(store: Any, at: _At, meta: dict, receipt: dict) -> None:
     state = receipt.get('state')
     if state == 'cancelled':
         _set_status(at, meta, 'cancelled', detail='cancelled_by_operator', only_from=('verifying',))
+        _cleanup_staging_home(store, meta['id'], meta)
         return
     if state == 'timeout':
         _set_status(at, meta, 'expired', detail='timed_out', only_from=('verifying',))
+        _cleanup_staging_home(store, meta['id'], meta)
         return
     if state != 'exited' or receipt.get('exit') != 0:
         _set_status(at, meta, 'failed', detail='sign_in_failed', only_from=('verifying',))
+        _cleanup_staging_home(store, meta['id'], meta)
         return
     if at.exists('cancel.flag'):
         _set_status(at, meta, 'cancelled', detail='cancelled_by_operator', only_from=('verifying',))
+        _cleanup_staging_home(store, meta['id'], meta)
         return
 
     home = Path(str(meta.get('home') or ''))
     email = _identity(home)
     if not email:
         _set_status(at, meta, 'failed', detail='identity_unreadable', only_from=('verifying',))
+        _cleanup_staging_home(store, meta['id'], meta)
         return
     if at.exists('cancel.flag'):
         _set_status(at, meta, 'cancelled', detail='cancelled_by_operator', only_from=('verifying',))
+        _cleanup_staging_home(store, meta['id'], meta)
         return
+    rt = _runtime()
     payload = None
     for attempt in range(2):  # bounded reread: propagation right after sign-in may lag once
         try:
-            payload = _runtime().quota_payload(home)
+            payload = rt.quota_payload(home)
             break
         except Exception:
             if attempt:
@@ -692,11 +728,26 @@ def _verify(store: Any, at: _At, meta: dict, receipt: dict) -> None:
             _set_status(at, meta, 'cancelled', detail='cancelled_by_operator', only_from=('verifying',))
         else:
             _set_status(at, meta, 'failed', detail='usage_unverified', only_from=('verifying',))
+        _cleanup_staging_home(store, meta['id'], meta)
         return
     reported = _payload_emails(payload)
     if reported and email not in reported:
         _set_status(at, meta, 'failed', detail='identity_mismatch', only_from=('verifying',))
+        _cleanup_staging_home(store, meta['id'], meta)
         return
+    model_listing_fn = getattr(rt, 'model_listing', None)
+    if callable(model_listing_fn):
+        try:
+            raw_models = model_listing_fn(home)
+        except Exception:
+            raw_models = None
+        if not raw_models or not _sibling('catalog').parse_listing(raw_models):
+            if at.exists('cancel.flag'):
+                _set_status(at, meta, 'cancelled', detail='cancelled_by_operator', only_from=('verifying',))
+            else:
+                _set_status(at, meta, 'failed', detail='models_unverified', only_from=('verifying',))
+            _cleanup_staging_home(store, meta['id'], meta)
+            return
 
     # Atomic boundary: re-check cancel.flag + nonce under _lock, register once, and publish meta atomically.
     with _lock:
@@ -705,6 +756,7 @@ def _verify(store: Any, at: _At, meta: dict, receipt: dict) -> None:
             return
         if at.exists('cancel.flag'):
             _set_status(at, meta, 'cancelled', detail='cancelled_by_operator', only_from=('verifying',))
+            _cleanup_staging_home(store, meta['id'], meta)
             return
         label = (meta.get('label') or '').strip() or email
         try:
@@ -717,6 +769,7 @@ def _verify(store: Any, at: _At, meta: dict, receipt: dict) -> None:
                 _set_status(at, meta, 'cancelled', detail='cancelled_by_operator', only_from=('verifying',))
             else:
                 _set_status(at, meta, 'failed', detail='register_failed', only_from=('verifying',))
+            _cleanup_staging_home(store, meta['id'], meta)
             return
         # A duplicate identity is adopted onto the row that already owns it, never a second row.
         adopted = registered if isinstance(registered, str) and ID.fullmatch(registered) else meta['id']
@@ -790,6 +843,8 @@ def _recover_verifying_locked(store: Any, at: _At, meta: dict, fresh: dict, *, c
 
     if cancelled_intent or at.exists('cancel.flag'):
         _set_status(at, meta, 'cancelled', detail='cancelled_by_operator', only_from=('verifying',))
+        if at.exists('result.json') or _now() > int(fresh.get('expires_at') or 0) + GRACE:
+            _cleanup_staging_home(store, attempt_id, fresh)
         return False, None
 
     deadline = int(fresh.get('expires_at') or 0)
@@ -799,13 +854,18 @@ def _recover_verifying_locked(store: Any, at: _At, meta: dict, fresh: dict, *, c
     if receipt is not None and home.is_dir():
         if not _receipt_on_time(receipt, deadline, expired):
             _set_status(at, meta, 'expired', detail='timed_out', only_from=('verifying',))
+            _cleanup_staging_home(store, attempt_id, fresh)
             return False, None
         _verifying_in_process.add((attempt_id, nonce))
         return True, receipt
     if expired:
         _set_status(at, meta, 'expired', detail='timed_out', only_from=('verifying',))
+        if receipt is not None or _now() > deadline + GRACE:
+            _cleanup_staging_home(store, attempt_id, fresh)
         return False, None
     _set_status(at, meta, 'failed', detail='verify_interrupted', only_from=('verifying',))
+    if receipt is not None or _now() > deadline + GRACE:
+        _cleanup_staging_home(store, attempt_id, fresh)
     return False, None
 
 
@@ -832,13 +892,18 @@ def status(store: Any, attempt_id: str) -> dict:
                 receipt = _valid_receipt(at, fresh)
                 if at.exists('cancel.flag'):
                     _set_status(at, meta, 'cancelled', detail='cancelled_by_operator', only_from=('running',))
+                    if receipt is not None or _now() > deadline + GRACE:
+                        _cleanup_staging_home(store, attempt_id, fresh)
                 elif receipt is None:
                     if expired:
                         at.flag('cancel.flag')
                         _set_status(at, meta, 'expired', detail='timed_out', only_from=('running',))
+                        if _now() > deadline + GRACE:
+                            _cleanup_staging_home(store, attempt_id, fresh)
                 else:
                     if not _receipt_on_time(receipt, deadline, expired):
                         _set_status(at, meta, 'expired', detail='timed_out', only_from=('running',))
+                        _cleanup_staging_home(store, attempt_id, fresh)
                     elif _set_status(at, meta, 'verifying', only_from=('running',)):
                         lease_key = (attempt_id, nonce)
                         _verifying_in_process.add(lease_key)
@@ -875,9 +940,9 @@ def settle_completed(store: Any, *, limit: int = 5) -> list[dict]:
         entries = sorted(login_dir.iterdir(), key=lambda p: p.stat().st_mtime, reverse=True)
     except OSError:
         return settled
+    homes_dir = getattr(store, 'homes_dir', None)
+    now_wall = time.time()
     for child in entries:
-        if len(settled) >= limit:
-            break
         aid = child.name
         if child.is_symlink() or not child.is_dir() or not ID.fullmatch(aid):
             continue
@@ -889,9 +954,22 @@ def settle_completed(store: Any, *, limit: int = 5) -> list[dict]:
             meta = json.loads(meta_path.read_text(encoding='utf-8'))
         except Exception:
             continue
-        if not isinstance(meta, dict) or meta.get('status') not in LIVE:
+        if not isinstance(meta, dict):
             continue
-        if meta.get('status') == 'running' and not res_path.is_file():
+        st = meta.get('status')
+        if st in ('failed', 'cancelled', 'expired') and homes_dir:
+            try:
+                if (Path(homes_dir) / aid).exists():
+                    if res_path.is_file() or (now_wall - meta_path.stat().st_mtime) > (GRACE + 2):
+                        _cleanup_staging_home(store, aid, meta)
+            except OSError:
+                pass
+            continue
+        if len(settled) >= limit:
+            continue
+        if st not in LIVE:
+            continue
+        if st == 'running' and not res_path.is_file():
             continue
         try:
             settled.append(status(store, aid))
@@ -915,6 +993,8 @@ def cancel(store: Any, attempt_id: str) -> dict:
             at.flag('cancel.flag')
             if fresh.get('status') == 'running':
                 _set_status(at, meta, 'cancelled', detail='cancelled_by_operator', only_from=('running',))
+                if at.exists('result.json') or _now() > int(fresh.get('expires_at') or 0) + GRACE:
+                    _cleanup_staging_home(store, attempt_id, fresh)
             else:
                 lease_key = (attempt_id, str(fresh.get('nonce') or ''))
                 if lease_key in _verifying_in_process:

@@ -40,9 +40,11 @@ _SUBAGENT_CID_RE = re.compile(r'"conversationId"\s*:\s*"([0-9a-fA-F-]{36})"')
 _SENDER_RE = re.compile(r"\bsender=([0-9a-fA-F-]{36})\b")
 _MODEL_EFFORT_RE = re.compile(r"(?:-tiered)?-(?:low|medium|high|xhigh|extra-high|max|minimal)$", re.I)
 _TIMESTAMP_LINE_RE = re.compile(r"^(?:Created At|Completed At):[^\n]*\n?", re.MULTILINE)
+_EXIT_CODE_RE = re.compile(r"(?m)^Command exited with code\s+(-?\d+)\.?\s*$")
 _FENCE_BACKTICKS_RE = re.compile(r"`{3,}[A-Za-z0-9_+-]*")
 
 _POLL_INTERVAL_S = 0.45
+_BIND_GRACE_S = 2.5
 _MAX_MIRROR_TOOL_CHARS = 8000
 _MAX_MIRROR_CONTENT_CHARS = 32_000
 _MAX_MIRROR_REASONING_CHARS = 32_000
@@ -628,15 +630,24 @@ def _registry_unregister(subagent_id: str, proxy: Optional[_AgyChildProxyAgent])
         logger.debug("agy subagent_watch: registry unregister failed", exc_info=True)
 
 
-def _format_mirror_tool_output(tool_name: str, raw_content: str) -> str:
-    cleaned = _TIMESTAMP_LINE_RE.sub("", str(raw_content or "")).strip()
+def _format_mirror_tool_output(tool_name: str, raw_content: str, *, failed: bool = False) -> str:
+    raw = str(raw_content or "")
+    cleaned = _TIMESTAMP_LINE_RE.sub("", raw).strip()
     cleaned = redact_secrets(cleaned)
     if len(cleaned) > _MAX_MIRROR_TOOL_CHARS:
         cleaned = cleaned[:_MAX_MIRROR_TOOL_CHARS].rstrip() + "\n… (truncated)"
     if tool_name == "read_file":
         return json.dumps({"content": cleaned or "(empty)"}, ensure_ascii=False)
     if tool_name == "terminal":
-        return json.dumps({"output": cleaned, "exit_code": 0}, ensure_ascii=False)
+        m = _EXIT_CODE_RE.search(raw)
+        if m:
+            try:
+                exit_code = int(m.group(1))
+            except ValueError:
+                exit_code = 1 if failed else 0
+        else:
+            exit_code = 1 if failed else 0
+        return json.dumps({"output": cleaned, "exit_code": exit_code}, ensure_ascii=False)
     return json.dumps({"output": cleaned or "completed"}, ensure_ascii=False)
 
 
@@ -715,6 +726,7 @@ class AgySubagentWatcher:
         self._tracked: dict[str, _TrackedChild] = {}
         self._claimed_child_sids: set[str] = set()
         self._discovered_queue: list[str] = []
+        self._discovered_first_seen: dict[str, float] = {}
         self._completed_by_parent: set[str] = set()
         self._all_finished_at: float = 0.0
 
@@ -911,10 +923,12 @@ class AgySubagentWatcher:
                     sid = m.group(1)
                     if _UUID_RE.fullmatch(sid) and sid not in self._claimed_child_sids and sid not in self._discovered_queue:
                         self._discovered_queue.append(sid)
+                        self._discovered_first_seen.setdefault(sid, time.monotonic())
             elif t == "SYSTEM_MESSAGE":
-                for m in _SENDER_RE.finditer(content):
-                    self._completed_by_parent.add(m.group(1))
-                if "All your subagents and background tasks have finished" in content:
+                if (
+                    "All your subagents and background tasks have finished" in content
+                    and ("sender=system" in content or not _SENDER_RE.search(content))
+                ):
                     self._all_finished_at = time.monotonic()
 
     def _bind_discovered_children(self) -> None:
@@ -924,10 +938,13 @@ class AgySubagentWatcher:
             unbound = [c for c in self._tracked.values() if not c.done and not c.child_sid]
         if not unbound:
             return
+        now = time.monotonic()
         remaining: list[str] = []
         for sid in self._discovered_queue:
             if sid in self._claimed_child_sids:
+                self._discovered_first_seen.pop(sid, None)
                 continue
+            first_seen = self._discovered_first_seen.setdefault(sid, now)
             tp = _transcript_for(self._brain, sid)
             hint = _child_header_hint(tp) if tp is not None else ""
             chosen: Optional[_TrackedChild] = None
@@ -936,15 +953,20 @@ class AgySubagentWatcher:
             elif hint:
                 for cand in unbound:
                     needle = (cand.role or cand.goal[:40]).strip().lower()
-                    if needle and needle in hint:
+                    escaped = json.dumps(needle, ensure_ascii=False)[1:-1].lower() if needle else ""
+                    if needle and (needle in hint or (escaped and escaped in hint)):
                         chosen = cand
                         break
             if chosen is None and unbound:
+                if len(unbound) > 1 and (not hint or (now - first_seen) < _BIND_GRACE_S):
+                    remaining.append(sid)
+                    continue
                 chosen = unbound[0]
             if chosen is not None:
                 chosen.child_sid = sid
                 chosen.child_path = tp
                 self._claimed_child_sids.add(sid)
+                self._discovered_first_seen.pop(sid, None)
                 if chosen.db_ready:
                     _db_patch_child_model(self._db, chosen.hermes_child_sid, chosen.model, sid)
                 unbound.remove(chosen)
@@ -1071,6 +1093,8 @@ class AgySubagentWatcher:
                     if isinstance(tcs, list) and tcs:
                         mirror_calls: list[dict[str, Any]] = []
                         emitted_events: list[tuple[str, str]] = []
+                        step_has_send_message = False
+                        step_has_other_tool = False
                         for tc in tcs:
                             if not isinstance(tc, dict):
                                 continue
@@ -1078,10 +1102,12 @@ class AgySubagentWatcher:
                             native_name, native_args, preview = _shape_child_tool(tc)
                             preview = _safe_bounded_text(preview, _MAX_EMIT_PREVIEW_CHARS)
                             if "send_message" in raw_tc_name:
-                                child.saw_send_message = True
+                                step_has_send_message = True
                                 msg_body = str(_tc_args(tc).get("Message") or _tc_args(tc).get("message") or "").strip()
                                 if msg_body:
                                     child.sent_report = _safe_bounded_text(msg_body, _MAX_MIRROR_CONTENT_CHARS)
+                            elif native_name != "update_focus":
+                                step_has_other_tool = True
                             if preview:
                                 child.tool_count += 1
                                 tc_id = f"{child.call_id}_t{child.tool_count}"
@@ -1102,6 +1128,10 @@ class AgySubagentWatcher:
                                         }
                                     )
                                     child.pending_tool_calls.append((tc_id, native_name))
+                        if step_has_other_tool:
+                            child.saw_send_message = False
+                        elif step_has_send_message:
+                            child.saw_send_message = True
                         if child.db_ready and child.hermes_child_sid and (mirror_calls or thinking or content):
                             _db_append_child_message(
                                 self._db,
@@ -1144,23 +1174,28 @@ class AgySubagentWatcher:
                             )
                             if content and not child.sent_report:
                                 child.report_mirrored = True
-                        if child.saw_send_message and str(obj.get("status") or "").upper() == "DONE":
+                        has_pending_work = any(tc_name != "send_message" for _tc_id, tc_name in child.pending_tool_calls)
+                        if child.saw_send_message and not has_pending_work and str(obj.get("status") or "").upper() == "DONE":
                             self._complete_child(child)
                             return
                 elif t == "GENERIC":
                     content = str(obj.get("content") or "")
-                    if "Message sent to" in content:
-                        child.saw_send_message = True
-                    if child.db_ready and child.hermes_child_sid and child.pending_tool_calls:
+                    failed = str(obj.get("status") or "").upper() in ("ERROR", "FAILED")
+                    if child.pending_tool_calls:
                         tc_id, tc_name = child.pending_tool_calls.popleft()
-                        _db_append_child_message(
-                            self._db,
-                            child.hermes_child_sid,
-                            role="tool",
-                            tool_call_id=tc_id,
-                            tool_name=tc_name,
-                            content=_format_mirror_tool_output(tc_name, content),
-                        )
+                        if tc_name == "send_message" and "Message sent to" in content:
+                            child.saw_send_message = True
+                        if child.db_ready and child.hermes_child_sid:
+                            _db_append_child_message(
+                                self._db,
+                                child.hermes_child_sid,
+                                role="tool",
+                                tool_call_id=tc_id,
+                                tool_name=tc_name,
+                                content=_format_mirror_tool_output(tc_name, content, failed=failed),
+                            )
+                    elif "Message sent to" in content:
+                        child.saw_send_message = True
                 if isinstance(step_idx, int):
                     child.emitted_steps.add(step_idx)
 

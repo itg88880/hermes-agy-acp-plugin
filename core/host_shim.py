@@ -228,6 +228,7 @@ class WholeTurnOutcome:
     stop_reason: str = ""
     missed_steer: str = ""
     unconfirmed_steer: str = ""
+    sent_unverified_steer: str = ""
     outcome_unknown: bool = False
     usage: Optional[dict[str, Any]] = None
     partial_streamed: bool = False
@@ -420,6 +421,9 @@ def _patch_transports(mod: Any) -> None:
             return str(raw_reason or "stop")
 
     register_transport("acp_agent", _AcpAgentTransportPlaceholder)
+    registry_map = getattr(mod, "_REGISTRY", None)
+    if isinstance(registry_map, dict) and "acp_agent" in registry_map:
+        _STATE["originals"].append(("dict", registry_map, "acp_agent", _MISSING, "agent.transports"))
     _STATE["transports_registered"].add("acp_agent")
 
 
@@ -934,6 +938,9 @@ def _build_whole_turn_history(messages: Any, current_idx: int) -> tuple[dict[str
             row["row_id"] = str(msg["id"])
         if msg.get("_compressed_summary"):
             row["_compressed_summary"] = True
+        dmeta = msg.get("display_metadata")
+        if role == "assistant" and isinstance(dmeta, dict) and dmeta.get("agy_turn_failed"):
+            row["_turn_failed"] = True
         out.append(row)
     return tuple(out)
 
@@ -970,7 +977,13 @@ def _build_whole_turn_context(agent: Any, s: Any) -> WholeTurnContext:
     with contextlib.suppress(Exception):
         profile_home = str(get_hermes_home().resolve())
 
-    return WholeTurnContext(
+    ctx_cls = WholeTurnContext
+    with contextlib.suppress(Exception):
+        reg = sys.modules.get("agent.turn_runtime_registry")
+        if reg is not None and not getattr(reg, "_AGY_SHIM_REGISTRY", False):
+            ctx_cls = getattr(reg, "WholeTurnContext", WholeTurnContext)
+
+    return ctx_cls(
         history=history,
         turn_memory=turn_memory,
         current_row_id=current_row_id,
@@ -1143,6 +1156,8 @@ def _finish_whole_turn(conv_mod: Any, agent: Any, s: Any, outcome: WholeTurnOutc
                     "content": s.final_response,
                     "finish_reason": "stop",
                 }
+                if s.failed:
+                    row_fin["display_metadata"] = {"agy_turn_failed": True}
                 if outcome.reasoning:
                     row_fin["reasoning"] = outcome.reasoning
                     row_fin["reasoning_content"] = outcome.reasoning
@@ -1158,6 +1173,9 @@ def _finish_whole_turn(conv_mod: Any, agent: Any, s: Any, outcome: WholeTurnOutc
             result["missed_steer"] = outcome.missed_steer
         if outcome.unconfirmed_steer:
             result["unconfirmed_steer"] = outcome.unconfirmed_steer
+        sent_unverified = getattr(outcome, "sent_unverified_steer", "")
+        if sent_unverified:
+            result["sent_unverified_steer"] = sent_unverified
     return result
 
 
@@ -1167,10 +1185,11 @@ def _impl_turn_without_loop(
     _track_agent(agent)
     if block_message:
         return orig_turn(agent, s, block_message, *args, **kwargs)
-    from agent.turn_runtime_registry import (
-        get_whole_turn_runtime as _get_wt_runtime,
-        whole_turn_api_modes as _wt_modes,
-    )
+    import agent.turn_runtime_registry as _tr_reg
+    _get_wt_runtime = _tr_reg.get_whole_turn_runtime
+    _wt_modes = _tr_reg.whole_turn_api_modes
+    req_cls = getattr(_tr_reg, "WholeTurnRequest", WholeTurnRequest)
+    outcome_cls = getattr(_tr_reg, "WholeTurnOutcome", WholeTurnOutcome)
 
     api_mode = str(getattr(agent, "api_mode", "") or "")
     if api_mode not in _wt_modes():
@@ -1188,7 +1207,7 @@ def _impl_turn_without_loop(
     if runner is None:
         return _finish_whole_turn(
             conv, agent, s,
-            WholeTurnOutcome(error=f"No whole-turn runtime is registered for api_mode {api_mode!r}."),
+            outcome_cls(error=f"No whole-turn runtime is registered for api_mode {api_mode!r}."),
         )
 
     from agent.runtime_cwd import resolve_agent_cwd
@@ -1196,7 +1215,7 @@ def _impl_turn_without_loop(
     text, media_parts = _extract_user_turn(s.original_user_message, s.user_message)
     cwd = str(getattr(agent, "session_cwd", None) or resolve_agent_cwd())
     context = _build_whole_turn_context(agent, s)
-    request = WholeTurnRequest(
+    request = req_cls(
         text=text,
         cwd=cwd,
         session_id=hsid,
@@ -1215,35 +1234,38 @@ def _impl_turn_without_loop(
             claim_stream_writer(agent)
         raw = runner(agent, request)
     except InterruptedError as exc:
-        return _finish_whole_turn(conv, agent, s, WholeTurnOutcome(interrupted=True, error=str(exc)))
+        return _finish_whole_turn(conv, agent, s, outcome_cls(interrupted=True, error=str(exc)))
     except Exception as exc:
         logger.exception("whole-turn runtime %s failed", api_mode)
-        return _finish_whole_turn(conv, agent, s, WholeTurnOutcome(error=f"The {api_mode} runtime failed: {exc}"))
+        return _finish_whole_turn(conv, agent, s, outcome_cls(error=f"The {api_mode} runtime failed: {exc}"))
 
     if not isinstance(raw, dict):
         return _finish_whole_turn(
             conv, agent, s,
-            WholeTurnOutcome(error=f"The {api_mode} runtime returned {type(raw).__name__}, not a turn result."),
+            outcome_cls(error=f"The {api_mode} runtime returned {type(raw).__name__}, not a turn result."),
         )
     missed, unconfirmed = raw.get("missed_steer"), raw.get("unconfirmed_steer")
-    return _finish_whole_turn(
-        conv,
-        agent,
-        s,
-        WholeTurnOutcome(
-            text=raw.get("final_response") if isinstance(raw.get("final_response"), str) else "",
-            interrupted=bool(raw.get("interrupted")),
-            error=raw.get("error") if isinstance(raw.get("error"), str) and raw.get("error") else None,
-            stop_reason=str(raw.get("stop_reason") or ""),
-            missed_steer=missed if isinstance(missed, str) else "",
-            unconfirmed_steer=unconfirmed if isinstance(unconfirmed, str) else "",
-            outcome_unknown=bool(raw.get("outcome_unknown")) or str(raw.get("delivery_state") or "") == "unknown",
-            usage=raw.get("usage") if isinstance(raw.get("usage"), dict) else None,
-            partial_streamed=bool(raw.get("partial_streamed")),
-            projected_messages=tuple(raw["projected_messages"]) if isinstance(raw.get("projected_messages"), (list, tuple)) else (),
-            reasoning=raw.get("reasoning") if isinstance(raw.get("reasoning"), str) else "",
-        ),
-    )
+    sent_unverified = raw.get("sent_unverified_steer")
+    outcome_kwargs: dict[str, Any] = {
+        "text": raw.get("final_response") if isinstance(raw.get("final_response"), str) else "",
+        "interrupted": bool(raw.get("interrupted")),
+        "error": raw.get("error") if isinstance(raw.get("error"), str) and raw.get("error") else None,
+        "stop_reason": str(raw.get("stop_reason") or ""),
+        "missed_steer": missed if isinstance(missed, str) else "",
+        "unconfirmed_steer": unconfirmed if isinstance(unconfirmed, str) else "",
+        "outcome_unknown": bool(raw.get("outcome_unknown")) or str(raw.get("delivery_state") or "") == "unknown",
+        "usage": raw.get("usage") if isinstance(raw.get("usage"), dict) else None,
+        "partial_streamed": bool(raw.get("partial_streamed")),
+        "projected_messages": tuple(raw["projected_messages"]) if isinstance(raw.get("projected_messages"), (list, tuple)) else (),
+        "reasoning": raw.get("reasoning") if isinstance(raw.get("reasoning"), str) else "",
+    }
+    sent_unverified_str = sent_unverified if isinstance(sent_unverified, str) else ""
+    if "sent_unverified_steer" in getattr(outcome_cls, "__dataclass_fields__", {}):
+        outcome_kwargs["sent_unverified_steer"] = sent_unverified_str
+    res = _finish_whole_turn(conv, agent, s, outcome_cls(**outcome_kwargs))
+    if isinstance(res, dict) and sent_unverified_str and "sent_unverified_steer" not in res:
+        res["sent_unverified_steer"] = sent_unverified_str
+    return res
 
 
 def _patch_conversation_loop(conv: Any) -> None:
@@ -3316,6 +3338,15 @@ def flush() -> None:
 
 def get_shim_health() -> dict[str, Any]:
     """Return structured health diagnostics for installed host hooks and degraded targets."""
+    exec_gate: dict[str, Any] = {"ok": True, "status": "pending"}
+    if "agent.tool_executor" in sys.modules:
+        try:
+            from .host_tools import check_executor_gate_contract
+
+            gate_ok, gate_reason = check_executor_gate_contract()
+            exec_gate = {"ok": gate_ok, "reason": gate_reason}
+        except Exception as exc:
+            exec_gate = {"ok": False, "reason": f"check failed: {type(exc).__name__}"}
     with _LOCK:
         core_degraded = [m for m in _CORE_TURN_MODULES if m in _DEGRADED_TARGETS]
         return {
@@ -3326,6 +3357,7 @@ def get_shim_health() -> dict[str, Any]:
                 k for k in _TARGET_SPECS if k not in _PATCHED_MODULES and k not in _DEGRADED_TARGETS
             ),
             "degraded": {k: dict(v) for k, v in _DEGRADED_TARGETS.items()},
+            "executor_gate": exec_gate,
             "groups": {
                 "core_turn": {
                     "ok": not core_degraded,
@@ -3333,7 +3365,11 @@ def get_shim_health() -> dict[str, Any]:
                     "degraded": core_degraded,
                 },
             },
-            "healthy": not bool(_DEGRADED_TARGETS) and not _STATE.get("uninstalled", False),
+            "healthy": (
+                not bool(_DEGRADED_TARGETS)
+                and not _STATE.get("uninstalled", False)
+                and bool(exec_gate.get("ok", True))
+            ),
         }
 
 

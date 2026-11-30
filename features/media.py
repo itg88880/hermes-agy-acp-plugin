@@ -343,7 +343,10 @@ def _contained(path: Path, roots: Iterable[Path],
         return None, "is not a regular file"
     hermes_home = _existing_dir(_home())
     matched_explicit = next(
-        (er for er in explicit_roots if hermes_home is not None and er != hermes_home and _inside(resolved, er)),
+        (
+            er for er in explicit_roots
+            if hermes_home is not None and er != hermes_home and _inside(er, hermes_home) and _inside(resolved, er)
+        ),
         None,
     )
     if matched_explicit is not None and hermes_home is not None:

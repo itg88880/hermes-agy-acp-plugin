@@ -1335,6 +1335,262 @@ class TestAuditRegressionFixes(unittest.TestCase):
                 self.assertEqual(r2["account"]["email"], "new@example.com")
                 self.assertEqual(r2["groups"][0]["windows"][0]["remaining"], 0.8)
 
+    def test_h4_turn_lease_cross_copy_and_handoff_error_applied(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            pdir = Path(td).resolve()
+            store = self.store_mod.get_store(pdir)
+            acct_a = "1" * 32
+            acct_b = "2" * 32
+            home_a = store.new_home(acct_a)
+            store.new_home(acct_b)
+            store.add_verified(acct_a, "A", "a@example.com")
+            store.add_verified(acct_b, "B", "b@example.com")
+            store.select(acct_a, 0)
+
+            work_dir = pdir / "proj"
+            work_dir.mkdir()
+            agy_sid = "12121212-1212-1212-1212-121212121212"
+            _write_conv_db(home_a, agy_sid, "lease_turn")
+            _write_transcript(home_a, agy_sid, [
+                {"type": "PLANNER_RESPONSE", "model": "gemini-4-carbon", "input_tokens": 10, "output_tokens": 5, "created_at": "2026-11-30T10:00:00Z"},
+            ])
+            _init_state_db(pdir, [{
+                "id": "s_lease",
+                "model_config": json.dumps({"agy_acp_session": {"provider": "agy-acp", "session_id": agy_sid, "account_id": acct_a, "cwd": str(work_dir)}}),
+            }])
+
+            # 1. Cross-process/independent-fd turn lease blocks handoff with 409
+            with self.handoff_mod.acquire_turn_lease(pdir, "s_lease"):
+                with self.assertRaises(self.handoff_mod.HandoffError) as ctx:
+                    self.handoff_mod.handoff_session(pdir, "s_lease", acct_b, store=store)
+                self.assertEqual(ctx.exception.status_code, 409)
+
+            # 2. Sibling provider namespace copy in sys.modules is also checked & evicted
+            fake_pkg = "_hermes_user_provider_deadbeef00_agy_acp_spike"
+            fake_core = f"{fake_pkg}.core"
+            fake_acp_name = f"{fake_core}.acp_client"
+            evicted_sibling: list[str] = []
+
+            class _FakeSibPool:
+                def __init__(self):
+                    self._lock = threading.Lock()
+                    self._checked_out = {agy_sid}
+                    self._idle = {"idle_sib": types.SimpleNamespace(managed_home=home_a)}
+
+            sib_pool = _FakeSibPool()
+            sib_acp = types.ModuleType(fake_acp_name)
+            sib_acp.__file__ = str(PLUGIN_ROOT / "core" / "acp_client.py")
+            sib_acp._POOL = sib_pool
+            sib_acp.evict_pooled_session = lambda sid, **_kw: evicted_sibling.append(sid) or True
+            sys.modules[fake_acp_name] = sib_acp
+            try:
+                self.assertTrue(self.handoff_mod._has_active_turn(pdir, "s_lease", agy_sid))
+                sib_pool._checked_out.clear()
+                store._evict_account_pool(acct_a)
+                self.assertIn("idle_sib", evicted_sibling)
+            finally:
+                sys.modules.pop(fake_acp_name, None)
+
+            # 3. Low #7: ledger write failure after commit sets HandoffError.applied=True & ledger_pending=True
+            with mock.patch.object(self.usage_mod, "_write_ledger", side_effect=OSError(errno.ENOSPC, "full")):
+                with self.assertRaises(self.handoff_mod.HandoffError) as ctx_led:
+                    self.handoff_mod.handoff_session(pdir, "s_lease", acct_b, store=store)
+                self.assertEqual(ctx_led.exception.status_code, 503)
+                self.assertTrue(getattr(ctx_led.exception, "applied", False))
+                self.assertTrue(getattr(ctx_led.exception, "ledger_pending", False))
+
+    def test_m10_m11_low6_low8_login_hardening(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            pdir = Path(td).resolve()
+            store = self.store_mod.get_store(pdir)
+            acct_a = "a" * 32
+            store.new_home(acct_a)
+            store.add_verified(acct_a, "AcctA", "a@example.com")
+
+            # M10: login.start refuses registered account id; new_home refuses registered id; add_verified refuses identity overwrite
+            with mock.patch.object(self.login_mod, "status_support", return_value=(True, "")):
+                with self.assertRaises(self.login_mod.BadRequest):
+                    self.login_mod.start(store, attempt_id=acct_a, label="Hijack")
+            with self.assertRaises(self.store_mod.StoreError):
+                store.new_home(acct_a)
+            with self.assertRaises(self.store_mod.StoreError):
+                store.add_verified(acct_a, "Hijack", identity="c@example.com")
+
+            # Low #6: _log_identity checks newest logs beyond first 20 alphabetically
+            log_home = pdir / "log_test_home"
+            log_dir = log_home / ".gemini" / "antigravity-cli" / "log"
+            log_dir.mkdir(parents=True)
+            base_t = time.time() - 100
+            for i in range(25):
+                lp = log_dir / f"cli-{i:03d}.log"
+                lp.write_text(f"applyAuthResult: email=user{i}@example.com, authMethod=consumer\n", encoding="utf-8")
+                os.utime(lp, (base_t + i, base_t + i))
+            self.assertEqual(self.login_mod._log_identity(log_home), "user24@example.com")
+
+            # M11 + Low #8: model_listing failure blocks publish & cleans up staging home
+            aid_bad = "e" * 32
+            home_bad = store.new_home(aid_bad)
+            (home_bad / ".gemini").mkdir(parents=True, exist_ok=True)
+            (home_bad / ".gemini" / "google_accounts.json").write_text(json.dumps({"active": "new@example.com"}), encoding="utf-8")
+            attempt_dir = store.root / "login" / aid_bad
+            attempt_dir.mkdir(parents=True, exist_ok=True)
+            now = int(time.time())
+            (attempt_dir / "meta.json").write_text(json.dumps({
+                "id": aid_bad, "status": "running", "nonce": "nbad",
+                "home": str(home_bad), "label": "New", "created_at": now, "expires_at": now + 600,
+            }), encoding="utf-8")
+            (attempt_dir / "result.json").write_text(json.dumps({
+                "state": "exited", "exit": 0, "at": now, "nonce": "nbad",
+            }), encoding="utf-8")
+            fake_rt_empty_models = types.SimpleNamespace(
+                quota_payload=lambda h: {"status": "SUCCESS", "num_turns": 0, "command": {"name": "usage"}},
+                model_listing=lambda h: "",
+            )
+            with mock.patch.object(self.login_mod, "_runtime", return_value=fake_rt_empty_models):
+                res_bad = self.login_mod.status(store, aid_bad)
+            self.assertEqual(res_bad["status"], "failed")
+            self.assertEqual(res_bad["detail"], "models_unverified")
+            self.assertEqual([a["id"] for a in store.accounts()], [acct_a])
+            self.assertFalse(home_bad.exists())
+
+            # M11 passing models -> verified
+            aid_ok = "f" * 32
+            home_ok = store.new_home(aid_ok)
+            (home_ok / ".gemini").mkdir(parents=True, exist_ok=True)
+            (home_ok / ".gemini" / "google_accounts.json").write_text(json.dumps({"active": "ok@example.com"}), encoding="utf-8")
+            attempt_ok = store.root / "login" / aid_ok
+            attempt_ok.mkdir(parents=True, exist_ok=True)
+            (attempt_ok / "meta.json").write_text(json.dumps({
+                "id": aid_ok, "status": "running", "nonce": "nok",
+                "home": str(home_ok), "label": "Ok", "created_at": now, "expires_at": now + 600,
+            }), encoding="utf-8")
+            (attempt_ok / "result.json").write_text(json.dumps({
+                "state": "exited", "exit": 0, "at": now, "nonce": "nok",
+            }), encoding="utf-8")
+            fake_rt_ok = types.SimpleNamespace(
+                quota_payload=lambda h: {"status": "SUCCESS", "num_turns": 0, "command": {"name": "usage"}},
+                model_listing=lambda h: "gemini-4-carbon\tGemini 4 Carbon\n",
+            )
+            with mock.patch.object(self.login_mod, "_runtime", return_value=fake_rt_ok):
+                res_ok = self.login_mod.status(store, aid_ok)
+            self.assertEqual(res_ok["status"], "verified")
+            self.assertIn(aid_ok, [a["id"] for a in store.accounts()])
+
+    def test_m12_low9_reauth_nonblocking_sqlite_and_safe_rollback(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            pdir = Path(td).resolve()
+            store = self.store_mod.get_store(pdir)
+            old_id = "1" * 32
+            new_id = "2" * 32
+            home_old = store.new_home(old_id)
+            (home_old / ".gemini").mkdir(parents=True, exist_ok=True)
+            (home_old / ".gemini" / "oauth_creds.json").write_text('{"token":"old"}', encoding="utf-8")
+            store.add_verified(old_id, "Old", "same@example.com")
+
+            home_new = store.new_home(new_id)
+            (home_new / ".gemini").mkdir(parents=True, exist_ok=True)
+            (home_new / ".gemini" / "oauth_creds.json").write_text('{"token":"new"}', encoding="utf-8")
+
+            # M12: slow _preserve_session_dirs must NOT hold state.db write lock across copytree
+            copy_entered = threading.Event()
+            release_copy = threading.Event()
+            orig_preserve = store._preserve_session_dirs
+
+            def _slow_preserve(oh, nh):
+                copy_entered.set()
+                release_copy.wait(timeout=5.0)
+                return orig_preserve(oh, nh)
+
+            adopt_done = threading.Event()
+            adopt_err: list[BaseException] = []
+
+            def _run_adopt():
+                try:
+                    store.add_verified(new_id, "New", "same@example.com")
+                except BaseException as exc:
+                    adopt_err.append(exc)
+                finally:
+                    adopt_done.set()
+
+            with mock.patch.object(store, "_preserve_session_dirs", side_effect=_slow_preserve):
+                t = threading.Thread(target=_run_adopt, daemon=True)
+                t.start()
+                self.assertTrue(copy_entered.wait(timeout=3.0))
+                # Concurrent store.select succeeds immediately without hitting 5s SQLite lock
+                t0 = time.monotonic()
+                rev = store.select(old_id, 0)
+                self.assertEqual(rev, 1)
+                self.assertLess(time.monotonic() - t0, 1.0)
+                release_copy.set()
+                self.assertTrue(adopt_done.wait(timeout=5.0))
+            self.assertEqual(adopt_err, [])
+
+            # Low #9: rollback restores backup even if empty old_home/.runtime-tmp appeared between os.replace calls
+            new_id2 = "3" * 32
+            home_new2 = store.new_home(new_id2)
+            (home_new2 / ".gemini").mkdir(parents=True, exist_ok=True)
+            (home_new2 / ".gemini" / "oauth_creds.json").write_text('{"token":"v3"}', encoding="utf-8")
+            orig_replace = os.replace
+            calls = 0
+
+            def _raced_replace(src, dst):
+                nonlocal calls
+                calls += 1
+                if calls == 2 and Path(dst) == home_old:
+                    (home_old / ".runtime-tmp").mkdir(parents=True, exist_ok=True)
+                    raise OSError(errno.ENOTEMPTY, "Directory not empty")
+                return orig_replace(src, dst)
+
+            with mock.patch("os.replace", side_effect=_raced_replace):
+                with self.assertRaises(OSError):
+                    store._adopt_verified_home(new_id2, old_id)
+            self.assertTrue((home_old / ".gemini" / "oauth_creds.json").is_file())
+            self.assertEqual(
+                json.loads((home_old / ".gemini" / "oauth_creds.json").read_text(encoding="utf-8"))["token"],
+                "new",
+            )
+
+    def test_m13_corrupt_ledger_never_overwritten_and_recovery_merged(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            pdir = Path(td).resolve()
+            lpath = self.usage_mod._ledger_path(pdir)
+            lpath.parent.mkdir(parents=True, exist_ok=True)
+            corrupt_text = '{"version":1,"sessions":{"system:hist0":{"account_id":"system"'
+            lpath.write_text(corrupt_text, encoding="utf-8")
+
+            store = self.store_mod.get_store(pdir)
+            acct = "7" * 32
+            home = store.new_home(acct)
+            store.add_verified(acct, "Seven", "7@example.com")
+            agy_sid = "77777777-8888-9999-aaaa-bbbbbbbbbbbb"
+            _write_transcript(home, agy_sid, [
+                {"type": "PLANNER_RESPONSE", "model": "gemini-4-carbon", "input_tokens": 100, "output_tokens": 20, "created_at": "2026-11-30T10:00:00Z"},
+            ])
+            _init_state_db(pdir, [{
+                "id": "s_live",
+                "model_config": json.dumps({"agy_acp_session": {"provider": "agy-acp", "session_id": agy_sid, "account_id": acct}}),
+            }])
+
+            # GET /accounts path (collect_accounts_usage) must NOT overwrite corrupt live ledger
+            res = self.usage_mod.collect_accounts_usage(pdir, store=store)
+            self.assertTrue(res.get("ledger_corrupt"))
+            self.assertEqual(lpath.read_text(encoding="utf-8"), corrupt_text)
+            self.assertEqual(res["by_account"][acct]["all"]["requests"], 1)
+
+            # Delete snapshot must go to recovery sidecar without wiping corrupt live ledger
+            saved = self.usage_mod.snapshot_sessions_before_delete(
+                pdir,
+                [{"account_id": "system", "agy_sid": "", "hermes_sid": "del1", "model": "gemini-4-carbon", "api_calls": 2, "input_tokens": 40, "output_tokens": 10, "ts_s": time.time()}],
+                mark_deleted=True,
+            )
+            self.assertEqual(saved, 1)
+            self.assertEqual(lpath.read_text(encoding="utf-8"), corrupt_text)
+            with self.usage_mod._lock:
+                self.usage_mod._usage_cache.clear()
+            res2 = self.usage_mod.collect_accounts_usage(pdir, store=store)
+            self.assertTrue(res2.get("ledger_corrupt"))
+            self.assertEqual(res2["by_account"]["system"]["all"]["requests"], 2)
+
 
 if __name__ == "__main__":
     unittest.main()

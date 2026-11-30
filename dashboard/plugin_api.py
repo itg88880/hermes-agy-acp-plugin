@@ -79,7 +79,10 @@ MAX_PROBES = 3
 
 _HERE = Path(__file__).resolve().parent
 _PLUGIN_DIR = _HERE.parent
-_PKG = "_hermes_agy_acp_spike_runtime"
+_DEFAULT_PKG = "_hermes_agy_acp_spike_runtime"
+_PKG = _DEFAULT_PKG
+_PLUGIN_DIR_RESOLVED = _PLUGIN_DIR.resolve()
+_RELOAD_DIR_CACHE: dict[str, bool] = {}
 
 #: ``(profile, account_key) -> (expiry_monotonic, version, data)``; kept as a plain dict so an
 #: isolated import can clear it. ``account_key`` is the account id or ``"system"``.
@@ -106,19 +109,124 @@ def _now() -> float:
 
 # --- sibling modules ---------------------------------------------------------
 
-def _plugin_package() -> types.ModuleType:
-    """A namespace package for the plugin root, so siblings' relative imports resolve.
+def _module_belongs_to_plugin(mod: object) -> bool:
+    """True when *mod* is a package root for this plugin (live dir or providers snapshot)."""
+    if not isinstance(mod, types.ModuleType):
+        return False
+    candidates: list[Path] = []
+    mod_file = getattr(mod, "__file__", None)
+    if isinstance(mod_file, str) and mod_file:
+        candidates.append(Path(mod_file).parent)
+    for raw_path in getattr(mod, "__path__", None) or ():
+        if isinstance(raw_path, str) and raw_path:
+            candidates.append(Path(raw_path))
+    for cand in candidates:
+        try:
+            resolved = cand.resolve()
+        except OSError:
+            continue
+        if resolved == _PLUGIN_DIR_RESOLVED:
+            return True
+        key = str(resolved)
+        cached = _RELOAD_DIR_CACHE.get(key)
+        if cached is not None:
+            if cached:
+                return True
+            continue
+        is_match = (
+            (resolved / "core" / "acp_client.py").is_file()
+            and (resolved / "dashboard" / "plugin_api.py").is_file()
+            and (resolved / "plugin.yaml").is_file()
+        )
+        if is_match:
+            try:
+                yaml_txt = (resolved / "plugin.yaml").read_text(encoding="utf-8", errors="ignore")
+                is_match = bool(re.search(r"(?m)^name:\s*['\"]?agy-acp-spike['\"]?\s*$", yaml_txt))
+            except OSError:
+                is_match = False
+        _RELOAD_DIR_CACHE[key] = is_match
+        if is_match:
+            return True
+    return False
 
-    The dashboard loads this file by path (no package), and ``account_runtime`` imports
-    ``from .quota_windows import ...``; a namespace package keeps that working without
-    executing ``__init__.py`` (and re-registering the provider) a second time.
-    """
-    pkg = sys.modules.get(_PKG)
+
+def _package_root_for_module(mod_name: str) -> str:
+    if mod_name.startswith("hermes_plugins."):
+        parts = mod_name.split(".", 2)
+        return ".".join(parts[:2]) if len(parts) >= 2 else mod_name
+    return mod_name.split(".", 1)[0]
+
+
+def _resolve_runtime_pkg() -> str:
+    """Find the live provider package in ``sys.modules`` (if loaded) so pool/turn state is shared."""
+    if __package__ and "." in __package__:
+        own_root = __package__.rsplit(".", 1)[0]
+        if own_root in sys.modules:
+            return own_root
+    providers_mod = sys.modules.get("providers")
+    if providers_mod is not None:
+        prof = None
+        try:
+            home = Path(get_hermes_home())
+            layers = getattr(providers_mod, "_HOME_LAYERS", None)
+            layers_lock = getattr(providers_mod, "_HOME_LAYERS_LOCK", None)
+            if isinstance(layers, dict):
+                try:
+                    from hermes_constants import hermes_home_key
+                    hkey = hermes_home_key(home)
+                except Exception:
+                    hkey = str(home)
+                if layers_lock is not None:
+                    with layers_lock:
+                        layer = layers.get(hkey)
+                else:
+                    layer = layers.get(hkey)
+                if layer is not None and isinstance(getattr(layer, "registry", None), dict):
+                    prof = layer.registry.get("agy-acp")
+            if prof is None and isinstance(getattr(providers_mod, "_REGISTRY", None), dict):
+                prof = providers_mod._REGISTRY.get("agy-acp")
+        except Exception:
+            prof = None
+        if prof is not None:
+            prof_mod = getattr(type(prof), "__module__", "")
+            if isinstance(prof_mod, str) and prof_mod:
+                root = _package_root_for_module(prof_mod)
+                if _module_belongs_to_plugin(sys.modules.get(root)):
+                    return root
+
+    try:
+        from hermes_constants import hermes_home_key
+        import hashlib
+        hkey = hermes_home_key(Path(get_hermes_home()))
+        home_digest = hashlib.sha1(hkey.encode("utf-8")).hexdigest()[:10]
+    except Exception:
+        home_digest = ""
+
+    preferred: str | None = None
+    fallback_live: str | None = None
+    for name, mod in list(sys.modules.items()):
+        is_provider_ns = name.startswith("_hermes_user_provider_") and "_agy_acp_spike" in name and "." not in name
+        is_plugin_ns = name == "hermes_plugins.agy_acp_spike" or name.startswith("hermes_plugins.agy_acp_spike__home_")
+        if not (is_provider_ns or is_plugin_ns):
+            continue
+        if not _module_belongs_to_plugin(mod):
+            continue
+        if home_digest and name.startswith(f"_hermes_user_provider_{home_digest}_agy_acp_spike"):
+            preferred = name
+        else:
+            fallback_live = name
+    return preferred or fallback_live or _DEFAULT_PKG
+
+
+def _plugin_package(pkg_name: str | None = None) -> types.ModuleType:
+    """Ensure the runtime namespace package exists so siblings' relative imports resolve."""
+    name = pkg_name or _resolve_runtime_pkg()
+    pkg = sys.modules.get(name)
     if pkg is None:
-        pkg = types.ModuleType(_PKG)
+        pkg = types.ModuleType(name)
         pkg.__path__ = [str(_PLUGIN_DIR)]
-        pkg.__package__ = _PKG
-        sys.modules[_PKG] = pkg
+        pkg.__package__ = name
+        sys.modules[name] = pkg
     return pkg
 
 
@@ -143,15 +251,22 @@ _MODULE_SUBPKG = {
     "activity": "features",
     "media": "features",
     "thought_translator": "features",
+    "login_routes": "dashboard",
 }
 
 
 def _load(name: str, directory: Path):
-    """Import a plugin module, preferring the shared namespace package."""
-    _plugin_package()
-    subpkg = _MODULE_SUBPKG.get(name) if directory == _PLUGIN_DIR else None
+    """Import a plugin module, preferring the live provider package when already loaded."""
+    pkg_name = _resolve_runtime_pkg()
+    _plugin_package(pkg_name)
+    if directory == _PLUGIN_DIR:
+        subpkg = _MODULE_SUBPKG.get(name)
+    elif directory == _HERE:
+        subpkg = "dashboard"
+    else:
+        subpkg = None
     dotted = f"{subpkg}.{name}" if subpkg else name
-    full = f"{_PKG}.{dotted}"
+    full = f"{pkg_name}.{dotted}"
     try:
         return importlib.import_module(full)
     except ModuleNotFoundError as exc:
@@ -353,21 +468,15 @@ def _origin_matches_authority(
     return o_port is None or o_port == (443 if o_scheme == "https" else 80)
 
 
-def _validate_web_origin(request: Request) -> None:
-    """Enforce same-origin / trusted-origin policy on authenticated Web / Conduit requests."""
-    headers = getattr(request, "headers", None)
-    if headers is None or "origin" not in headers:
-        return
-    origin_vals = headers.getlist("origin") if hasattr(headers, "getlist") else [headers["origin"]]
-    if len(origin_vals) != 1:
-        raise HTTPException(status_code=403, detail="Origin not allowed")
-    raw_origin = origin_vals[0]
-    parsed_origin = _parse_http_origin(raw_origin)
-    if parsed_origin is None:
-        raise HTTPException(status_code=403, detail="Origin not allowed")
+def _origin_matches_trusted(
+    parsed_origin: tuple[str, str, int | None],
+    raw_origin: str,
+    request: Request,
+) -> None:
     o_scheme, o_host, o_port = parsed_origin
     o_eff_port = o_port if o_port is not None else (443 if o_scheme == "https" else 80)
 
+    headers = getattr(request, "headers", None)
     app_state = getattr(getattr(request, "app", None), "state", None)
     if app_state is not None:
         for entry in (getattr(app_state, "trusted_public_origins", None) or ()):
@@ -388,12 +497,12 @@ def _validate_web_origin(request: Request) -> None:
         except Exception:
             pass
 
-    host_auth = _parse_host_authority(headers.get("host", ""))
+    host_auth = _parse_host_authority(headers.get("host", "") if headers is not None else "")
     if host_auth is not None and _origin_matches_authority(o_scheme, o_host, o_port, host_auth):
         return
 
     trusted_hosts = getattr(app_state, "trusted_public_hosts", None) if app_state is not None else None
-    xf_raw = (headers.get("x-forwarded-host", "") or "").split(",", 1)[0].strip()
+    xf_raw = ((headers.get("x-forwarded-host", "") if headers is not None else "") or "").split(",", 1)[0].strip()
     xf_auth = _parse_host_authority(xf_raw) if xf_raw else None
     if xf_auth is not None and _origin_matches_authority(o_scheme, o_host, o_port, xf_auth):
         if trusted_hosts:
@@ -423,6 +532,37 @@ def _validate_web_origin(request: Request) -> None:
                 return
 
     raise HTTPException(status_code=403, detail="Origin not allowed")
+
+
+def _validate_web_origin(request: Request) -> None:
+    """Enforce same-origin / trusted-origin policy on authenticated Web / Conduit requests."""
+    headers = getattr(request, "headers", None)
+    if headers is None:
+        return
+    sec_fetch_site = str(headers.get("sec-fetch-site", "") or "").strip().lower()
+    if sec_fetch_site == "cross-site":
+        raise HTTPException(status_code=403, detail="Origin not allowed")
+    if "origin" not in headers:
+        raw_referer = headers.get("referer")
+        if raw_referer is not None:
+            try:
+                ref_split = urllib.parse.urlsplit(str(raw_referer))
+                ref_origin = f"{ref_split.scheme}://{ref_split.netloc}" if ref_split.scheme and ref_split.netloc else ""
+            except ValueError:
+                ref_origin = ""
+            parsed_ref = _parse_http_origin(ref_origin)
+            if parsed_ref is None:
+                raise HTTPException(status_code=403, detail="Origin not allowed")
+            _origin_matches_trusted(parsed_ref, ref_origin, request)
+        return
+    origin_vals = headers.getlist("origin") if hasattr(headers, "getlist") else [headers["origin"]]
+    if len(origin_vals) != 1:
+        raise HTTPException(status_code=403, detail="Origin not allowed")
+    raw_origin = origin_vals[0]
+    parsed_origin = _parse_http_origin(raw_origin)
+    if parsed_origin is None:
+        raise HTTPException(status_code=403, detail="Origin not allowed")
+    _origin_matches_trusted(parsed_origin, raw_origin, request)
 
 
 def _validate_profile_selectors(request: Request, home: Path, payload: Any = None) -> None:
@@ -910,8 +1050,11 @@ def quota(request: Request = None):
     _require_account_owner(request)
     profile = _profile()
     store = get_store(profile)
-    account, revision = store.active()
-    managed_only = store.managed_only
+    try:
+        account, revision = store.active()
+        managed_only = store.managed_only
+    except (sqlite3.OperationalError, OSError, ValueError):
+        raise HTTPException(status_code=503, detail="account store unavailable") from None
     if account is None and managed_only:
         return {
             'status': 'unavailable',
@@ -1176,7 +1319,7 @@ def session_context(request: Request = None, session_id: str = ''):
     }
 
 
-@router.get('/accounts/session')
+@router.get('/accounts/session', dependencies=[Depends(_private_response)])
 def session_account(request: Request = None, session_id: str = ''):
     """Which account the named conversation is bound to. Read-only; never switches.
 
@@ -1229,7 +1372,7 @@ def session_account(request: Request = None, session_id: str = ''):
     return payload
 
 
-@router.get('/catalog')
+@router.get('/catalog', dependencies=[Depends(_private_response)])
 def catalog(request: Request, session_id: str | None = None, refresh: bool = False):
     """Scoped model catalog for the active route or a verified stored conversation.
 
@@ -1300,7 +1443,7 @@ def select(request: Request = None, payload: dict = Body(...)):
             raise HTTPException(status_code=400, detail="handoff_session_id must be a stored session id")
         try:
             current, current_revision = store.active()
-        except (store_mod.InsecureState, ValueError, OSError) as exc:
+        except (store_mod.InsecureState, sqlite3.OperationalError, ValueError, OSError) as exc:
             raise HTTPException(status_code=503, detail=str(exc)) from None
         if (current, current_revision) != (account_id, expected) and current_revision != expected:
             raise HTTPException(status_code=409, detail={
@@ -1317,11 +1460,27 @@ def select(request: Request = None, payload: dict = Body(...)):
             select_state['applied'] = True
             select_state['revision'] = new_rev
 
-        def _handoff_after_select_error(status_code: int, message: str) -> HTTPException:
+        def _handoff_after_select_error(
+            status_code: int,
+            message: str,
+            *,
+            handoff_applied: bool = False,
+            ledger_pending: bool = False,
+        ) -> HTTPException:
             rev_now = int(select_state['revision'])  # type: ignore[arg-type]
-            if rev_now != expected:
+            if rev_now != expected or handoff_applied:
                 _invalidate_catalog()
             cur_state, _exists, readable = _session_state(profile, hs)
+            handoff_payload: dict[str, object] = {
+                'applied': bool(handoff_applied),
+                'status': 'applied_with_warnings' if handoff_applied else 'failed',
+                'session_id': hs,
+                'error': message,
+                'recoverable': not handoff_applied,
+                'session_account_id': _state_account(cur_state) if readable else None,
+            }
+            if ledger_pending:
+                handoff_payload['ledger_pending'] = True
             return HTTPException(status_code=status_code, detail={
                 'error': 'handoff_failed_after_select',
                 'message': message,
@@ -1331,14 +1490,7 @@ def select(request: Request = None, payload: dict = Body(...)):
                     'active_id': account_id or (None if store.managed_only else 'system'),
                     'revision': rev_now,
                 },
-                'handoff': {
-                    'applied': False,
-                    'status': 'failed',
-                    'session_id': hs,
-                    'error': message,
-                    'recoverable': True,
-                    'session_account_id': _state_account(cur_state) if readable else None,
-                },
+                'handoff': handoff_payload,
             })
 
         try:
@@ -1358,10 +1510,24 @@ def select(request: Request = None, payload: dict = Body(...)):
                 'session_account_id': _state_account(cur_state) if readable else None,
             }) from None
         except sh.HandoffError as exc:
+            applied = bool(getattr(exc, 'applied', False))
+            ledger_pending = bool(getattr(exc, 'ledger_pending', False))
             if select_state['applied']:
-                raise _handoff_after_select_error(exc.status_code, str(exc)) from None
+                raise _handoff_after_select_error(
+                    exc.status_code, str(exc), handoff_applied=applied, ledger_pending=ledger_pending,
+                ) from None
+            if applied:
+                _invalidate_catalog()
+                raise HTTPException(status_code=exc.status_code, detail={
+                    'error': 'handoff_ledger_failed' if ledger_pending else 'handoff_partial_error',
+                    'message': str(exc),
+                    'applied': True,
+                    'ledger_pending': ledger_pending,
+                    'session_id': hs,
+                    'account_id': account_id or 'system',
+                }) from None
             raise HTTPException(status_code=exc.status_code, detail=str(exc)) from None
-        except (store_mod.InsecureState, ValueError, OSError) as exc:
+        except (store_mod.StoreError, sqlite3.OperationalError, ValueError, OSError) as exc:
             if select_state['applied']:
                 raise _handoff_after_select_error(503, str(exc)) from None
             raise HTTPException(status_code=503, detail=str(exc)) from None
@@ -1376,7 +1542,7 @@ def select(request: Request = None, payload: dict = Body(...)):
                 'error': 'stale_revision',
                 'active_id': current or (None if store.managed_only else 'system'),
                 'revision': current_revision}) from None
-        except (store_mod.InsecureState, ValueError, OSError) as exc:
+        except (store_mod.StoreError, sqlite3.OperationalError, ValueError, OSError) as exc:
             raise HTTPException(status_code=503, detail=str(exc)) from None
     # Report the decision from this CAS, not a later window's selection.
     account = account_id
@@ -1418,8 +1584,20 @@ def handoff(request: Request = None, payload: dict = Body(...)):
     try:
         res = sh.handoff_session(profile, sid, account_id or 'system', store=store)
     except sh.HandoffError as exc:
+        applied = bool(getattr(exc, 'applied', False))
+        ledger_pending = bool(getattr(exc, 'ledger_pending', False))
+        if applied:
+            _invalidate_catalog()
+            raise HTTPException(status_code=exc.status_code, detail={
+                'error': 'handoff_ledger_failed' if ledger_pending else 'handoff_partial_error',
+                'message': str(exc),
+                'applied': True,
+                'ledger_pending': ledger_pending,
+                'session_id': sid,
+                'account_id': account_id or 'system',
+            }) from None
         raise HTTPException(status_code=exc.status_code, detail=str(exc)) from None
-    except OSError as exc:
+    except (sqlite3.OperationalError, store_mod.StoreError, OSError) as exc:
         raise HTTPException(status_code=503, detail=str(exc)) from None
     if res.get('changed'):
         _invalidate_catalog()
@@ -1487,9 +1665,15 @@ def refresh(request: Request = None, payload: dict = Body(default={})):
 def _install_login_routes() -> bool:
     """Attach the parent's login router here; a plugin without it still serves quota."""
     try:
-        pkg = _plugin_package()
-        self_mod = sys.modules.get(__name__) or types.SimpleNamespace(require_principal=require_principal)
-        sys.modules[f"{_PKG}.plugin_api"] = self_mod  # type: ignore[assignment]
+        pkg_name = _resolve_runtime_pkg()
+        pkg = _plugin_package(pkg_name)
+        self_mod = sys.modules.get(__name__) or types.SimpleNamespace(
+            require_principal=require_principal,
+            _resolve_runtime_pkg=_resolve_runtime_pkg,
+        )
+        sys.modules[f"{pkg_name}.plugin_api"] = self_mod  # type: ignore[assignment]
+        sys.modules[f"{pkg_name}.dashboard.plugin_api"] = self_mod  # type: ignore[assignment]
+        sys.modules[f"{_DEFAULT_PKG}.plugin_api"] = self_mod  # type: ignore[assignment]
         setattr(pkg, "plugin_api", self_mod)
         install = getattr(_load("login_routes", _HERE), "install_login_routes", None)
         if install is None:

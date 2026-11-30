@@ -3,9 +3,9 @@
 [![License: MIT](https://img.shields.io/badge/License-MIT-green?style=flat-square)](./LICENSE)
 [![LINUX DO](https://img.shields.io/badge/Community-LINUX%20DO-1e88e5?style=flat-square)](https://linux.do)
 
-> **零宿主补丁（Zero-Host-Patch）** 将 Google Antigravity CLI (`agy acp`) 接入原生上游 [Hermes Agent](https://github.com/NousResearch/hermes-agent) 的完整全轮次（Whole-Turn）模型插件。
+> **不改宿主源码（No-Source-Patch）** 将 Google Antigravity CLI (`agy acp`) 接入原生上游 [Hermes Agent](https://github.com/NousResearch/hermes-agent) 的完整全轮次（Whole-Turn）模型插件。
 
-通过 Python `MetaPathFinder` 运行时无侵入挂载，无需修改 `hermes-agent` 任何一行源码，即可在 **Hermes Desktop / CLI / Gateway** 中获得原生级 Antigravity 体验：多账号沙箱隔离、实时额度与 5 分钟 KV 缓存热窗状态栏、递归子代理费用/缓存节省统计、ACP/Hermes 双子代理引擎、原生 `/compress` 与回滚同步、实时流式渲染与可选思维链翻译。
+通过 Python `MetaPathFinder` 与运行时 Hook 在内存中动态挂接（不修改 `hermes-agent` 任何源码文件与工作树），即可在 **Hermes Desktop / CLI / Gateway** 中获得原生级 Antigravity 体验：多账号沙箱隔离、实时额度与 5 分钟 KV 缓存热窗状态栏、递归子代理费用/缓存节省统计、ACP/Hermes 双子代理引擎、原生 `/compress` 与回滚同步、实时流式渲染与可选思维链翻译。
 
 ---
 
@@ -13,7 +13,7 @@
 
 | 维度 | 核心能力 |
 | :--- | :--- |
-| **零宿主补丁接入** | 通过 `host_shim.py` (`MetaPathFinder` + post-import loader) 动态挂接 20 个 Hermes 运行时模块，不修改 `hermes-agent` 工作树，上游 `git pull` 升级无冲突 |
+| **不改宿主源码接入** | 通过 `host_shim.py` (`MetaPathFinder` + post-import loader) 在运行时动态挂接约 20 个 Hermes 内部模块钩子，不修改 `hermes-agent` 源码工作树（因此 `hermes plugins validate` 会报 `no core override` 与私有导入规则提示，且上游内部接口调整仍可能影响挂接兼容性） |
 | **多账号 macOS 沙箱隔离** | 每个托管账号独占 `0700` 目录与默认拒绝的 `sandbox-exec`（Seatbelt）沙箱，`HOME`/`CFFIXED_USER_HOME`/`TMPDIR` 完全隔离，阻断宿主 `~/.gemini` / `~/.hermes` / Keychain 跨账号串号；支持 `managed-only` 强制隔离模式 |
 | **零凭据窃取的原生登录** | 通过 `Terminal.app` + `env -i` 直接 TTY 交互运行 `agy acp --login`，插件永不截获 OAuth URL/Code；支持登录完成后自动核验、邮箱去重、以及弹窗关闭后重新打开自动结算 |
 | **无缝切号接力 + CAS 切换** | 支持两种切换方式：**「切换并接力本会话」**（原子 `sqlite3.backup` 无损迁移当前会话的 `conversations/<uuid>.db` 与 `brain/<uuid>` 到新账号沙箱，保留原轨迹与 thought signatures，5 分钟热窗内可跨号续吃隐式 KV 缓存，并按步数分段记账杜绝重复计费）或**「仅切默认」**（只影响新会话）；全局默认切换采用 SQLite 修订号 CAS 乐观锁 |
@@ -98,12 +98,13 @@ flowchart LR
 ### 6. 可选流式思维链翻译 (`thought_translator.py`)
 - 默认**关闭**（保护隐私，不向外部翻译接口发送任何内容）。
 - 按需开启后，支持并发保序流式翻译思维链（自动保护 Markdown、代码块与文件路径不被破坏），支持无密钥 `edge` / `google-gtx` 通道，也支持通过环境变量 `HERMES_AGY_GOOGLE_HTML_API_KEY` 启用 Google HTML 批量通道。
+- 若本机同时启用了全局 `thought-translate` 插件，本插件内置翻译器会自动让位（由全局插件统一负责实时流式与落库翻译，避免重复翻译）。
 
 ---
 
 ## 环境要求
 
-- **Hermes Agent**（适配 `Hermes v0.23.x` 上游原生版本，无需任何源码补丁）
+- **Hermes Agent**（适配 `Hermes v0.23.x` 上游版本，不修改宿主源码文件；依赖 `host_shim.py` 运行时内部模块挂接）
 - **Antigravity CLI (`agy`)**：已安装且可执行（默认查找 `~/.gemini/bin/agy`）
 - **操作系统**：
   - **macOS (推荐，全功能支持)**：多账号 `sandbox-exec` 沙箱隔离、`Terminal.app` 原生登录、受隔离的 `child_sessions`（含 `codesign` 校验）与 `workspace_check` 依赖 macOS 原生能力。
@@ -122,11 +123,11 @@ flowchart LR
 # 推荐：追踪 main 分支（桌面端「插件」页会自动检测新提交并提示一键升级）
 hermes plugins install itg88880/hermes-agy-acp-plugin
 
-# 可选：锁定到指定稳定提交（Hermes v0.23.5 起 --ref 必须传入 40 位完整 commit SHA，传标签如 v0.4.2 会校验报错退出 1）
+# 可选：锁定到指定稳定提交（Hermes v0.23.5 起 --ref 必须传入 40 位完整 commit SHA，传标签如 v0.4.3 会校验报错退出 1）
 hermes plugins install itg88880/hermes-agy-acp-plugin --ref <40位完整commit_SHA>
 
-# 查看指定版本（如 0.4.2）或 main 分支对应的 40 位 commit SHA：
-git ls-remote https://github.com/itg88880/hermes-agy-acp-plugin.git refs/tags/v0.4.2^{} refs/heads/main
+# 查看指定版本（如 0.4.3）或 main 分支对应的 40 位 commit SHA：
+git ls-remote https://github.com/itg88880/hermes-agy-acp-plugin.git refs/tags/v0.4.3^{} refs/heads/main
 ```
 
 ### 升级与检查更新

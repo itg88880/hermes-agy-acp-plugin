@@ -2,14 +2,26 @@
 from __future__ import annotations
 
 from contextlib import ExitStack
-import inspect
 
 from ..core import acp_client
 from ..accounts import catalog
-from ..core.adapter import _db_get_config, _db_patch_config, _stream_text
+from ..core.adapter import _db_patch_config, _stream_text
 
 # Attribution only. The interactive session resolver must never resume a disposable leaf under a daily login.
 STATE_KEY = 'agy_acp_leaf_session'
+
+_INCOMPLETE_NOTES = {
+    'max_tokens': 'Incomplete: agy reached the output token limit (max_tokens); the reply above may be truncated.',
+    'max_turn_requests': 'Incomplete: agy reached the turn step limit (max_turn_requests); the work above may be unfinished.',
+    'refusal': 'Incomplete: agy refused to complete this turn (refusal).',
+}
+
+
+def _incomplete_note(stop_reason: str) -> str:
+    return _INCOMPLETE_NOTES.get(
+        stop_reason,
+        f'Incomplete: agy stopped before completing the turn ({stop_reason}).',
+    )
 
 
 def _settings():
@@ -34,10 +46,6 @@ def run_turn(agent, request):
         return {'interrupted': True, 'stop_reason': 'cancelled'}
 
     db = getattr(agent, '_session_db', None)
-    prior_state = _db_get_config(db, request.session_id, STATE_KEY) if db is not None and request.session_id else None
-    prior_sid = str(prior_state.get('session_id') or '').strip() if isinstance(prior_state, dict) else ''
-    if not prior_sid:
-        prior_sid = str(getattr(agent, '_agy_leaf_session_id', '') or '').strip()
 
     from . import child_transport, child_worktree
 
@@ -55,31 +63,47 @@ def run_turn(agent, request):
     steer = {'unconfirmed': [], 'missed': []}
     try:
         with ExitStack() as task:
-            ws_extra = {}
-            if prior_sid:
-                try:
-                    if 'session_id' in inspect.signature(child_transport.child_workspace).parameters:
-                        ws_extra['session_id'] = prior_sid
-                except (TypeError, ValueError):
-                    pass
             tools = {}
             if mode == 'workspace':
                 server, names, permission = task.enter_context(child_worktree.background_workspace(agent, settings))
                 cwd, connect = task.enter_context(child_transport.child_workspace(
-                    workspace_server=server, workspace_names=names, **ws_extra))
+                    workspace_server=server, workspace_names=names))
                 tools = {'mcp_servers': [server], 'on_permission': permission}
             else:
-                cwd, connect = task.enter_context(child_transport.child_workspace(**ws_extra))
+                cwd, connect = task.enter_context(child_transport.child_workspace())
             result = acp_client.chat_turn(
-                text=request.text, cwd=cwd, session_id=prior_sid or None, model=catalog.real_model(request.model),
+                text=request.text, cwd=cwd, session_id=None, model=catalog.real_model(request.model),
                 connection_factory=connect, on_session=link,
                 on_text=lambda text: _stream_text(agent, text), cancelled=lambda: agent._interrupt_requested,
                 take_steer=agent._drain_pending_steer,
                 on_steer_failure=lambda text, status: steer[status].append(text),
                 **tools,  # Only the task-issued workspace descriptor, never inherited MCP/approvals.
             )
-        outcome = {'final_response': result['text'], 'stop_reason': result['stop_reason'],
-                   'interrupted': result['stop_reason'] == 'cancelled' or bool(agent._interrupt_requested)}
+        stop_reason = str(result.get('stop_reason') or '')
+        err_text = str(result.get('error') or '').strip()
+        text = str(result.get('text') or '')
+        if stop_reason == 'error' or err_text:
+            outcome = {
+                'final_response': '',
+                'error': err_text or 'AGY child did not finish the turn.',
+                'stop_reason': stop_reason or 'error',
+                'interrupted': False,
+            }
+        elif stop_reason and stop_reason not in ('end_turn', 'cancelled'):
+            note = _incomplete_note(stop_reason)
+            outcome = {
+                'final_response': f'{text}\n\n[{note}]' if text.strip() else '',
+                'stop_reason': stop_reason,
+                'interrupted': False,
+                'incomplete': True,
+                'error': note,
+            }
+        else:
+            outcome = {
+                'final_response': text,
+                'stop_reason': stop_reason,
+                'interrupted': stop_reason == 'cancelled' or bool(agent._interrupt_requested),
+            }
     except InterruptedError:
         outcome = {'interrupted': True, 'stop_reason': 'cancelled'}
     except (child_transport.ChildSetupError, child_worktree.WorkspaceGrantError) as exc:

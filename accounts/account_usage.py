@@ -1229,32 +1229,26 @@ def _is_corrupt_ledger_file(path: Path) -> bool:
         return True
 
 
-def _read_ledger(profile_dir: str | Path) -> dict[str, Any]:
-    path = _ledger_path(profile_dir)
-    if not path.is_file():
-        return {"version": _LEDGER_VERSION, "sessions": {}}
+def _recovery_ledger_path(profile_dir: str | Path) -> Path:
+    return _cache_dir(profile_dir) / "agy-usage-ledger.recovery.json"
+
+
+def _read_recovery_sessions(profile_dir: str | Path) -> dict[str, Any]:
+    rpath = _recovery_ledger_path(profile_dir)
+    if not rpath.is_file():
+        return {}
     try:
-        raw = json.loads(path.read_text(encoding="utf-8"))
+        raw = json.loads(rpath.read_text(encoding="utf-8"))
         if isinstance(raw, dict) and isinstance(raw.get("sessions"), dict):
-            return raw
+            return dict(raw["sessions"])
     except Exception:
-        pass
-    try:
-        _backup_corrupt_ledger(path)
-    except OSError:
-        logger.error("Failed to back up corrupt AGY usage ledger at %s", path, exc_info=True)
-    return {"version": _LEDGER_VERSION, "sessions": {}, "_corrupt_origin": True}
+        logger.warning("Failed to read AGY recovery usage ledger at %s", rpath, exc_info=True)
+    return {}
 
 
-def _write_ledger(profile_dir: str | Path, ledger: dict[str, Any]) -> None:
-    path = _ledger_path(profile_dir)
+def _write_json_atomic(path: Path, data: dict[str, Any]) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
-    if _is_corrupt_ledger_file(path):
-        _backup_corrupt_ledger(path)
-        if not ledger.get("sessions"):
-            raise OSError(f"Refusing to overwrite corrupt usage ledger {path} with empty sessions")
-    clean = {k: v for k, v in ledger.items() if not str(k).startswith("_")}
-    payload = json.dumps(clean, ensure_ascii=False, separators=(",", ":"))
+    payload = json.dumps(data, ensure_ascii=False, separators=(",", ":"))
     tmp = path.with_name(f".{path.name}.{os.getpid()}.{threading.get_ident()}.tmp")
     fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
     try:
@@ -1268,6 +1262,53 @@ def _write_ledger(profile_dir: str | Path, ledger: dict[str, Any]) -> None:
         raise
     os.replace(tmp, path)
     _fsync_dir(path.parent)
+
+
+def _read_ledger(profile_dir: str | Path) -> dict[str, Any]:
+    path = _ledger_path(profile_dir)
+    rec_sessions = _read_recovery_sessions(profile_dir)
+    if not path.is_file():
+        return {"version": _LEDGER_VERSION, "sessions": rec_sessions}
+    try:
+        raw = json.loads(path.read_text(encoding="utf-8"))
+        if isinstance(raw, dict) and isinstance(raw.get("sessions"), dict):
+            if rec_sessions:
+                merged = dict(raw)
+                sessions = dict(raw["sessions"])
+                for k, v in rec_sessions.items():
+                    sessions.setdefault(k, v)
+                merged["sessions"] = sessions
+                return merged
+            return raw
+    except Exception:
+        pass
+    backup: Optional[Path] = None
+    try:
+        backup = _backup_corrupt_ledger(path)
+    except OSError:
+        logger.error("Failed to back up corrupt AGY usage ledger at %s", path, exc_info=True)
+    out: dict[str, Any] = {"version": _LEDGER_VERSION, "sessions": rec_sessions, "_corrupt_origin": True}
+    if backup is not None:
+        out["_corrupt_backup"] = str(backup)
+    return out
+
+
+def _write_ledger(profile_dir: str | Path, ledger: dict[str, Any]) -> None:
+    path = _ledger_path(profile_dir)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    if _is_corrupt_ledger_file(path):
+        _backup_corrupt_ledger(path)
+        raise OSError(f"Refusing to overwrite corrupt usage ledger {path}")
+    clean = {k: v for k, v in ledger.items() if not str(k).startswith("_")}
+    _write_json_atomic(path, clean)
+
+
+def _write_recovery_ledger(profile_dir: str | Path, sessions: dict[str, Any]) -> None:
+    rpath = _recovery_ledger_path(profile_dir)
+    existing = _read_recovery_sessions(profile_dir)
+    merged = dict(existing)
+    merged.update(sessions)
+    _write_json_atomic(rpath, {"version": _LEDGER_VERSION, "sessions": merged})
 
 
 def _merge_ledger_entry(
@@ -1412,7 +1453,10 @@ def snapshot_handoff_segment(
             entry_key=seg_key,
         )
         if merged or dropped:
-            _write_ledger(profile_path, ledger)
+            if ledger.get("_corrupt_origin") or _is_corrupt_ledger_file(_ledger_path(profile_path)):
+                _write_recovery_ledger(profile_path, sessions)
+            else:
+                _write_ledger(profile_path, ledger)
     with _lock:
         _usage_cache.pop(str(profile_path), None)
     return bool(merged)
@@ -1503,7 +1547,10 @@ def snapshot_sessions_before_delete(
                     exc_info=True,
                 )
         if dirty:
-            _write_ledger(profile_path, ledger)
+            if ledger.get("_corrupt_origin") or _is_corrupt_ledger_file(_ledger_path(profile_path)):
+                _write_recovery_ledger(profile_path, sessions)
+            else:
+                _write_ledger(profile_path, ledger)
     with _lock:
         _usage_cache.pop(str(profile_path), None)
     return saved
@@ -1780,8 +1827,11 @@ def collect_accounts_usage(profile_dir: str | Path, *, store: Any = None) -> dic
 
     with _locked_ledger(profile_path, create=profile_path.exists()):
         ledger = _read_ledger(profile_path)
+        ledger_corrupt = bool(ledger.get("_corrupt_origin")) or _is_corrupt_ledger_file(_ledger_path(profile_path))
+        corrupt_backup = ledger.get("_corrupt_backup")
         sessions = ledger.setdefault("sessions", {})
         dirty = False
+        reconciled_dirty = False
         for seg, fallback_home in pending_segments:
             try:
                 p_acct = str(seg.get("account_id") or "").strip()
@@ -1831,6 +1881,7 @@ def collect_accounts_usage(profile_dir: str | Path, *, store: Any = None) -> dic
                     plain_key = f"{p_acct}:{p_agy_sid}"
                     if sessions.pop(plain_key, None) is not None:
                         dirty = True
+                        reconciled_dirty = True
                     if _merge_ledger_entry(
                         sessions,
                         account_id=p_acct,
@@ -1842,6 +1893,7 @@ def collect_accounts_usage(profile_dir: str | Path, *, store: Any = None) -> dic
                         entry_key=p_seg_key,
                     ):
                         dirty = True
+                        reconciled_dirty = True
             except Exception:
                 logger.warning("agy usage: failed to reconcile pending handoff segment", exc_info=True)
 
@@ -1878,7 +1930,11 @@ def collect_accounts_usage(profile_dir: str | Path, *, store: Any = None) -> dic
                 dirty = True
         if dirty:
             try:
-                _write_ledger(profile_path, ledger)
+                if ledger_corrupt:
+                    if reconciled_dirty:
+                        _write_recovery_ledger(profile_path, sessions)
+                else:
+                    _write_ledger(profile_path, ledger)
             except OSError:
                 logger.warning("agy usage: failed to persist usage ledger update", exc_info=True)
         # Take an immutable shallow view of entries to aggregate outside the lock.
@@ -2046,7 +2102,10 @@ def collect_accounts_usage(profile_dir: str | Path, *, store: Any = None) -> dic
             "fx_cny": fx_rate,
         },
         "fx_cny": fx_rate,
+        "ledger_corrupt": ledger_corrupt,
     }
+    if corrupt_backup:
+        result["ledger_backup"] = Path(str(corrupt_backup)).name
     watched_tuple = tuple(dict.fromkeys(watched_paths))
     fresh_stamp = f"{_db_stamp(db_path, ledger_path, watched_tuple)}|{pricing.get('checkedAt')}|{fx_rate}|{today_str}"
     with _lock:

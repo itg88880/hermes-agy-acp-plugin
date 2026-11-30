@@ -86,6 +86,7 @@ started can finish after it: that belongs in ``acp_client`` (not owned here).
 from __future__ import annotations
 
 import atexit
+from dataclasses import is_dataclass
 import hashlib
 import inspect
 import json
@@ -97,6 +98,7 @@ from contextlib import ExitStack, contextmanager, nullcontext, suppress
 from contextvars import copy_context
 from threading import RLock
 from time import monotonic, time
+from types import SimpleNamespace
 
 from hermes_constants import get_hermes_home
 
@@ -119,6 +121,7 @@ def _turn_ttl() -> float:
 #: One result larger than this is trimmed for the ACP frame, with a marker (the full text stays in
 #: the host's own tool-result spill file when the dispatcher spilled it).
 _MAX_RESULT_CHARS = 12_000
+_SESSION_DIGEST_MAX_CHARS = 8_000
 _MAX_AUDIT = 200
 #: Host calls one turn may dispatch (a model looping on reads cannot starve the prompt budget).
 _MAX_CALLS = 120
@@ -138,7 +141,7 @@ READ_TOOLS = frozenset({"skill_view", "skills_list", "vision_analyze"})
 #: Reads when ``todos`` is omitted, rewrites the session's list (and revision) when it is passed.
 UPDATE_TOOLS = frozenset({"todo_list"})
 #: Read-only, but the default recall spans *other* chats: only with ``host_tools_sessions``.
-SESSION_TOOLS = frozenset({"session_search"})
+SESSION_TOOLS = frozenset({"session_search", "session_digest"})
 #: Persistent profile state; every call is offered to the human gate first.
 WRITE_TOOLS = frozenset({"memory", "skill_manage"})
 _MODES = frozenset({"read", "write"})
@@ -173,6 +176,7 @@ _ACTIONS = {
 }
 _NOUNS = {"memory": "change the stored memories", "skill_manage": "change the skill library",
           "todo_list": "update the task list", "session_search": "search past conversations",
+          "session_digest": "extract a cleaned digest of a past conversation",
           "skill_view": "read a skill", "skills_list": "list the skills",
           "vision_analyze": "analyze an image with Hermes auxiliary vision"}
 
@@ -732,7 +736,7 @@ class Scope:
             return done(_object_error("HOST_TOOL_FAILED", f"The host tool failed: {type(exc).__name__}."),
                         decision="allow", status="error", error_type="HOST_TOOL_FAILED")
 
-        text = _as_text(getattr(managed, "result", ""))
+        text = _as_text_for_tool(name, getattr(managed, "result", ""))
         if aborted:
             # Stopped between admission and the dispatcher: nothing ran, and the answer says
             # whether asking again can help — never a result the tool never produced.
@@ -773,6 +777,16 @@ class Scope:
         ``aborted`` is the payload to answer *instead of* a result when the gate stopped the call
         after the pipeline started but before the real dispatcher — nothing ran in that case.
         """
+        if tier in ("update", "write"):
+            ok, reason = check_executor_gate_contract()
+            if not ok:
+                logger.warning("%s approval gate contract check failed (%s); refusing %s", _LOG, reason, _safe_name(name)[0])
+                aborted_payload = _object_error(
+                    "APPROVAL_GATE_UNAVAILABLE",
+                    f"Host approval gate self-check failed ({reason}); mutating call refused.",
+                )
+                return SimpleNamespace(result="", blocked=True, args=arguments, middleware_trace=[]), False, [aborted_payload], tier
+
         from agent import tool_executor as executor
 
         task_id = str(getattr(self.agent, "_current_task_id", "") or "default")
@@ -822,6 +836,19 @@ class Scope:
                 effective[0] = live
             if name == "vision_analyze":
                 return _run_aux_vision_analyze(next_args, task_id=task_id)
+            if name == "session_digest" and isinstance(next_args, Mapping):
+                action = str(next_args.get("action") or "digest").strip().lower()
+                if action == "digest":
+                    clamped = dict(next_args)
+                    raw_mc = clamped.get("max_chars")
+                    if raw_mc is None:
+                        clamped["max_chars"] = _SESSION_DIGEST_MAX_CHARS
+                    elif isinstance(raw_mc, (int, float)) and not isinstance(raw_mc, bool):
+                        clamped["max_chars"] = min(int(raw_mc), _SESSION_DIGEST_MAX_CHARS)
+                    elif isinstance(raw_mc, str):
+                        with suppress(ValueError):
+                            clamped["max_chars"] = min(int(raw_mc), _SESSION_DIGEST_MAX_CHARS)
+                    next_args = clamped
             return inner(next_args)
 
         dispatch.execute = gated
@@ -859,7 +886,10 @@ class Scope:
         actions = _extract_actions(arguments)
         action_tag = "+".join(actions) if actions else "default"
         tool_hash = hashlib.sha256(name.encode("utf-8")).hexdigest()[:16]
-        is_destructive = any(a in _DESTRUCTIVE_ACTIONS or a.startswith(("delete", "remove")) for a in actions)
+        is_destructive = (
+            any(a in _DESTRUCTIVE_ACTIONS or a.startswith(("delete", "remove")) for a in actions)
+            or (name in WRITE_TOOLS and not actions)
+        )
         rule = f"{_RULE_PREFIX}/{label}:{action_tag}:{tool_hash}"
         rule_key = f"{rule}:once:{secrets.token_hex(6)}" if is_destructive else rule
         preview = _content_preview(name, arguments)
@@ -925,7 +955,49 @@ def _dedup_key(name: str, arguments: dict) -> str | None:
         return None
 
 
-_DESTRUCTIVE_ACTIONS = frozenset({"delete", "remove", "remove_file"})
+_DESTRUCTIVE_ACTIONS = frozenset({
+    "delete", "remove", "remove_file",
+    "patch", "replace", "edit", "write_file", "update",
+})
+
+
+def check_executor_gate_contract() -> tuple[bool, str]:
+    """Verify ``agent.tool_executor`` still exposes the mutable sequential dispatch gate."""
+    try:
+        from agent import tool_executor as executor
+    except Exception as exc:
+        return False, f"import failed: {type(exc).__name__}"
+    required = (
+        "_ToolCallRef",
+        "_resolve_sequential_dispatch",
+        "_run_sequential_call",
+        "_SequentialDispatch",
+        "_ToolTimeoutResult",
+        "_ToolCancelledResult",
+        "apply_transform_tool_result",
+    )
+    missing = [attr for attr in required if not hasattr(executor, attr)]
+    if missing:
+        return False, f"missing attributes: {', '.join(missing)}"
+    sd = executor._SequentialDispatch
+    if not is_dataclass(sd):
+        return False, "_SequentialDispatch is not a dataclass"
+    params = getattr(sd, "__dataclass_params__", None)
+    if getattr(params, "frozen", False):
+        return False, "_SequentialDispatch is frozen"
+    fields = getattr(sd, "__dataclass_fields__", {})
+    if "execute" not in fields or "transform_applied" not in fields:
+        return False, "_SequentialDispatch missing execute/transform_applied"
+    try:
+        sig = inspect.signature(executor._run_sequential_call)
+    except (TypeError, ValueError):
+        return False, "cannot inspect _run_sequential_call"
+    has_varkw = any(param.kind is inspect.Parameter.VAR_KEYWORD for param in sig.parameters.values())
+    if not has_varkw:
+        for p in ("scope_block", "messages", "remaining_calls", "display_index", "tool_start_time"):
+            if p not in sig.parameters:
+                return False, f"_run_sequential_call missing {p}"
+    return True, "ok"
 _PREVIEW_KEYS = ("content", "file_content", "new_string", "old_string", "old_text", "text", "entry")
 _SECRET_PREVIEW_RE = re.compile(
     r"(?i)(?:Bearer\s+[A-Za-z0-9._\-+/=]+|\b(?:sk-[A-Za-z0-9_-]{8,}|ghp_[A-Za-z0-9]{10,}|AIza[0-9A-Za-z_-]{10,})"
@@ -1075,22 +1147,60 @@ def _thread_approval_callback():
         return None
 
 
-def _as_text(result) -> str:
-    """ACP text for one host result: content is already the dispatcher's model-facing string."""
+def _raw_result_text(result) -> str:
     if result is None:
         return ""
     if isinstance(result, dict):
         if isinstance(result.get("text_summary"), str):
-            text = result["text_summary"]
-        else:
-            text = json.dumps(result, ensure_ascii=False, default=str)
-    elif isinstance(result, (bytes, bytearray)):
-        text = bytes(result).decode("utf-8", "replace")
-    else:
-        text = str(result)
+            return result["text_summary"]
+        return json.dumps(result, ensure_ascii=False, default=str)
+    if isinstance(result, (bytes, bytearray)):
+        return bytes(result).decode("utf-8", "replace")
+    return str(result)
+
+
+def _as_text(result) -> str:
+    """ACP text for one host result: content is already the dispatcher's model-facing string."""
+    text = _raw_result_text(result)
     if len(text) > _MAX_RESULT_CHARS:
         text = text[:_MAX_RESULT_CHARS] + _TRUNCATED
     return text
+
+
+def _as_text_for_tool(name: str, result) -> str:
+    """Bound *result* for ACP, keeping paginated ``session_digest`` JSON cursors exact."""
+    text = _raw_result_text(result)
+    if len(text) <= _MAX_RESULT_CHARS:
+        return text
+    if name == "session_digest":
+        try:
+            data = json.loads(text)
+        except (TypeError, ValueError):
+            data = None
+        if isinstance(data, dict) and data.get("action") == "digest" and isinstance(data.get("digest"), str):
+            full_digest = data["digest"]
+            offset = max(0, int(data.get("offset") or 0))
+            total_chars = max(offset + len(full_digest), int(data.get("total_chars") or 0))
+            lo, hi = 0, len(full_digest)
+            best_json: str | None = None
+            while lo <= hi:
+                mid = (lo + hi) // 2
+                cand = dict(data)
+                cand["digest"] = full_digest[:mid]
+                cand["returned_chars"] = mid
+                new_next = offset + mid
+                has_more = new_next < total_chars
+                cand["has_more"] = has_more
+                cand["next_offset"] = new_next if has_more else None
+                encoded = json.dumps(cand, ensure_ascii=False)
+                if len(encoded) <= _MAX_RESULT_CHARS:
+                    best_json = encoded
+                    lo = mid + 1
+                else:
+                    hi = mid - 1
+            if best_json is not None and hi >= 0:
+                return best_json
+    return text[:_MAX_RESULT_CHARS] + _TRUNCATED
 
 
 # ── live scopes (revocation and audit without handing the object around) ─────────────────────
@@ -1157,7 +1267,7 @@ class _SessionRelay:
 
     def _get_bearer(self) -> str:
         with self._lock:
-            return self._bearer
+            return self._bearer if self._scope is not None else ""
 
     def _schemas(self) -> list[dict]:
         with self._lock:
@@ -1171,14 +1281,16 @@ class _SessionRelay:
             return _object_error("TURN_EXPIRED", "The turn that opened the host tool bridge has ended.")
         return scope.call(name, arguments)
 
-    def bind(self, scope: Scope) -> dict:
+    def bind(self, scope: Scope, *, preserve_bearer: bool = False) -> dict:
         with self._lock:
             if self._closed:
                 raise RuntimeError("host tool relay is closed")
+            had_active = bool(self._active_scope_ids)
             self._scope = scope
             self._active_scope_ids.add(id(scope))
             self._close_on_idle = False
-            self._bearer = "Bearer " + secrets.token_urlsafe(32)
+            if not had_active and not preserve_bearer:
+                self._bearer = "Bearer " + secrets.token_urlsafe(32)
             desc = dict(self.descriptor)
             if self._supports_bearer_rotation:
                 desc["headers"] = [{"name": "Authorization", "value": self._bearer}]
@@ -1247,17 +1359,20 @@ atexit.register(close_session_mcp)
 
 
 @contextmanager
-def host_tools_mcp(agent, request):
+def host_tools_mcp(agent, request, *, preserve_bearer: bool = False):
     """Yield the ACP MCP descriptors for this turn (``[]`` when not enabled or not eligible).
 
     Fail-closed on the bridge alone: a refusal here degrades to ordinary AGY chat, never a failed
     turn. The parent appends these to the same ``mcp_servers`` list it already passes.
     """
     mode, grants, sessions = _settings()
-    refusal = session_refusal(agent, getattr(request, "session_id", ""))
+    req_sid = str(getattr(request, "session_id", "") or "")
+    refusal = session_refusal(agent, req_sid)
     if mode is None or refusal is not None:
         if mode is not None and refusal is not None:
             logger.info("%s bridge not opened: %s", _LOG, refusal)
+        if req_sid:
+            close_session_mcp(req_sid)
         yield []
         return
 
@@ -1265,6 +1380,8 @@ def host_tools_mcp(agent, request):
     if not scope.allowed():
         logger.info("%s bridge not opened: no allowlisted host tool on this turn", _LOG)
         scope.close()
+        if req_sid:
+            close_session_mcp(req_sid)
         yield []
         return
 
@@ -1277,7 +1394,7 @@ def host_tools_mcp(agent, request):
             existing = _RELAYS.get(key)
             if existing is not None and not existing._closed:
                 try:
-                    descriptor = existing.bind(scope)
+                    descriptor = existing.bind(scope, preserve_bearer=preserve_bearer)
                     relay = existing
                 except RuntimeError:
                     relay = None
@@ -1294,14 +1411,14 @@ def host_tools_mcp(agent, request):
                 existing = _RELAYS.get(key)
                 if existing is not None and not existing._closed:
                     try:
-                        descriptor = existing.bind(scope)
+                        descriptor = existing.bind(scope, preserve_bearer=preserve_bearer)
                         relay = existing
                         spare_to_close = created
                     except RuntimeError:
                         relay = None
                 if relay is None:
                     _RELAYS[key] = created
-                    descriptor = created.bind(scope)
+                    descriptor = created.bind(scope, preserve_bearer=preserve_bearer)
                     relay = created
             if spare_to_close is not None:
                 spare_to_close.close()

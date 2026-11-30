@@ -59,6 +59,24 @@ const windowsOf = g => (Array.isArray(g?.windows) ? g.windows : Array.isArray(g?
 const sortWindows = g => [...windowsOf(g)].sort((a, b) => Number(a.window === 'weekly') - Number(b.window === 'weekly'))
 const scopeKey = (connection, profile) => `${connection}\u0000${profile}`
 const errorText = e => String(e?.message || e || '请求失败').replace(/^Error:\s*/, '')
+const parseErrorDetail = e => {
+  if (e?.detail && typeof e.detail === 'object') return e.detail
+  const unwrap = obj => (obj && typeof obj === 'object' && !Array.isArray(obj)
+    ? (obj.detail && typeof obj.detail === 'object' && !Array.isArray(obj.detail) ? obj.detail : obj)
+    : null)
+  const rawBody = typeof e?.body === 'string' ? e.body.trim() : ''
+  if (rawBody && rawBody[0] === '{') {
+    try { return unwrap(JSON.parse(rawBody)) } catch {}
+  }
+  const msg = typeof e?.message === 'string' ? e.message : (typeof e === 'string' ? e : '')
+  for (let i = msg.indexOf('{'); i >= 0; i = msg.indexOf('{', i + 1)) {
+    try {
+      const hit = unwrap(JSON.parse(msg.slice(i)))
+      if (hit) return hit
+    } catch {}
+  }
+  return null
+}
 const conflictOf = e => /\b409\b|conflict|revision|stale/i.test(`${e?.message || e}`)
 const STATUS = {
   ok: ['正常', 'good'], active: ['正常', 'good'], ready: ['正常', 'good'],
@@ -146,7 +164,7 @@ const TIER_META = {
 const tierMetaOf = t => TIER_META[String(t || '').toLowerCase()] || null
 const shortAccountTag = (email, label) => {
   const raw = String(email || label || '').trim()
-  if (!raw || raw === MISSING_LABEL || raw === '系统默认 (agy)') return ''
+  if (!raw || raw === MISSING_LABEL || raw === '系统默认 (agy)' || raw === '系统默认（agy）') return ''
   const head = raw.includes('@') ? raw.split('@')[0] : raw
   return head.length > 8 ? `${head.slice(0, 7)}…` : head
 }
@@ -829,11 +847,35 @@ function Chip({ctx, connection, profile, sessionId, runtimeId}) {
     },
     onError: (error, vars) => {
       if (!scoped(vars)) return
+      const detail = parseErrorDetail(error)
+      const targetSid = vars.handoffSessionId || vars.expectedSessionId
+      if (detail?.error === 'handoff_failed_after_select' || detail?.select?.applied === true) {
+        setConflictLock(null)
+        queryClient.invalidateQueries({queryKey: ['agy-acp-spike', 'accounts', vars.connection, vars.profile]})
+        queryClient.invalidateQueries({queryKey: ['agy-acp-spike', 'plan-quota', vars.connection, vars.profile]})
+        if (targetSid) {
+          queryClient.invalidateQueries({
+            queryKey: ['agy-acp-spike', 'session-account', vars.connection, vars.profile, targetSid],
+            exact: true
+          })
+        }
+        invalidateDefaultModelOptions(queryClient, vars, {
+          includeDefault: detail?.select?.changed !== false,
+          includeHandoff: !!detail?.handoff?.applied
+        })
+        const msg = detail?.message || errorText(error)
+        setNotice({
+          kind: 'error',
+          text: detail?.handoff?.applied
+            ? `默认已切至 ${vars.label}，本会话已迁入但账本记录失败：${msg}`
+            : `默认账号已切至 ${vars.label}（新会话生效），但本会话接力失败：${msg}。已刷新最新状态，可点击「迁至默认」重试接力。`
+        })
+        return
+      }
       if (conflictOf(error)) {
         setConflictLock({connection: vars.connection, profile: vars.profile, revision: vars.revision})
         queryClient.invalidateQueries({queryKey: ['agy-acp-spike', 'accounts', vars.connection, vars.profile]})
         queryClient.invalidateQueries({queryKey: ['agy-acp-spike', 'plan-quota', vars.connection, vars.profile]})
-        const targetSid = vars.handoffSessionId || vars.expectedSessionId
         if (targetSid) {
           queryClient.invalidateQueries({
             queryKey: ['agy-acp-spike', 'session-account', vars.connection, vars.profile, targetSid],
@@ -877,6 +919,17 @@ function Chip({ctx, connection, profile, sessionId, runtimeId}) {
     },
     onError: (error, vars) => {
       if (!scoped(vars)) return
+      const detail = parseErrorDetail(error)
+      if (detail?.applied === true) {
+        if (vars.handoffSessionId) {
+          applyBoundAccountCache(vars, detail.account_id || vars.accountId, vars.label)
+        }
+        queryClient.invalidateQueries({queryKey: ['agy-acp-spike', 'accounts', vars.connection, vars.profile]})
+        queryClient.invalidateQueries({queryKey: ['agy-acp-spike', 'plan-quota', vars.connection, vars.profile]})
+        invalidateDefaultModelOptions(queryClient, vars)
+        setNotice({kind: 'error', text: `本会话已迁至 ${vars.label}，但账本记录失败：${detail.message || errorText(error)}`})
+        return
+      }
       setNotice({kind: 'error', text: `本会话接力失败：${errorText(error)}`})
     }
   })

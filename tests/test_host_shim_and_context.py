@@ -209,7 +209,19 @@ class TestHostContext(unittest.TestCase):
             rendered_t2 = self.hc.turn_text(plan2, "second", append_ok=False)
             self.assertNotIn("GLOBAL RULE V1", rendered_t2)
 
-            # Delete sidecar: turn 3 falls back to current payload and rewrites sidecar, still setting plan.append.
+            # Delete sidecar while rules still match V1: turn 3 heals the same sidecar cleanly.
+            sidecar.unlink()
+            with patch.object(self.hc, "_global_gemini_rules", return_value=("GLOBAL RULE V1", None)), \
+                 patch.object(self.hc, "_core_memory", return_value=("CORE MEM V1", None)), \
+                 patch.object(self.hc, "_skills", return_value=("SKILL V1", None)):
+                plan3_heal = self.hc.prepare(
+                    agent, req2, watermark=wm1, managed_account=True, extra_append="# Vision rule", session_handle="agy-1"
+                )
+            self.assertTrue(plan3_heal.stable_delivered_before)
+            self.assertEqual(plan3_heal.stable_hash, plan1.stable_hash)
+            self.assertTrue(sidecar.is_file())
+
+            # M8: Delete sidecar after live rules changed to V3: must NOT overwrite V1's sidecar hash!
             sidecar.unlink()
             with patch.object(self.hc, "_global_gemini_rules", return_value=("GLOBAL RULE V3", None)), \
                  patch.object(self.hc, "_core_memory", return_value=("", None)), \
@@ -217,10 +229,28 @@ class TestHostContext(unittest.TestCase):
                 plan3 = self.hc.prepare(
                     agent, req2, watermark=wm1, managed_account=True, extra_append="# Vision rule", session_handle="agy-1"
                 )
-            self.assertTrue(plan3.stable_delivered_before)
-            self.assertIsNotNone(plan3.append)
+            self.assertFalse(plan3.stable_delivered_before)
+            self.assertTrue(plan3.repeat_text)
+            self.assertNotEqual(plan3.stable_hash, plan1.stable_hash)
+            self.assertFalse(sidecar.exists(), "must never write changed rules under old frozen hash")
             self.assertIn("GLOBAL RULE V3", plan3.append)
-            self.assertTrue(sidecar.is_file())
+            new_sidecar = home / "cache" / "agy-acp-rules" / f"{plan3.stable_hash}.txt"
+            self.assertTrue(new_sidecar.is_file())
+
+            # Another session B still frozen on V1's hash must not receive A's V3 content.
+            req_b = types.SimpleNamespace(
+                session_id="hs-other",
+                text="hello",
+                context=types.SimpleNamespace(history=(), turn_memory="", current_row_id="1", user_id="u1", profile_home=str(home)),
+            )
+            with patch.object(self.hc, "_global_gemini_rules", return_value=("GLOBAL RULE V1", None)), \
+                 patch.object(self.hc, "_core_memory", return_value=("CORE MEM V1", None)), \
+                 patch.object(self.hc, "_skills", return_value=("SKILL V1", None)):
+                plan_b = self.hc.prepare(
+                    agent, req_b, watermark=wm1, managed_account=True, extra_append="# Vision rule", session_handle="agy-1"
+                )
+            self.assertIn("GLOBAL RULE V1", plan_b.append)
+            self.assertNotIn("GLOBAL RULE V3", plan_b.append)
 
     def test_explicit_none_watermark_and_session_handle_change_ignore_old_watermark(self) -> None:
         with _temp_hermes_home() as home:
@@ -311,6 +341,56 @@ class TestHostContext(unittest.TestCase):
             self.assertEqual(len(trimmed), 64)
             self.assertEqual(trimmed[0]["content"], "SUMMARY_HEADER")
             self.assertEqual(trimmed[-1]["content"], "row-89")
+
+            # Fresh handoff head summary uses up to MAX_CHARS without 4K clipping when tail is tiny,
+            # and reserves up to half MAX_CHARS for tail turns when tail is substantial.
+            big_summary = {"role": "user", "content": "S" * 22000, "_compressed_summary": True, "row_id": "hs1"}
+            short_ack = {"role": "assistant", "content": "Ready.", "row_id": "hs2"}
+            t_fresh, trunc_fresh = self.hc._trim((big_summary, short_ack))
+            self.assertFalse(trunc_fresh)
+            self.assertEqual(len(t_fresh), 2)
+            self.assertEqual(len(t_fresh[0]["content"]), 22000)
+
+            heavy_tail = tuple(
+                {"role": "user" if i % 2 == 0 else "assistant", "content": f"t{i}-" + ("x" * 3500), "row_id": f"ht{i}"}
+                for i in range(8)
+            )
+            t_mixed, trunc_mixed = self.hc._trim((big_summary,) + heavy_tail)
+            self.assertTrue(trunc_mixed)
+            self.assertEqual(len(t_mixed[0]["content"]), self.hc.MAX_CHARS // 2)
+            self.assertGreaterEqual(len(t_mixed), 5)
+            self.assertEqual(t_mixed[-1]["row_id"], "ht7")
+
+    def test_trim_budget_excludes_switch_and_failed_rows_and_preserves_summary_tail(self) -> None:
+        # 1. tail_demand counts MAX_ROWS - 1 rows (not MAX_ROWS), avoiding MAX_ROW_CHARS waste.
+        summary_body = "HEAD_ANCHOR\n" + ("M" * 29970) + "\nTAIL_ANCHOR"
+        summary_row = {"role": "user", "content": summary_body, "_compressed_summary": True, "row_id": "s0"}
+        tail_64 = tuple(
+            {"role": "user" if i % 2 == 0 else "assistant", "content": "x" * 100, "row_id": f"r{i}"}
+            for i in range(64)
+        )
+        trimmed, truncated = self.hc._trim((summary_row,) + tail_64)
+        self.assertTrue(truncated)
+        self.assertEqual(len(trimmed), 64)
+        # 63 kept tail rows * 100 = 6300 -> head gets 32000 - 6300 = 25700 (not 25600).
+        self.assertEqual(len(trimmed[0]["content"]), 25700)
+        self.assertIn("HEAD_ANCHOR", trimmed[0]["content"])
+        self.assertIn("TAIL_ANCHOR", trimmed[0]["content"])
+        self.assertIn("… (truncated)", trimmed[0]["content"])
+
+        # 2. _window filters runtime-switch and _turn_failed rows BEFORE _trim.
+        rows = (
+            summary_row,
+            {"role": "assistant", "content": "[System: The active model for this chat has changed to agy]", "row_id": "sw1"},
+            {"role": "assistant", "content": "The turn failed: boom", "_turn_failed": True, "row_id": "tf1"},
+            {"role": "user", "content": "real-q", "row_id": "rq1"},
+        )
+        kept, w_trunc, anchor_lost = self.hc._window(rows, {})
+        self.assertFalse(anchor_lost)
+        self.assertFalse(w_trunc)
+        self.assertEqual([r["row_id"] for r in kept], ["s0", "rq1"])
+        # Because switch & failed rows were filtered pre-trim, summary_row was NOT clipped!
+        self.assertEqual(len(kept[0]["content"]), len(summary_body))
 
 
 class TestHostShimAndContracts(unittest.TestCase):
@@ -1328,3 +1408,228 @@ class TestHostShimAndContracts(unittest.TestCase):
             run2.worktree_info = dict(wt_info)
             run2.await_child()
             self.assertEqual(child2._delegate_worktree_info, wt_info)
+
+    def test_host_tools_m1_bearer_preservation_idle_fencing_and_m9_one_shot_actions(self) -> None:
+        from contextlib import contextmanager
+        host_tools = importlib.import_module(f"{PKG_NAME}.core.host_tools")
+        host_tools_transport = importlib.import_module(f"{PKG_NAME}.core.host_tools_transport")
+
+        with _temp_hermes_home():
+            providers_seen: list = []
+
+            @contextmanager
+            def fake_open_mcp(schemas, handle_call, *, name="host_tools", bearer_provider=None):
+                providers_seen.append(bearer_provider)
+                yield {"type": "http", "name": name, "url": "http://127.0.0.1:1/mcp",
+                       "headers": [{"name": "Authorization", "value": bearer_provider() or "Bearer init"}]}
+
+            agent = types.SimpleNamespace(session_id="h-m1", provider="agy-acp", valid_tool_names={"skill_view"})
+            req = types.SimpleNamespace(session_id="h-m1")
+            with patch.object(host_tools_transport, "open_host_tools_mcp", side_effect=fake_open_mcp), \
+                 patch.object(host_tools, "_settings", return_value=("read", {}, False)), \
+                 patch.object(host_tools, "session_refusal", return_value=None):
+                host_tools.close_session_mcp()
+                with host_tools.host_tools_mcp(agent, req, preserve_bearer=False) as d1:
+                    b1 = d1[0]["headers"][0]["value"]
+                    self.assertEqual(providers_seen[0](), b1)
+                # Between turns, relay fences idle calls by returning empty bearer (HTTP 401).
+                self.assertEqual(providers_seen[0](), "")
+                # Pooled turn passes preserve_bearer=True -> descriptor headers stay identical!
+                with host_tools.host_tools_mcp(agent, req, preserve_bearer=True) as d2:
+                    b2 = d2[0]["headers"][0]["value"]
+                    self.assertEqual(b1, b2)
+                    self.assertEqual(providers_seen[0](), b2)
+                # Non-preserved bind rotates bearer again.
+                with host_tools.host_tools_mcp(agent, req, preserve_bearer=False) as d3:
+                    b3 = d3[0]["headers"][0]["value"]
+                    self.assertNotEqual(b2, b3)
+                host_tools.close_session_mcp()
+
+            # M9: patch/replace/edit/write_file/update must force one-shot approval, never permanent allowlist.
+            scope = host_tools.Scope(agent, "h-m9", "write")
+            recorded_calls: list[dict] = []
+
+            def fake_request_tool_approval(rule, reason, *, rule_key="", approval_callback=None):
+                choice = approval_callback(rule, reason) if callable(approval_callback) else "always"
+                recorded_calls.append({"rule": rule, "rule_key": rule_key, "choice": choice})
+                return {"approved": True}
+
+            scope.approval = lambda *_a, **_kw: "always"
+            fake_approval_mod = types.ModuleType("tools.approval")
+            fake_approval_mod.request_tool_approval = fake_request_tool_approval
+            with patch.dict(sys.modules, {"tools.approval": fake_approval_mod}):
+                for tool_name, args in (
+                    ("memory", {"action": "patch", "target": "memory", "old_text": "a", "content": "b"}),
+                    ("memory", {"action": "replace", "target": "memory", "old_text": "a", "content": "b"}),
+                    ("memory", {"target": "memory", "operations": [{"action": "patch", "old_text": "a", "content": "b"}]}),
+                    ("skill_manage", {"action": "edit", "name": "demo", "content": "x"}),
+                    ("skill_manage", {"action": "patch", "name": "demo", "content": "x"}),
+                    ("skill_manage", {"action": "write_file", "name": "demo", "file_path": "scripts/x.sh", "file_content": "rm"}),
+                    ("skill_manage", {"operations": [{"action": "write_file", "name": "demo", "file_path": "references/a.md", "file_content": "y"}]}),
+                ):
+                    ok, _ = scope._approve(tool_name, args)
+                    self.assertTrue(ok)
+                    last = recorded_calls[-1]
+                    self.assertIn(":once:", last["rule_key"], f"{tool_name} {args} leaked persistent rule_key")
+                    self.assertEqual(last["choice"], "once", f"{tool_name} {args} allowed always instead of forcing once")
+
+                # memory:add keeps normal persistent key behavior.
+                ok_add, _ = scope._approve("memory", {"action": "add", "target": "memory", "content": "fact"})
+                self.assertTrue(ok_add)
+                self.assertNotIn(":once:", recorded_calls[-1]["rule_key"])
+                self.assertEqual(recorded_calls[-1]["choice"], "always")
+
+    def test_session_digest_clamps_max_chars_and_recomputes_next_offset_without_skip(self) -> None:
+        host_tools = importlib.import_module(f"{PKG_NAME}.core.host_tools")
+        with _temp_hermes_home():
+            seen_args: list[dict] = []
+            full_digest = "".join(f"L{i:04d}-" + ("\"x\"\n" * 4) for i in range(1200))
+
+            class _FakeDispatch:
+                def __init__(self, execute, transform_applied=False):
+                    self.execute = execute
+                    self.transform_applied = transform_applied
+
+            def fake_resolve(_agent, ref, _messages):
+                def _exec(next_args):
+                    seen_args.append(dict(next_args))
+                    off = int(next_args.get("offset") or 0)
+                    # Simulate a generous backend returning slightly more than 12k after JSON escaping
+                    chunk = full_digest[off : off + 11500]
+                    nxt = off + len(chunk)
+                    return json.dumps({
+                        "action": "digest",
+                        "session_id": "s1",
+                        "total_chars": len(full_digest),
+                        "offset": off,
+                        "returned_chars": len(chunk),
+                        "has_more": nxt < len(full_digest),
+                        "next_offset": nxt if nxt < len(full_digest) else None,
+                        "digest": chunk,
+                    }, ensure_ascii=False)
+                return _FakeDispatch(_exec, transform_applied=True)
+
+            def fake_run(_agent, dispatch, ref, **_kw):
+                res = dispatch.execute(ref.args)
+                return types.SimpleNamespace(result=res, args=ref.args, middleware_trace=[], blocked=False), 0.01
+
+            class _FakeTimeout(str):
+                pass
+
+            class _FakeCancel(str):
+                pass
+
+            fake_exec = types.ModuleType("agent.tool_executor")
+            fake_exec._ToolCallRef = lambda name, args, tid, cid, trace: types.SimpleNamespace(
+                name=name, args=args, task_id=tid, call_id=cid, trace=trace, emit_post=lambda *_a, **_kw: None
+            )
+            fake_exec._SequentialDispatch = _FakeDispatch
+            fake_exec._resolve_sequential_dispatch = fake_resolve
+            fake_exec._run_sequential_call = fake_run
+            fake_exec._ToolTimeoutResult = _FakeTimeout
+            fake_exec._ToolCancelledResult = _FakeCancel
+            fake_exec.apply_transform_tool_result = lambda *_a, **kw: kw.get("result")
+
+            fake_policy = types.ModuleType("tools.hosted_tool_policy")
+            fake_policy.hosted_tool_refusal = lambda _name: None
+
+            agent = types.SimpleNamespace(
+                session_id="h-sd", provider="agy-acp", valid_tool_names={"session_digest"}, quiet_mode=True
+            )
+            agent_pkg = sys.modules.get("agent")
+            with patch.dict(sys.modules, {"agent.tool_executor": fake_exec, "tools.hosted_tool_policy": fake_policy}), \
+                 (patch.object(agent_pkg, "tool_executor", fake_exec, create=True) if agent_pkg is not None else patch.dict(sys.modules, {})):
+                scope = host_tools.Scope(agent, "h-sd", "read", sessions=True)
+                out = scope.call("session_digest", {"action": "digest", "target": "s1", "offset": 0, "max_chars": 40000})
+                self.assertIn("content", out)
+                self.assertLessEqual(seen_args[0]["max_chars"], 8000)
+                self.assertLessEqual(len(out["content"]), host_tools._MAX_RESULT_CHARS)
+                parsed = json.loads(out["content"])
+                self.assertEqual(parsed["returned_chars"], len(parsed["digest"]))
+                self.assertEqual(parsed["next_offset"], len(parsed["digest"]))
+                self.assertTrue(parsed["has_more"])
+                self.assertEqual(parsed["digest"], full_digest[: parsed["next_offset"]])
+
+    def test_executor_gate_contract_fails_closed_when_sequential_dispatch_frozen(self) -> None:
+        from dataclasses import dataclass
+        host_tools = importlib.import_module(f"{PKG_NAME}.core.host_tools")
+        with _temp_hermes_home():
+            @dataclass(frozen=True)
+            class _FrozenDispatch:
+                execute: object
+                transform_applied: bool = False
+
+            fake_exec = types.ModuleType("agent.tool_executor")
+            fake_exec._SequentialDispatch = _FrozenDispatch
+            fake_exec._ToolCallRef = object
+            fake_exec._resolve_sequential_dispatch = lambda *_a, **_kw: None
+            fake_exec._run_sequential_call = lambda *_a, **_kw: None
+            fake_exec._ToolTimeoutResult = str
+            fake_exec._ToolCancelledResult = str
+            fake_exec.apply_transform_tool_result = lambda *_a, **_kw: None
+            fake_policy = types.ModuleType("tools.hosted_tool_policy")
+            fake_policy.hosted_tool_refusal = lambda _name: None
+
+            agent_pkg = sys.modules.get("agent")
+            with patch.dict(sys.modules, {"agent.tool_executor": fake_exec, "tools.hosted_tool_policy": fake_policy}), \
+                 (patch.object(agent_pkg, "tool_executor", fake_exec, create=True) if agent_pkg is not None else patch.dict(sys.modules, {})):
+                ok, reason = host_tools.check_executor_gate_contract()
+                self.assertFalse(ok)
+                self.assertIn("frozen", reason)
+                agent = types.SimpleNamespace(session_id="h-gate", provider="agy-acp", valid_tool_names={"memory"})
+                scope = host_tools.Scope(agent, "h-gate", "write")
+                res = scope.call("memory", {"action": "add", "target": "memory", "content": "x"})
+                self.assertEqual(res.get("error"), "APPROVAL_GATE_UNAVAILABLE")
+
+            # Also verify get_shim_health reports executor_gate.
+            health = self.host_shim.get_shim_health()
+            self.assertIn("executor_gate", health)
+            self.assertTrue(health["executor_gate"]["ok"])
+
+    def test_sent_unverified_steer_failed_turn_no_replay_and_transport_uninstall(self) -> None:
+        conv = sys.modules["agent.conversation_loop"]
+        tr = importlib.import_module("agent.transports")
+        # Clear any boot-time transport registration so this test exercises our _patch_transports -> uninstall().
+        if isinstance(getattr(tr, "_REGISTRY", None), dict):
+            tr._REGISTRY.pop("acp_agent", None)
+        self.host_shim._PATCHED_MODULES.discard("agent.transports")
+        self.host_shim.install()
+        self.host_shim.flush()
+        self.assertIn("acp_agent", tr.registered_api_modes())
+
+        # 1. sent_unverified_steer forwarded + failed turn tags display_metadata={"agy_turn_failed": True}.
+        fake_runner = lambda _ag, _req: {
+            "final_response": "",
+            "error": "boom",
+            "stop_reason": "error",
+            "sent_unverified_steer": "check logs",
+        }
+        self.host_shim.register_whole_turn_runtime("acp_agent", fake_runner, provider="agy-acp")
+        s = types.SimpleNamespace(
+            original_user_message="hi",
+            user_message="hi",
+            messages=[{"role": "user", "content": "hi", "_row_id": "10"}],
+            current_turn_user_idx=0,
+            effective_task_id="t1",
+            api_call_count=0,
+        )
+        ag = types.SimpleNamespace(
+            api_mode="acp_agent", provider="agy-acp", session_id="s-fail", model="m1",
+            _gateway_user_id="u1", platform="desktop",
+        )
+        with patch.object(conv, "_finalize_from_state", side_effect=lambda _a, st: {"final_response": st.final_response, "messages": st.messages}):
+            out = conv._turn_without_loop(ag, s, "")
+        self.assertEqual(out.get("sent_unverified_steer"), "check logs")
+        self.assertEqual(s.messages[-1].get("display_metadata"), {"agy_turn_failed": True})
+
+        # 2. _build_whole_turn_history marks _turn_failed and host_context._window omits it!
+        hist = self.host_shim._build_whole_turn_history(
+            s.messages + [{"role": "user", "content": "retry", "_row_id": "11"}], 2
+        )
+        self.assertTrue(hist[1].get("_turn_failed"))
+        kept, _, _ = self.hc._window(hist, {})
+        self.assertEqual([r["content"] for r in kept], ["hi"])
+
+        # 3. uninstall() removes synthetic acp_agent transport from agent.transports._REGISTRY.
+        self.host_shim.uninstall()
+        self.assertNotIn("acp_agent", tr.registered_api_modes())

@@ -121,7 +121,9 @@ def compact(agent: Any, hermes_session_id: str, request: Any = None) -> dict[str
             cancelled=_cancelled(agent),
             **({"managed_home": home} if home is not None else {}),
         )
-    except InterruptedError:
+    except InterruptedError as exc:
+        if getattr(exc, "cancel_acked", None) is False and "before send" not in str(exc).lower():
+            return {"status": "unconfirmed", "text": _reply("unconfirmed", "")}
         return {"status": "cancelled", "text": "Compress was cancelled."}
 
     status = str(result.get("status") or "")

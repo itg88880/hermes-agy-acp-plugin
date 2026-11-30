@@ -591,11 +591,27 @@ def _extract_exec_command(call: dict[str, Any]) -> str:
     if call.get("kind") != "execute" and name != "run_command":
         return ""
     for src in (call.get("args"), call.get("rawInput")):
-        if isinstance(src, dict):
-            for key in ("commandLine", "command", "cmd"):
-                val = src.get(key)
-                if isinstance(val, str) and val.strip():
-                    return val.strip()
+        if not isinstance(src, dict):
+            continue
+        commands = src.get("commands")
+        if isinstance(commands, list) and commands:
+            parts: list[str] = []
+            for entry in commands[:8]:
+                if isinstance(entry, dict):
+                    cmd_val = entry.get("command") or entry.get("CommandLine") or entry.get("commandLine") or entry.get("cmd")
+                    if isinstance(cmd_val, str) and cmd_val.strip():
+                        parts.append(cmd_val.strip())
+                elif isinstance(entry, str) and entry.strip():
+                    parts.append(entry.strip())
+            if parts:
+                return "\n".join(parts)
+        for key in ("CommandLine", "commandLine", "command", "cmd"):
+            val = src.get(key)
+            if isinstance(val, str) and val.strip():
+                return val.strip()
+        for k, val in src.items():
+            if isinstance(k, str) and k.lower() in ("commandline", "command", "cmd") and isinstance(val, str) and val.strip():
+                return val.strip()
     title = str(call.get("title") or "").strip()
     return title
 
@@ -618,7 +634,9 @@ def _permission(
     if _is_host_bridge_mcp_call(call, active_bridge_servers):
         return allow
     label = str(call.get("title") or call.get("kind") or params.get("toolCallId") or "a tool call")
-    reason = f"agy wants to run: {label}"
+    exec_cmd = _extract_exec_command(call)
+    display_label = _sanitize_error_text(exec_cmd)[:240] if (exec_cmd and exec_cmd != label) else label
+    reason = f"agy wants to run: {display_label}"
     warning = _security_warning(options, call)
     if warning:
         reason += f" — Warning: {warning}"
@@ -629,7 +647,6 @@ def _permission(
 
         mode = str(_get_approval_mode() or "manual").strip().lower()
         cb = _get_approval_callback()
-        exec_cmd = _extract_exec_command(call)
         if exec_cmd and mode != "manual":
             decision = check_all_command_guards(exec_cmd, "local", approval_callback=cb)
         elif not exec_cmd and mode == "smart" and not warning and call.get("kind") in ("read", "search", "fetch"):
@@ -648,10 +665,47 @@ def _permission(
     return allow
 
 
+_URL_QUERY_SECRET_RE = re.compile(r"(https?://[^\s?#]+)\?[^\s#]*")
+
+
 def _explain(exc: BaseException) -> str:
     """A short, key-free sentence for the transcript (never raw server data)."""
-    message = str(exc).strip() or type(exc).__name__
+    raw = str(exc).strip() or type(exc).__name__
+    scrubbed = _URL_QUERY_SECRET_RE.sub(r"\1?<redacted>", raw)
+    message = _sanitize_error_text(scrubbed) or type(exc).__name__
     return f"agy could not finish the turn: {message[:_MAX_ERROR_CHARS]}"
+
+
+def _incomplete_stop_note(stop_reason: str) -> str:
+    if stop_reason == "max_tokens":
+        return "Incomplete: agy reached the output token limit (max_tokens); the reply above may be truncated."
+    if stop_reason == "max_turn_requests":
+        return "Incomplete: agy reached the turn step limit (max_turn_requests); the work above may be unfinished."
+    if stop_reason == "refusal":
+        return "Incomplete: agy refused to complete this turn (refusal)."
+    return f"Incomplete: agy stopped early ({stop_reason})."
+
+
+def _turn_lease_ctx(agent: Any, request: Any) -> Any:
+    hermes_sid = str(getattr(request, "session_id", "") or "").strip()
+    if not hermes_sid:
+        return nullcontext()
+    ctx = getattr(request, "context", None)
+    raw_profile = str(getattr(ctx, "profile_home", "") or "").strip() if ctx is not None else ""
+    if not raw_profile:
+        with suppress(Exception):
+            from hermes_constants import get_hermes_home
+            raw_profile = str(get_hermes_home())
+    if not raw_profile:
+        return nullcontext()
+    try:
+        from ..accounts import session_handoff
+        acquire = getattr(session_handoff, "acquire_turn_lease", None)
+        if callable(acquire):
+            return acquire(Path(raw_profile), hermes_sid)
+    except Exception:
+        logger.debug("agy acp: turn lease unavailable", exc_info=True)
+    return nullcontext()
 
 
 @lru_cache(maxsize=128)
@@ -962,6 +1016,11 @@ def _persist_turn_watermark(
 
 def run_turn(agent: Any, request: Any) -> dict[str, Any]:
     """Run one whole turn in agy. Returns the runtime result core finalizes (never a completion)."""
+    with _turn_lease_ctx(agent, request):
+        return _run_turn_inner(agent, request)
+
+
+def _run_turn_inner(agent: Any, request: Any) -> dict[str, Any]:
     from . import host_context
 
     state = _read_state(agent, request.session_id)
@@ -1428,12 +1487,18 @@ def run_turn(agent: Any, request: Any) -> dict[str, Any]:
     if bridge_key is not None:
         with _ACTIVE_BRIDGE_LOCK:
             _ACTIVE_BRIDGE_TURNS[bridge_key] = _ACTIVE_BRIDGE_TURNS.get(bridge_key, 0) + 1
+    has_pooled_fn = getattr(_client(), "has_pooled_session", None)
+    preserve_relay_bearer = bool(
+        state.get("session_id") and callable(has_pooled_fn) and has_pooled_fn(state["session_id"])
+    )
+    del_kw = {"preserve_bearer": preserve_relay_bearer} if _accepts(delegation_mcp, "preserve_bearer") else {}
+    ht_kw = {"preserve_bearer": preserve_relay_bearer} if _accepts(host_tools_mcp, "preserve_bearer") else {}
     try:
         with wait_scope_cm, ExitStack() as stack:
             servers: list[Any] = []
             if subagent_mode == "hermes":
-                servers.extend(list(stack.enter_context(delegation_mcp(agent, request)) or ()))
-            servers.extend(stack.enter_context(host_tools_mcp(agent, request)) or ())
+                servers.extend(list(stack.enter_context(delegation_mcp(agent, request, **del_kw)) or ()))
+            servers.extend(stack.enter_context(host_tools_mcp(agent, request, **ht_kw)) or ())
             active_bridge_servers = frozenset(
                 str(s["name"]) for s in servers if isinstance(s, dict) and s.get("name")
             )
@@ -1537,10 +1602,12 @@ def run_turn(agent: Any, request: Any) -> dict[str, Any]:
                                    "delivery_state": "unknown" if written else "not_sent"}
         if is_timed_out:
             payload["stop_reason"] = "timeout"
-            if cancel_acked:
+            if not written:
                 payload["outcome_unknown"] = False
-                if written:
-                    payload["delivery_state"] = "cancelled_acked"
+                note = "Incomplete: agy hit the turn time limit before the prompt was sent."
+            elif cancel_acked:
+                payload["outcome_unknown"] = False
+                payload["delivery_state"] = "cancelled_acked"
                 note = "Incomplete: agy hit the turn time limit and confirmed the stop; the text above is partial."
             else:
                 payload["outcome_unknown"] = True
@@ -1551,8 +1618,12 @@ def run_turn(agent: Any, request: Any) -> dict[str, Any]:
                 else:
                     note = "Incomplete: agy hit the turn time limit and did not confirm the stop; outcome is uncertain."
         elif is_outcome_unknown:
-            payload["outcome_unknown"] = True
-            note = "Incomplete: the connection to agy ended before the turn finished; the text above is partial."
+            payload["outcome_unknown"] = bool(written)
+            note = (
+                "Incomplete: the connection to agy ended before the turn finished; the text above is partial."
+                if written
+                else "Incomplete: the connection to agy ended before the prompt was sent."
+            )
         else:
             if written:
                 payload["error"] = f"{_explain(exc)} (Prompt was already sent and may have run.)"
@@ -1590,6 +1661,17 @@ def run_turn(agent: Any, request: Any) -> dict[str, Any]:
 
     if not result.get("pooled"):
         _close_bridges()
+    elif subagent_mode != "hermes" and request.session_id:
+        with suppress(Exception):
+            from ..subagents import delegation_bridge as _db_mod
+            relays = getattr(_db_mod, "_RELAYS", None)
+            relay_key_fn = getattr(_db_mod, "_relay_key", None)
+            if isinstance(relays, dict) and callable(relay_key_fn) and relay_key_fn(str(request.session_id)) in relays:
+                key = _memory_key(str(request.session_id))
+                with _ACTIVE_BRIDGE_LOCK:
+                    idle_now = _ACTIVE_BRIDGE_TURNS.get(key, 0) <= 0
+                if idle_now:
+                    _close_delegation_mcp(str(request.session_id))
 
     sent = result.get("prompt_sent")
     if sent is None:
@@ -1601,6 +1683,7 @@ def run_turn(agent: Any, request: Any) -> dict[str, Any]:
     stop_reason = str(result.get("stop_reason") or "")
     error_text = result.get("error")
     is_error = stop_reason == "error" or (isinstance(error_text, str) and bool(error_text.strip()))
+    is_incomplete = (not is_error) and bool(stop_reason) and stop_reason not in ("end_turn", "cancelled")
     full_text = str(result.get("text") or "")
 
     # When a live viewer received sealed interim commentary bubbles (`message.interim` /
@@ -1622,6 +1705,10 @@ def run_turn(agent: Any, request: Any) -> dict[str, Any]:
     has_skipped_media = any("(skipped:" in n for n in media_notices)
     if notice_banner and not is_error:
         visible_final = f"{notice_banner}\n\n{visible_final}" if visible_final else notice_banner
+
+    incomplete_note = _incomplete_stop_note(stop_reason) if is_incomplete else ""
+    if is_incomplete:
+        visible_final = f"{visible_final.rstrip()}\n\n[{incomplete_note}]" if visible_final.strip() else ""
 
     mode = str(result.get("instructions") or "")
     delivered = (
@@ -1688,15 +1775,16 @@ def run_turn(agent: Any, request: Any) -> dict[str, Any]:
             plan,
             applied=delivered,
             session_handle=sid_str,
-            assistant_text="" if is_error else visible_final,
+            assistant_text="" if (is_error or (is_incomplete and not visible_final.strip())) else visible_final,
             outcome_state="cancelled_acked" if stop_reason == "cancelled" else "delivered",
+            own_assistant=(not is_error) and (not is_incomplete or bool(visible_final.strip())),
             extra_patch=extra_patch,
         )
         if not coalesced and pending_usage:
             from .native_usage import _persist as _persist_usage
             _persist_usage(agent, hsid, pending_usage[-1])
 
-    delivery_state = "partial" if has_skipped_media else "delivered"
+    delivery_state = "partial" if (has_skipped_media or is_incomplete) else "delivered"
     if is_error:
         err = _sanitize_error_text(error_text) or f"agy could not finish the turn (stop_reason={stop_reason or 'error'})"
         if notice_banner:
@@ -1720,6 +1808,9 @@ def run_turn(agent: Any, request: Any) -> dict[str, Any]:
             "interrupted": is_interrupted,
             "delivery_state": delivery_state,
         }
+        if is_incomplete:
+            outcome["incomplete"] = True
+            outcome["error"] = incomplete_note
         if is_interrupted and visible_final.strip():
             outcome["partial_streamed"] = True
             with suppress(Exception):
@@ -1775,12 +1866,25 @@ def run_isolated_child_turn(agent: Any, request: Any, *, connection_factory: Cal
             **child_extra,
         )
         err_raw = acp.get("error")
-        if acp.get("stop_reason") == "error" or (isinstance(err_raw, str) and err_raw.strip()):
+        stop_reason = str(acp.get("stop_reason") or "")
+        if stop_reason == "error" or (isinstance(err_raw, str) and err_raw.strip()):
             result = {
                 "final_response": "",
                 "error": _sanitize_error_text(err_raw) or "agy child could not finish the turn",
                 "session_id": acp["session_id"],
-                "stop_reason": str(acp.get("stop_reason") or "error"),
+                "stop_reason": stop_reason or "error",
+                "interrupted": False,
+            }
+        elif stop_reason and stop_reason not in ("end_turn", "cancelled"):
+            note = _incomplete_stop_note(stop_reason)
+            raw_text = str(acp.get("text") or "")
+            final_text = f"{raw_text.rstrip()}\n\n[{note}]" if raw_text.strip() else ""
+            result = {
+                "final_response": final_text,
+                "error": note,
+                "incomplete": True,
+                "session_id": acp["session_id"],
+                "stop_reason": stop_reason,
                 "interrupted": False,
             }
         else:

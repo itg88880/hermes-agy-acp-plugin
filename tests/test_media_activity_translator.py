@@ -663,5 +663,48 @@ class ContextAndAdapterRegressionTests(unittest.TestCase):
             self.assertEqual(db.rows["hs-a09"][self.host_context.CONTEXT_KEY]["binding_epoch"], 2)
 
 
+class SurfaceAuditFixesTests(unittest.TestCase):
+    def setUp(self):
+        self.media = _load("features.media")
+        self.activity = _load("features.activity")
+        self.tt = _load("features.thought_translator")
+
+    def test_media_explicit_roots_outside_hermes_home_does_not_crash(self):
+        caps = self.media.Caps(image=False, audio=False, embedded=True, advertised=True)
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td).resolve()
+            note = root / "note.txt"
+            note.write_text("hello", encoding="utf-8")
+            blocks, _ = self.media.build_prompt(
+                "read", [{"type": "file", "path": str(note)}], caps, cwd=str(root), roots=[str(root)]
+            )
+            self.assertTrue(any(b.get("type") == "resource" for b in blocks))
+
+    def test_activity_redacts_cli_flags_hf_gocsplx_aws_mysql_and_db_pass(self):
+        samples = [
+            ("--api-key abcdefghijklmnopqrstuv", "abcdefghijklmnopqrstuv"),
+            ("export HF_TOKEN hf_abcdefghijklmnopqrstuvwxyz", "hf_abcdefghijklmnopqrstuvwxyz"),
+            ("GOCSPX-abcdefghijklmnopqrstu", "GOCSPX-abcdefghijklmnopqrstu"),
+            ("AWS_SECRET_ACCESS_KEY wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY", "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY"),
+            ("mysql -uroot -pS3cr3tPass db", "S3cr3tPass"),
+            ("export DB_PASS=Sup3rS3cret!", "Sup3rS3cret!"),
+        ]
+        for text, secret in samples:
+            red = self.activity.redact_secrets(text)
+            self.assertNotIn(secret, red, msg=f"leaked in {text!r} -> {red!r}")
+        # Benign CLI flags and normal prose stay untouched
+        self.assertEqual(self.activity.redact_secrets("ls -la /tmp && python -m unittest"), "ls -la /tmp && python -m unittest")
+        self.assertEqual(self.activity.redact_secrets("total_tokens=12345"), "total_tokens=12345")
+
+    def test_thought_translator_google_edge_honors_fallback_false(self):
+        with mock.patch.dict(os.environ, {
+            "HERMES_AGY_GOOGLE_HTML_API_KEY": "",
+            "HERMES_AGY_THOUGHT_TRANSLATE_FALLBACK": "false",
+        }, clear=False):
+            self.assertEqual(self.tt.resolve_transport_chain("google/edge"), ("google-gtx",))
+            self.assertEqual(self.tt.resolve_transport_chain("edge/google"), ("edge",))
+            self.assertEqual(self.tt.resolve_transport_chain("google/edge", allow_fallback=True), ("google-gtx", "edge"))
+
+
 if __name__ == "__main__":
     unittest.main()

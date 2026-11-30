@@ -46,6 +46,13 @@ jobs:
         working-directory: hermes-agy-acp-plugin
         run: node --check desktop/plugin.js
 
+      - name: Run Hermes plugin doctor
+        working-directory: hermes-agy-acp-plugin
+        env:
+          PYTHONPATH: ${{ github.workspace }}/hermes-agent
+        run: |
+          HERMES_HOME="$(mktemp -d)" python -c "from hermes_cli.plugins_cmd import cmd_plugin_doctor; cmd_plugin_doctor('.', ci=True)"
+
       - name: Verify tag matches plugin.yaml version
         if: startsWith(github.ref, 'refs/tags/v')
         working-directory: hermes-agy-acp-plugin

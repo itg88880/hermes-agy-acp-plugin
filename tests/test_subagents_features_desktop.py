@@ -122,7 +122,7 @@ class DelegationBridgeTests(unittest.TestCase):
             res = scope.call("delegate_launch", {"job_key": "job1", "goal": "summarize"})
             self.assertNotIn("error", res)
             self.assertEqual(len(captured_requests), 1)
-            self.assertEqual(captured_requests[0].allowed_toolsets, ())
+            self.assertEqual(captured_requests[0].allowed_toolsets, ("delegation",))
             scope.close()
 
     def test_fail_closed_empty_toolsets_and_bad_mode_and_auto_approve(self):
@@ -916,11 +916,11 @@ class DesktopAndMetadataTests(unittest.TestCase):
 
     def test_version_and_docs(self):
         yaml_txt = (PLUGIN_DIR / "plugin.yaml").read_text(encoding="utf-8")
-        self.assertIn("version: 0.4.2", yaml_txt)
+        self.assertIn("version: 0.4.3", yaml_txt)
         readme = (PLUGIN_DIR / "README.md").read_text(encoding="utf-8")
-        self.assertIn("refs/tags/v0.4.2", readme)
+        self.assertIn("refs/tags/v0.4.3", readme)
         self.assertIn("40 位完整 commit SHA", readme)
-        self.assertNotIn("--ref v0.4.2", readme)
+        self.assertNotIn("--ref v0.4.3", readme)
         self.assertNotIn("cp ~/.hermes/plugins/agy-acp-spike/desktop/plugin.js", readme)
         self.assertNotIn("HERMES_AGY_DELEGATION_BRIDGE", readme)
         for env_var in (

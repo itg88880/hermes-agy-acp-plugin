@@ -153,11 +153,11 @@ def resolve_transport_chain(engine: str | None, *, allow_fallback: bool | None =
             return ("google-html", "edge", "google-gtx") if has_html_key else ("edge", "google-gtx")
         return (primary_google,)
     if raw in ("google/edge", "google-edge", "google_edge"):
-        if allow_fallback is False:
+        if not fallback:
             return (primary_google,)
         return ("google-html", "edge", "google-gtx") if has_html_key else ("google-gtx", "edge")
     if raw in ("edge/google", "edge-google", "edge_google"):
-        if allow_fallback is False:
+        if not fallback:
             return ("edge",)
         return ("edge", "google-html", "google-gtx") if has_html_key else ("edge", "google-gtx")
     if raw == "google":

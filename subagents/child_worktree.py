@@ -116,7 +116,12 @@ def background_workspace(agent, settings):
     if settings.get('child_test_argv') is not None and 'terminal' in capabilities:
         from .workspace_check import make_check
 
-        check = make_check(root, settings['child_test_argv'], cancelled=lambda: finished.is_set() or agent._interrupt_requested)
+        check = make_check(
+            root,
+            settings['child_test_argv'],
+            cancelled=lambda: finished.is_set() or agent._interrupt_requested,
+            sandbox=True,
+        )
     with workspace_service(root, allow_read=True, allow_write='write_file' in capabilities,
                            test_callback=check, repo_root=root.parent.parent) as (schemas, handler):
         if set(schemas) - TOOLS.keys():

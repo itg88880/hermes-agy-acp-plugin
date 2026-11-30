@@ -395,7 +395,7 @@ class _Scope:
 
     def _resolve_toolsets(self) -> tuple[str, ...] | None:
         if self.mode == "tool_free":
-            return ()
+            return ("delegation",)
         parent_enabled = getattr(self.agent, "enabled_toolsets", None)
         if self.configured_toolsets is not None:
             if not self.configured_toolsets:
@@ -445,7 +445,7 @@ class _Scope:
             from tools.approval_context import _get_approval_mode
         except Exception:
             return False, "BLOCKED: host approval gate is unavailable."
-        if str(_get_approval_mode() or "manual").strip().lower() in ("off", "smart"):
+        if str(_get_approval_mode() or "manual").strip().lower() == "off":
             return True, ""
         rule = f"agy-delegation/{tool_name}/{target_name}"
         reason = f"AGY asks Hermes to run {tool_name} on target '{target_name}' (mode={self.mode})"
@@ -827,6 +827,8 @@ def _require_policy(agent, session_id):
             or not _leaf_stays_leaf(policy)
         ):
             raise _Refused("ACP delegation bridge requires a bounded tool-free leaf delegation policy.")
+        if _tool_free_inherits_mcp(agent, policy):
+            raise _Refused("ACP delegation bridge tool_free mode cannot inherit parent MCP toolsets.")
 
     candidate_routes, default_target = _bridge_routes(policy, mode=mode)
     resolved: dict[str, dict] = {}
@@ -858,6 +860,39 @@ def _leaf_stays_leaf(policy):
     return not policy.get("orchestrator_enabled") or depth == 1
 
 
+def _tool_free_inherits_mcp(agent, policy: Mapping) -> bool:
+    """Return True if host MCP inheritance would leak parent MCP tools into a tool_free child."""
+    raw_inherit = policy.get("inherit_mcp_toolsets")
+    if raw_inherit is False or (isinstance(raw_inherit, str) and raw_inherit.strip().lower() in {"false", "0", "no", "off"}):
+        return False
+    try:
+        from tools.delegate_tool_config import _get_inherit_mcp_toolsets
+        if raw_inherit is None and not _get_inherit_mcp_toolsets():
+            return False
+    except Exception:
+        pass
+    parent_enabled = getattr(agent, "enabled_toolsets", None)
+    if parent_enabled is not None:
+        parent_toolsets = set(parent_enabled)
+    elif hasattr(agent, "valid_tool_names"):
+        try:
+            import model_tools
+            parent_toolsets = {
+                ts for name in (getattr(agent, "valid_tool_names", None) or ())
+                if (ts := model_tools.get_toolset_for_tool(name)) is not None
+            }
+        except Exception:
+            parent_toolsets = set()
+    else:
+        parent_toolsets = set()
+    try:
+        from tools.delegate_tool_toolsets import _is_mcp_toolset_name
+    except Exception:
+        def _is_mcp_toolset_name(name: str) -> bool:
+            return bool(name and str(name).startswith("mcp-"))
+    return any(_is_mcp_toolset_name(ts) for ts in parent_toolsets)
+
+
 def _relay_key(session_id: str) -> tuple[str, str]:
     return str(get_hermes_home().resolve()), session_id
 
@@ -871,6 +906,7 @@ class _SessionRelay:
         self._lock = RLock()
         self._scope: _Scope | None = None
         self._active_scopes = 0
+        self._close_on_idle = False
         self._closed = False
         self._bearer = "Bearer " + secrets.token_urlsafe(32)
         self._server_name = f"delegation_bridge_{secrets.token_hex(4)}"
@@ -881,6 +917,8 @@ class _SessionRelay:
 
     def _get_bearer(self) -> str:
         with self._lock:
+            if self._closed or self._scope is None:
+                return ""
             return self._bearer
 
     @property
@@ -909,23 +947,38 @@ class _SessionRelay:
                 return scope.call(name, arguments)
         return scope.call(name, arguments)
 
-    def bind(self, scope: _Scope) -> dict:
+    def bind(self, scope: _Scope, *, preserve_bearer: bool = False) -> dict:
         with self._lock:
             if self._closed:
                 raise RuntimeError("delegation relay is closed")
+            if self._active_scopes == 0 and not preserve_bearer:
+                self._bearer = "Bearer " + secrets.token_urlsafe(32)
             self._scope = scope
             self._active_scopes += 1
-            self._bearer = "Bearer " + secrets.token_urlsafe(32)
+            self._close_on_idle = False
             return {**self.descriptor, "headers": [{"name": "Authorization", "value": self._bearer}]}
 
+    def mark_close_on_idle(self) -> bool:
+        """Close now if idle, else mark to close once active scopes finish."""
+        with self._lock:
+            if self._closed:
+                return False
+            if self._active_scopes > 0:
+                self._close_on_idle = True
+                return False
+            return True
+
     def unbind(self, scope: _Scope) -> None:
+        should_close = False
         with self._lock:
             if self._scope is scope:
                 self._scope = None
             if self._active_scopes > 0:
                 self._active_scopes -= 1
-            if self._active_scopes == 0:
-                self._bearer = "Bearer " + secrets.token_urlsafe(32)
+            if self._active_scopes == 0 and self._close_on_idle and not self._closed:
+                should_close = True
+        if should_close:
+            self.close()
 
     def close(self) -> None:
         with self._lock:
@@ -949,13 +1002,15 @@ def close_session_mcp(session_id: str | None = None) -> None:
             _RELAYS.clear()
         else:
             key = _relay_key(str(session_id))
-            existing = _RELAYS.get(key)
-            if existing is not None and existing.active_scopes > 0:
-                logger.debug("ACP delegation bridge skipping close for %s while %d scope(s) active",
+            existing = _RELAYS.pop(key, None)
+            if existing is None:
+                relays = []
+            elif existing.mark_close_on_idle():
+                relays = [existing]
+            else:
+                logger.debug("ACP delegation bridge deferring close for %s while %d scope(s) active",
                              session_id, existing.active_scopes)
-                return
-            relay = _RELAYS.pop(key, None)
-            relays = [relay] if relay is not None else []
+                relays = []
     for relay in relays:
         relay.close()
 
@@ -964,7 +1019,7 @@ atexit.register(close_session_mcp)
 
 
 @contextmanager
-def delegation_mcp(agent, request):
+def delegation_mcp(agent, request, *, preserve_bearer: bool = False):
     """Yield the sole ACP HTTP MCP descriptor list for this turn, or [] when disabled/unavailable."""
     _, enabled, _, _ = _bridge_config()
     if not enabled:
@@ -985,7 +1040,7 @@ def delegation_mcp(agent, request):
             existing = _RELAYS.get(key)
             if existing is not None and not existing._closed:
                 relay = existing
-                descriptor = relay.bind(scope)
+                descriptor = relay.bind(scope, preserve_bearer=preserve_bearer)
 
         if descriptor is None:
             try:
@@ -1001,12 +1056,12 @@ def delegation_mcp(agent, request):
                 existing = _RELAYS.get(key)
                 if existing is not None and not existing._closed:
                     relay = existing
-                    descriptor = relay.bind(scope)
+                    descriptor = relay.bind(scope, preserve_bearer=preserve_bearer)
                     close_extra = candidate
                 else:
                     _RELAYS[key] = candidate
                     relay = candidate
-                    descriptor = relay.bind(scope)
+                    descriptor = relay.bind(scope, preserve_bearer=preserve_bearer)
             if close_extra is not None:
                 close_extra.close()
 

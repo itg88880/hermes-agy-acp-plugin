@@ -377,27 +377,44 @@ def _wait_writable(fd, timeout):
         return bool(sel.select(timeout))
 
 
+_SAFE_STDERR_TAGS = (
+    ('401', '401'),
+    ('unauthenticated', 'UNAUTHENTICATED'),
+    ('unauthorized', 'UNAUTHORIZED'),
+    ('authentication required', 'authentication required'),
+    ('not logged in', 'not logged in'),
+    ('429', '429'),
+    ('quota', 'quota'),
+    ('503', '503'),
+    ('502', '502'),
+    ('broken pipe', 'broken pipe'),
+    ('connection reset', 'connection reset'),
+    ('connection refused', 'connection refused'),
+    ('timed out', 'timed out'),
+)
+
+
+def _safe_stderr_hints(raw: str) -> str:
+    """Extract only fixed safe classification tags from stderr/exception text (no URLs/tokens)."""
+    low = str(raw or '').lower()
+    hints = []
+    for needle, tag in _SAFE_STDERR_TAGS:
+        if needle in low and tag not in hints:
+            hints.append(tag)
+    return ', '.join(hints)
+
+
 def _safe_outcome_detail(exc):
     raw = str(exc or '')
     low = raw.lower()
     hints = []
     if isinstance(exc, EOFError) or 'eof' in low or 'closed its acp output' in low:
         hints.append('EOF')
-    for needle, tag in (
-        ('401', '401'),
-        ('unauthenticated', 'UNAUTHENTICATED'),
-        ('unauthorized', 'UNAUTHORIZED'),
-        ('authentication required', 'authentication required'),
-        ('not logged in', 'not logged in'),
-        ('429', '429'),
-        ('quota', 'quota'),
-        ('503', '503'),
-        ('502', '502'),
-        ('broken pipe', 'broken pipe'),
-        ('connection reset', 'connection reset'),
-    ):
-        if needle in low and tag not in hints:
-            hints.append(tag)
+    tag_str = _safe_stderr_hints(raw)
+    if tag_str:
+        for tag in tag_str.split(', '):
+            if tag not in hints:
+                hints.append(tag)
     if hints:
         return f" ({type(exc).__name__}: {', '.join(hints)})"
     return f" ({type(exc).__name__})"
@@ -771,9 +788,12 @@ class Connection:
             chunk = os.read(fd, 65536)
             if not chunk:
                 tail = self.stderr_tail()
-                if tail:
-                    logger.warning("agy ACP EOF with stderr tail: %s", tail)
-                raise EOFError('agy closed its ACP output' + (f' ({tail})' if tail else ''))
+                hint = _safe_stderr_hints(tail)
+                if hint:
+                    logger.warning("agy ACP EOF (%s)", hint)
+                elif tail:
+                    logger.warning("agy ACP EOF (stderr omitted)")
+                raise EOFError('agy closed its ACP output' + (f' ({hint})' if hint else ''))
             if self._pos:
                 del self.buffer[:self._pos]
                 self._pos = 0
@@ -1552,7 +1572,6 @@ class _Events:
             elif mark_sent:
                 mark_sent()
             self._turn_started_epoch = time.time()
-            self._resume_gen_clock()
             result = self.client.request(
                 'session/prompt',
                 {'sessionId': self.sid, 'prompt': blocks},
@@ -1990,6 +2009,15 @@ class _SessionPool:
         with self._lock:
             return tuple(self._idle.keys())
 
+    def has_idle(self, sid):
+        key = str(sid or '')
+        if not key:
+            return False
+        now = time.monotonic()
+        with self._lock:
+            entry = self._idle.get(key)
+            return entry is not None and now < entry.idle_deadline and entry.client.alive()
+
 
 _POOL = _SessionPool()
 atexit.register(_POOL.evict_all)
@@ -2172,6 +2200,11 @@ def pooled_session_ids():
     return _POOL.session_ids()
 
 
+def has_pooled_session(session_id):
+    """True when *session_id* currently has a live, non-expired idle entry in the pool."""
+    return _POOL.has_idle(session_id)
+
+
 def _chat_turn_impl(*, text, cwd, session_id=None, on_text=None, on_permission=None, cancelled=None, on_session=None, on_usage=None, full_access=False, model=None, managed_home=None, mcp_servers=None, take_steer=None, on_steer_failure=None, connection_factory=None, media=None, on_activity=None, on_thought=None, thought_level=None, on_elicitation=None, on_unsupported_elicitation=None, session_instructions=None, roots=None, system_prompt_append=None, session_meta=None, repeat_rules=False, delivery=None, pool_scope=None, on_pool_evict=None, on_segment_end=None):
     """One whole turn, reusing a live per-session `agy acp` process when eligible."""
     media_mod, rules = _sibling('media'), _sibling('session_instructions')
@@ -2226,6 +2259,7 @@ def _chat_turn_impl(*, text, cwd, session_id=None, on_text=None, on_permission=N
 
     def mark_sent():
         sent['prompt_sent'] = True
+        _LAST_TURN_DIAG.prompt_sent = True
         if delivery is not None:
             delivery['prompt_sent'] = True
 
@@ -2251,8 +2285,10 @@ def _chat_turn_impl(*, text, cwd, session_id=None, on_text=None, on_permission=N
             last_segment = tail_segment if tail_segment.strip() else (
                 events._completed_segments[-1] if events._completed_segments else full_reply
             )
+            incomplete = bool(stop and stop not in ('end_turn', 'cancelled'))
             result = {'session_id': sid, 'text': full_reply, 'last_segment': last_segment,
                       'segmented': segmented, 'stop_reason': stop,
+                      'incomplete': incomplete,
                       'model': current, 'instructions': prepared.get('install', rules.EMPTY_MODE),
                       'prompt_sent': sent['prompt_sent'], 'media_notices': notices,
                       'pooled': pooled}
@@ -2395,7 +2431,7 @@ def _chat_turn_impl(*, text, cwd, session_id=None, on_text=None, on_permission=N
         )
     if prewarm_client is not None:
         client = prewarm_client
-        _LAST_TURN_DIAG.pool_hit = True
+        _LAST_TURN_DIAG.prewarm_hit = True
         _PREWARM.warm_async(
             delay_s=3.0,
             full_access=full_access is True,
@@ -2483,6 +2519,8 @@ def chat_turn(**kwargs):
     _LAST_TURN_DIAG.events = None
     _LAST_TURN_DIAG.model = None
     _LAST_TURN_DIAG.pool_hit = False
+    _LAST_TURN_DIAG.prewarm_hit = False
+    _LAST_TURN_DIAG.prompt_sent = False
     sid = kwargs.get('session_id')
     try:
         was_pooled = bool(sid and sid in pooled_session_ids())
@@ -2499,8 +2537,13 @@ def chat_turn(**kwargs):
     except PromptOutcomeUnknown:
         outcome = 'unknown'
         raise
-    except InterruptedError:
-        outcome = 'stop_unacked'
+    except InterruptedError as exc:
+        sent_now = bool(getattr(_LAST_TURN_DIAG, 'prompt_sent', False))
+        msg_text = str(exc or '')
+        if not sent_now or 'before send' in msg_text or 'before creating a session' in msg_text:
+            outcome = 'cancelled_before_send'
+        else:
+            outcome = 'stop_unacked'
         raise
     except BaseException as exc:
         outcome = type(exc).__name__
@@ -2510,11 +2553,16 @@ def chat_turn(**kwargs):
             ev = getattr(_LAST_TURN_DIAG, 'events', None)
             diag_model = getattr(_LAST_TURN_DIAG, 'model', None)
             pool_hit = bool(getattr(_LAST_TURN_DIAG, 'pool_hit', False))
+            prewarm_hit = bool(getattr(_LAST_TURN_DIAG, 'prewarm_hit', False))
             _LAST_TURN_DIAG.events = None
             _LAST_TURN_DIAG.model = None
             _LAST_TURN_DIAG.pool_hit = False
+            _LAST_TURN_DIAG.prewarm_hit = False
+            _LAST_TURN_DIAG.prompt_sent = False
             if pool_hit:
                 pool = 'hit'
+            elif prewarm_hit:
+                pool = 'prewarm'
             elif was_pooled is None:
                 pool = '?'
             elif was_pooled:
@@ -2566,13 +2614,29 @@ def compact_session(*, cwd, session_id, full_access=False, on_usage=None, cancel
             # On an empty session real agy may treat /compact as a model question.
             return dict(result, status='skipped', text='The agy context is empty; nothing was sent.')
         before = _checkpoint_watermark(session_id, managed_home)
-        stop = events.prompt('/compact', cancelled, compact_idle, max_timeout=compact_max)
+        sent_compact = {'sent': False}
+        try:
+            stop = events.prompt(
+                '/compact',
+                cancelled,
+                compact_idle,
+                max_timeout=compact_max,
+                mark_sent=lambda: sent_compact.__setitem__('sent', True),
+            )
+        except InterruptedError as exc:
+            if sent_compact['sent'] and not getattr(exc, 'cancel_acked', False) and 'before send' not in str(exc):
+                return dict(
+                    result,
+                    status='unconfirmed',
+                    text='Stop was not confirmed after /compact was sent; compaction may still be running.',
+                )
+            return dict(result, status='cancelled')
+        if events.compaction == 'completed':
+            return dict(result, status='compacted', evidence='acp_compaction_update')
         if stop == 'cancelled' or events.compaction == 'cancelled':
             return dict(result, status='cancelled')
         if stop != 'end_turn' or events.compaction == 'failed':
             return dict(result, text='agy did not confirm a completed compaction.')
-        if events.compaction == 'completed':
-            return dict(result, status='compacted', evidence='acp_compaction_update')
         if before is not None:
             # CLI writes its official transcript asynchronously around end_turn.
             deadline = time.monotonic() + 1.2

@@ -45,11 +45,14 @@ _TEMP_FLAGS = os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | getattr(os,
 _SENSITIVE = frozenset({
     '.ssh', '.hermes', '.netrc', '.git-credentials', '.npmrc', '.pypirc', '.aws',
     '.gnupg', '.docker', '.kube', '.htpasswd', '.config', '.pgpass', '.vault-token', '.terraformrc',
+    '.s3cfg', '.boto', '.bash_history', '.zsh_history', '.sh_history', '.python_history',
     'id_rsa', 'id_ed25519', 'id_ecdsa', 'id_dsa',
     'credentials', 'oauth_creds.json',
-    'credentials.json', 'secrets.json', 'secrets.yaml', 'secrets.yml', 'auth.json',
+    'credentials.json', 'application_default_credentials.json', 'service-account.json', 'service_account.json',
+    'secrets.json', 'secrets.yaml', 'secrets.yml', 'auth.json',
 })
-_SENSITIVE_SUFFIXES = ('.pem', '.key', '.p12', '.pfx', '.tfstate', '.tfstate.backup')
+_SENSITIVE_SUFFIXES = ('.pem', '.key', '.p12', '.pfx', '.tfstate', '.tfstate.backup', '.keystore', '.jks', '.kdbx')
+_KEY_PREFIXES = ('id_rsa', 'id_ed25519', 'id_ecdsa', 'id_dsa')
 
 _HEX = frozenset('0123456789abcdef')
 
@@ -68,8 +71,12 @@ def _fail(code, **extra):
 
 def _sensitive(name):
     folded = name.casefold()
-    return (folded in _SENSITIVE or folded.startswith('.env')
-            or folded.endswith(_SENSITIVE_SUFFIXES))
+    return (
+        folded in _SENSITIVE
+        or folded.startswith('.env')
+        or folded.endswith(_SENSITIVE_SUFFIXES)
+        or (folded.startswith(_KEY_PREFIXES) and not folded.endswith('.pub'))
+    )
 
 
 def _segments(path, *, empty_ok: bool) -> tuple[str, ...]:

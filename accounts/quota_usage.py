@@ -154,6 +154,20 @@ def _groups_to_snapshot(groups: list[dict[str, Any]], *, identity: str):
     )
 
 
+def _system_auth_fingerprint() -> str:
+    """Stat fingerprint of system CLI auth files so external sign-in changes invalidate the cache."""
+    base = Path.home() / ".gemini"
+    parts = []
+    for name in ("google_accounts.json", "oauth_creds.json"):
+        p = base / name
+        try:
+            st = p.stat()
+            parts.append(f"{st.st_mtime_ns}:{st.st_size}")
+        except OSError:
+            parts.append("")
+    return "|".join(parts)
+
+
 def fetch_account_usage():
     """Return a cached or freshly probed ``AccountUsageSnapshot`` for the active default route."""
     from . import account_runtime, account_store, catalog
@@ -172,7 +186,8 @@ def fetch_account_usage():
     except Exception:
         return None
     account_id = account or active_id or "system"
-    key = (profile, binary, account_id, str(home) if home is not None else "system", str(revision))
+    route_tag = str(home) if home is not None else f"system:{_system_auth_fingerprint()}"
+    key = (profile, binary, account_id, route_tag, str(revision))
     inflight_key = (profile, account_id)
 
     while True:

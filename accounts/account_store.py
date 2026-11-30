@@ -32,6 +32,8 @@ Interface (frozen; the dashboard routes and the login driver read it, not the sc
 
 from __future__ import annotations
 
+import contextlib
+import fcntl
 import os
 from pathlib import Path
 import re
@@ -39,6 +41,7 @@ import secrets
 import shutil
 import sqlite3
 import stat
+import sys
 import threading
 import time
 
@@ -146,6 +149,7 @@ class AccountStore:
         self.db_path = self.root / DB_NAME
         self.homes_dir = self.root / HOMES_DIR
         self._lock = threading.RLock()
+        self._adopt_lock = threading.RLock()
 
     # --- paths -----------------------------------------------------------------
 
@@ -174,16 +178,21 @@ class AccountStore:
             path.relative_to(self.root)
         except ValueError:  # pragma: no cover - kept as a guard
             raise InvalidAccountId(f"account home escapes the managed root: {path}") from None
-        if not allow_unregistered and account_id not in {a["id"] for a in self.accounts()}:
-            raise UnknownAccount(f"account {account_id} is not registered")
-        _ensure_private_dir(self.root)
-        _ensure_private_dir(self.homes_dir)
-        _ensure_private_dir(path)
+        with self._lock:
+            if not allow_unregistered and account_id not in {a["id"] for a in self.accounts()}:
+                raise UnknownAccount(f"account {account_id} is not registered")
+            _ensure_private_dir(self.root)
+            _ensure_private_dir(self.homes_dir)
+            _ensure_private_dir(path)
         return path
 
     def new_home(self, account_id: str) -> Path:
-        """Stage a generated id's private home (never touches credentials)."""
-        return self.account_home(account_id, allow_unregistered=True)
+        """Stage a generated id's private home (never touches credentials); refuses registered ids."""
+        account_id = self._check_id(account_id)
+        with self._lock:
+            if account_id in {a["id"] for a in self.accounts()}:
+                raise StoreError(f"cannot stage new home for registered account {account_id}")
+            return self.account_home(account_id, allow_unregistered=True)
 
     def new_account_id(self) -> str:
         return new_account_id()
@@ -359,22 +368,59 @@ class AccountStore:
     # --- writes ----------------------------------------------------------------
 
     def _evict_account_pool(self, account_id: str | None) -> None:
+        old_home = None if account_id is None else str((self.homes_dir / account_id).resolve())
+        seen_ids: set[int] = set()
+        candidates: list = []
         try:
             from ..core import acp_client
-            pool = getattr(acp_client, "_POOL", None)
-            if pool is not None and hasattr(pool, "_lock") and hasattr(pool, "_idle"):
-                old_home = None if account_id is None else str((self.homes_dir / account_id).resolve())
-                with pool._lock:
-                    sids = [
-                        sid for sid, entry in pool._idle.items()
-                        if (str(Path(entry.managed_home).resolve()) if entry.managed_home is not None else None) == old_home
-                    ]
-                for sid in sids:
-                    acp_client.evict_pooled_session(sid, close_bridges=True)
-            else:
-                acp_client.evict_all_pooled_sessions()
+            seen_ids.add(id(acp_client))
+            candidates.append(acp_client)
         except Exception:
             pass
+        for name, mod in list(sys.modules.items()):
+            if mod is None or not name.endswith(".core.acp_client"):
+                continue
+            if "agy_acp_spike" not in name and "_hermes_agy_acp_spike_runtime" not in name:
+                continue
+            if id(mod) not in seen_ids:
+                seen_ids.add(id(mod))
+                candidates.append(mod)
+        for acp_client in candidates:
+            try:
+                pool = getattr(acp_client, "_POOL", None)
+                if pool is not None and hasattr(pool, "_lock") and hasattr(pool, "_idle"):
+                    with pool._lock:
+                        sids = [
+                            sid for sid, entry in pool._idle.items()
+                            if (str(Path(entry.managed_home).resolve()) if entry.managed_home is not None else None) == old_home
+                        ]
+                    for sid in sids:
+                        acp_client.evict_pooled_session(sid, close_bridges=True)
+                else:
+                    acp_client.evict_all_pooled_sessions()
+            except Exception:
+                pass
+
+    @contextlib.contextmanager
+    def _cross_process_lock(self):
+        """Serialize home swaps with ``session_handoff`` across processes without holding SQLite locks."""
+        _ensure_private_dir(self.root)
+        lock_base = self.profile if self.profile.is_dir() and not self.profile.is_symlink() else self.root
+        lock_path = lock_base / ".agy-handoff.lock"
+        if lock_path.is_symlink():
+            raise InsecureState(f"{lock_path} is a symlink")
+        o_nofollow = getattr(os, "O_NOFOLLOW", 0)
+        fd = os.open(lock_path, os.O_CREAT | os.O_RDWR | o_nofollow | os.O_CLOEXEC, 0o600)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX)
+            try:
+                yield
+            finally:
+                with contextlib.suppress(OSError):
+                    fcntl.flock(fd, fcntl.LOCK_UN)
+        finally:
+            with contextlib.suppress(OSError):
+                os.close(fd)
 
     @staticmethod
     def _invalidate_caches() -> None:
@@ -423,7 +469,7 @@ class AccountStore:
             return
         if not getattr(shutil.rmtree, "avoids_symlink_attacks", False):
             raise StoreError("safe directory removal is unsupported on this platform")
-        with self._lock:
+        with self._adopt_lock:
             try:
                 self.homes_dir.lstat()
             except FileNotFoundError:
@@ -452,15 +498,21 @@ class AccountStore:
             if backup.exists():
                 shutil.rmtree(backup)
 
-            had_old = old_home.exists()
-            if had_old:
-                os.replace(old_home, backup)
-            try:
-                os.replace(new_home, old_home)
-            except BaseException:
-                if had_old and backup.exists() and not old_home.exists():
-                    os.replace(backup, old_home)
-                raise
+            with self._lock:
+                had_old = old_home.exists()
+                if had_old:
+                    os.replace(old_home, backup)
+                try:
+                    os.replace(new_home, old_home)
+                except BaseException:
+                    if had_old and backup.exists():
+                        if old_home.exists() and not old_home.is_symlink():
+                            gemini_dir = old_home / ".gemini"
+                            if not gemini_dir.exists() and not gemini_dir.is_symlink():
+                                shutil.rmtree(old_home, ignore_errors=True)
+                        if not old_home.exists():
+                            os.replace(backup, old_home)
+                    raise
             if had_old and backup.exists():
                 shutil.rmtree(backup, ignore_errors=True)
             self._invalidate_caches()
@@ -477,53 +529,71 @@ class AccountStore:
         if not isinstance(label, str) or not label.strip():
             raise ValueError("label must be a non-empty string")
         ident = identity.strip().lower() if isinstance(identity, str) and identity.strip() else None
-        now = int(time.time())
-        conn = self._connect()
-        assert conn is not None
-        try:
-            conn.execute("BEGIN IMMEDIATE")
-            if ident is not None:
-                row = conn.execute("SELECT id FROM accounts WHERE identity = ?", (ident,)).fetchone()
+        with self._cross_process_lock(), self._adopt_lock:
+            conn = self._connect()
+            assert conn is not None
+            try:
+                # 1. Check duplicate identity BEFORE opening a SQLite write transaction so slow
+                #    copytree/swap work in _adopt_verified_home never blocks state.db for >5s.
+                if ident is not None:
+                    row = conn.execute("SELECT id FROM accounts WHERE identity = ?", (ident,)).fetchone()
+                    if row is not None:
+                        existing_id = row["id"]
+                        if existing_id != account_id:
+                            self._adopt_verified_home(account_id, existing_id)
+
+                now = int(time.time())
+                for _retry in range(2):
+                    conn.execute("BEGIN IMMEDIATE")
+                    if ident is not None:
+                        row = conn.execute("SELECT id FROM accounts WHERE identity = ?", (ident,)).fetchone()
+                        if row is not None:
+                            existing_id = row["id"]
+                            if existing_id != account_id and (self.homes_dir / account_id).exists():
+                                conn.execute("ROLLBACK")
+                                self._adopt_verified_home(account_id, existing_id)
+                                continue
+                            conn.execute(
+                                "UPDATE accounts SET label = ?, updated_at = ? WHERE id = ?",
+                                (label.strip(), now, existing_id),
+                            )
+                            conn.execute("COMMIT")
+                            return existing_id
+                    existing = conn.execute("SELECT id, identity FROM accounts WHERE id = ?", (account_id,)).fetchone()
+                    if existing is not None:
+                        cur_ident = existing["identity"].strip().lower() if isinstance(existing["identity"], str) and existing["identity"].strip() else None
+                        if cur_ident is not None and ident is not None and cur_ident != ident:
+                            conn.execute("ROLLBACK")
+                            raise StoreError(f"cannot overwrite identity of registered account {account_id}")
+                        conn.execute(
+                            "UPDATE accounts SET label = ?, identity = COALESCE(?, identity), updated_at = ? WHERE id = ?",
+                            (label.strip(), ident, now, account_id),
+                        )
+                    else:
+                        conn.execute(
+                            "INSERT INTO accounts(id, label, identity, created_at, updated_at) VALUES (?, ?, ?, ?, ?)",
+                            (account_id, label.strip(), ident, now, now),
+                        )
+                    conn.execute("COMMIT")
+                    return account_id
+                raise StoreError(f"failed to register account {account_id}")
+            except sqlite3.IntegrityError:
+                if conn.in_transaction:
+                    conn.execute("ROLLBACK")
+                # A concurrent driver won the identity race: adopt its row.
+                row = conn.execute("SELECT id FROM accounts WHERE identity = ?", (ident,)).fetchone() if ident else None
                 if row is not None:
                     existing_id = row["id"]
                     if existing_id != account_id:
                         self._adopt_verified_home(account_id, existing_id)
-                    conn.execute(
-                        "UPDATE accounts SET label = ?, updated_at = ? WHERE id = ?",
-                        (label.strip(), now, existing_id),
-                    )
-                    conn.execute("COMMIT")
                     return existing_id
-            existing = conn.execute("SELECT id FROM accounts WHERE id = ?", (account_id,)).fetchone()
-            if existing is not None:
-                conn.execute(
-                    "UPDATE accounts SET label = ?, identity = COALESCE(?, identity), updated_at = ? WHERE id = ?",
-                    (label.strip(), ident, now, account_id),
-                )
-            else:
-                conn.execute(
-                    "INSERT INTO accounts(id, label, identity, created_at, updated_at) VALUES (?, ?, ?, ?, ?)",
-                    (account_id, label.strip(), ident, now, now),
-                )
-            conn.execute("COMMIT")
-            return account_id
-        except sqlite3.IntegrityError:
-            if conn.in_transaction:
-                conn.execute("ROLLBACK")
-            # A concurrent driver won the identity race: adopt its row.
-            row = conn.execute("SELECT id FROM accounts WHERE identity = ?", (ident,)).fetchone() if ident else None
-            if row is not None:
-                existing_id = row["id"]
-                if existing_id != account_id:
-                    self._adopt_verified_home(account_id, existing_id)
-                return existing_id
-            raise
-        except BaseException:
-            if conn.in_transaction:
-                conn.execute("ROLLBACK")
-            raise
-        finally:
-            conn.close()
+                raise
+            except BaseException:
+                if conn.in_transaction:
+                    conn.execute("ROLLBACK")
+                raise
+            finally:
+                conn.close()
 
     def select(self, account_id: str | None, expected_revision: int) -> int:
         """CAS the active route; returns the new revision.

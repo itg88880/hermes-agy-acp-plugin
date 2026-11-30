@@ -284,7 +284,11 @@ def _rules_sidecar_path(stable_hash: str) -> Path | None:
 def _write_rules_sidecar(stable_hash: str, payload: str) -> None:
     if not payload:
         return
-    target = _rules_sidecar_path(stable_hash)
+    sh = str(stable_hash or "").strip()
+    if hashlib.sha256(payload.encode()).hexdigest()[:16] != sh:
+        logger.warning("agy context: refusing sidecar write with mismatched stable_hash %s", sh)
+        return
+    target = _rules_sidecar_path(sh)
     if target is None:
         return
     try:
@@ -540,6 +544,25 @@ def _find_anchor(rows: tuple[dict[str, Any], ...], watermark: dict[str, Any]) ->
     return None
 
 
+def _skip_history_row(row: dict[str, Any]) -> bool:
+    return _is_runtime_switch_row(row) or bool(row.get("_turn_failed"))
+
+
+def _clip_bounded(text: str, limit: int, *, keep_tail: bool = False) -> str:
+    """Clip *text* to at most *limit* chars, adding a marker while strictly honoring *limit*."""
+    if len(text) <= limit or limit <= 0:
+        return text[: max(0, limit)]
+    marker = "\n… (truncated)\n" if keep_tail else "\n… (truncated)"
+    if limit <= len(marker) + 2:
+        return text[:limit]
+    avail = limit - len(marker)
+    if keep_tail:
+        front = avail // 2
+        back = avail - front
+        return (text[:front] + marker + text[-back:]) if back > 0 else (text[:front] + marker)
+    return text[:avail].rstrip() + marker
+
+
 def _window(rows: tuple[dict[str, Any], ...], watermark: dict[str, Any]) -> tuple[list[dict], bool, bool]:
     """``(rows to deliver, truncated, anchor_lost)`` for this turn.
 
@@ -549,14 +572,16 @@ def _window(rows: tuple[dict[str, Any], ...], watermark: dict[str, Any]) -> tupl
     """
     pos = _find_anchor(rows, watermark)
     if pos == -1:
-        tail, truncated = _trim(rows)
-        return [r for r in tail if not _is_runtime_switch_row(r)], truncated, False
+        eligible = tuple(r for r in rows if not _skip_history_row(r))
+        tail, truncated = _trim(eligible)
+        return tail, truncated, False
     if pos is None:
-        tail, truncated = _trim(rows)
-        kept = [r for r in tail if not _is_runtime_switch_row(r)]
-        return kept, truncated, bool(kept)
-    tail, truncated = _trim(rows[pos + 1:])
-    return [r for r in tail if not _is_runtime_switch_row(r)], truncated, False
+        eligible = tuple(r for r in rows if not _skip_history_row(r))
+        tail, truncated = _trim(eligible)
+        return tail, truncated, bool(tail)
+    eligible = tuple(r for r in rows[pos + 1:] if not _skip_history_row(r))
+    tail, truncated = _trim(eligible)
+    return tail, truncated, False
 
 
 def _trim(rows: tuple[dict[str, Any], ...]) -> tuple[list[dict], bool]:
@@ -569,20 +594,24 @@ def _trim(rows: tuple[dict[str, Any], ...]) -> tuple[list[dict], bool]:
     tail_rows = rows
     if has_head_summary:
         head_body = str(rows[0].get("content") or "")
-        if len(head_body) > MAX_ROW_CHARS:
-            head_body = head_body[:MAX_ROW_CHARS]
+        tail_rows = rows[1:]
+        tail_cap = max(0, MAX_ROWS - 1)
+        tail_window = tail_rows[-tail_cap:] if tail_cap else ()
+        tail_demand = sum(min(len(str(r.get("content") or "")), MAX_ROW_CHARS) for r in tail_window)
+        head_limit = max(MAX_ROW_CHARS, MAX_CHARS - min(tail_demand, MAX_CHARS // 2))
+        if len(head_body) > head_limit:
+            head_body = _clip_bounded(head_body, head_limit, keep_tail=True)
             truncated = True
         if len(head_body) <= MAX_CHARS and MAX_ROWS >= 1:
             head_row = dict(rows[0], content=head_body)
             head_cost = len(head_body)
-            tail_rows = rows[1:]
     kept: list[dict] = []
     used = head_cost
     row_cap = MAX_ROWS - (1 if head_row is not None else 0)
     for row in reversed(tail_rows):
         body = str(row.get("content") or "")
         if len(body) > MAX_ROW_CHARS:
-            body = body[:MAX_ROW_CHARS]
+            body = _clip_bounded(body, MAX_ROW_CHARS, keep_tail=False)
             truncated = True
         if len(kept) >= row_cap or used + len(body) > MAX_CHARS:
             truncated = True
@@ -732,23 +761,36 @@ def prepare(
     # MEMORY.md / GEMINI.md / skills never mutate `systemPrompt.append` or bust the 150k+ KV cache,
     # while every resume/pool comparison still carries the exact frozen `append` text.
     if not fresh and bool(wm.get("stable_delivered")):
-        plan.stable_delivered_before = True
         frozen_hash = str(wm.get("stable_hash") or "").strip()
         if frozen_hash:
-            plan.stable_hash = frozen_hash
             frozen_text = _read_rules_sidecar(frozen_hash)
             if frozen_text is not None:
+                plan.stable_delivered_before = True
+                plan.stable_hash = frozen_hash
                 plan.append = frozen_text
             elif append_payload:
-                _write_rules_sidecar(frozen_hash, append_payload)
-                plan.append = append_payload
+                if plan.stable_hash == frozen_hash:
+                    plan.stable_delivered_before = True
+                    _write_rules_sidecar(frozen_hash, append_payload)
+                    plan.append = append_payload
+                else:
+                    # Frozen sidecar is missing and current rules differ: never overwrite the old hash!
+                    plan.stable_delivered_before = False
+                    plan.repeat_text = True
+                    if plan.stable_hash:
+                        _write_rules_sidecar(plan.stable_hash, append_payload)
+                    plan.append = append_payload
+                    notes.append("the cached frozen operator rules snapshot was unavailable, so the current rules are re-delivered")
             else:
+                plan.stable_delivered_before = False
                 plan.append = None
         elif append_payload:
+            plan.stable_delivered_before = True
             if plan.stable_hash:
                 _write_rules_sidecar(plan.stable_hash, append_payload)
             plan.append = append_payload
         else:
+            plan.stable_delivered_before = False
             plan.append = None
     elif append_payload:
         if plan.stable_hash:
