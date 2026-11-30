@@ -112,26 +112,36 @@ flowchart LR
 
 ---
 
-## 安装与部署
+## 安装与升级
 
-### 1. 放置插件目录
-将本仓库克隆到 Hermes 插件目录（保持目录名 `agy-acp-spike` 以匹配 `plugin.yaml` 与桌面端插件 ID）：
+### 方式一：使用 Hermes 原生 CLI 一键安装（推荐）
 
-```bash
-git clone https://github.com/itg88880/hermes-agy-acp-plugin.git ~/.hermes/plugins/agy-acp-spike
-```
-
-### 2. 同步桌面端插件包（使用 Hermes Desktop 时）
-Hermes Desktop 从 `~/.hermes/desktop-plugins/agy-acp-spike/` 加载前端脚本：
+本插件符合 Hermes **Unified Agent+Desktop Package** 结构，通过官方 CLI 安装会自动完成仓库克隆、安全扫描以及 `desktop/plugin.js` 到桌面端目录的同步，无需手动复制文件：
 
 ```bash
-mkdir -p ~/.hermes/desktop-plugins/agy-acp-spike
-cp ~/.hermes/plugins/agy-acp-spike/desktop/plugin.js ~/.hermes/desktop-plugins/agy-acp-spike/plugin.js
+# 安装最新 main 分支
+hermes plugins install itg88880/hermes-agy-acp-plugin
+
+# 或锁定指定稳定版本（推荐生产使用）
+hermes plugins install itg88880/hermes-agy-acp-plugin --ref v0.3.0
 ```
 
-> 如需在 `~/.hermes/plugins/agy-acp-spike/desktop/plugin.js` 更新后生效，同步复制覆盖上述文件并完全重启 `Hermes.app`。
+### 升级与检查更新
 
-### 3. 在 `~/.hermes/config.yaml` 中启用插件
+```bash
+# 只读检查是否有新版本
+hermes plugins check-updates
+
+# 一键升级本插件（若此前是手动 git clone 安装，先执行一次 hermes plugins adopt agy-acp-spike 纳管）
+hermes plugins update agy-acp-spike
+```
+
+> 也可在 Hermes Desktop 的「插件」页面直接查看更新红点并一键更新。因为本插件包含运行时模块挂接与前端脚本，**每次安装或升级完成后请重启后端服务并重开 `Hermes.app`**，避免新旧版本混跑。
+
+### 启用配置与重启生效
+
+在 `~/.hermes/config.yaml` 中确认启用（使用 `hermes plugins install` 安装时会自动启用，可选参数按需添加）：
+
 ```yaml
 plugins:
   entries:
@@ -144,12 +154,33 @@ plugins:
       thought_translate_bilingual: false
 ```
 
-### 4. 重启 Hermes 服务生效
+重启 Hermes 服务与桌面端：
+
 ```bash
 # macOS (launchd)
 launchctl kickstart -k gui/$(id -u)/ai.hermes.gateway
+# 如同时运行了独立 Dashboard 服务也一并重启
+launchctl kickstart -k gui/$(id -u)/com.xuejian.hermes-conduit-dashboard 2>/dev/null || true
 ```
-随后重启 `Hermes.app`，在模型选择器中即可看到 **Antigravity** 分组，并在底栏右侧看到 `AGY` 额度与缓存热窗胶囊。
+
+随后退出并重新打开 `Hermes.app`，在模型选择器中即可看到 **Antigravity** 分组，并在底栏右侧看到 `AGY` 额度与缓存热窗胶囊。
+
+<details>
+<summary>方式二：手动克隆安装（开发/离线场景备选）</summary>
+
+```bash
+# 1. 克隆到 Hermes 插件目录（目录名保持 agy-acp-spike）
+git clone https://github.com/itg88880/hermes-agy-acp-plugin.git ~/.hermes/plugins/agy-acp-spike
+
+# 2. 同步桌面端插件文件（使用 Hermes Desktop 时）
+mkdir -p ~/.hermes/desktop-plugins/agy-acp-spike
+cp ~/.hermes/plugins/agy-acp-spike/desktop/plugin.js ~/.hermes/desktop-plugins/agy-acp-spike/plugin.js
+
+# 3. 可选：纳管到 Hermes 原生更新管理
+hermes plugins adopt agy-acp-spike
+```
+
+</details>
 
 ---
 
