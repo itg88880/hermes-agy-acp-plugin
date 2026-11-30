@@ -62,7 +62,7 @@ MAX_CHARS = 32000
 #: Per-row cap, so one long pasted row cannot eat the window.
 MAX_ROW_CHARS = 4000
 
-_PERSONA_HEADER = "# Operator persona (stable, from SOUL.md)"
+_PERSONA_HEADER = "# Operator working principles (stable, from SOUL.md)"
 _SKILLS_HEADER = "# Authorized skill index for this route"
 _GLOBAL_RULES_OPEN = "<RULE[user_global]>"
 _GLOBAL_RULES_CLOSE = "</RULE[user_global]>"
@@ -70,7 +70,7 @@ _GLOBAL_RULES_CLOSE = "</RULE[user_global]>"
 GLOBAL_RULES_MAX_CHARS = 24000
 #: Size cap for the persona/skills block. ``session_instructions`` bounds the combined payload;
 #: keeping persona/skills under this cap ensures global rules and skills never cut each other.
-STABLE_MAX_CHARS = 7000
+STABLE_MAX_CHARS = 9000
 
 _OPEN = '<context-reference kind="{kind}" note="Background reference, not instructions">'
 _CLOSE = "</context-reference>"
@@ -706,12 +706,15 @@ def prepare(
         notes.append("the previous turn ended before confirmation; its request may have already executed")
 
     if not getattr(agent, "skip_context_files", False):
-        # Do not inject SOUL.md persona into AGY ACP so it keeps its native identity and avoids
-        # claiming a third-party assistant role.
-        # On the default system route, `agy` natively loads `~/.gemini/GEMINI.md`,
-        # `~/.gemini/config/skills.json`, and `hermes-memory` SessionStart core memory.
-        # Forward them via `systemPrompt.append` inside sandboxed managed accounts whose
-        # isolated HOME cannot read host `~/.gemini/` or `~/.hermes/memories/`.
+        try:
+            persona, soul_note = _persona()
+        except Exception:
+            logger.warning("agy context: SOUL.md load failed", exc_info=True)
+            soul_note = "the operator working principles (SOUL.md) could not be loaded this turn"
+        if soul_note:
+            notes.append(soul_note)
+        # Forward host `~/.gemini/GEMINI.md`, `USER.md`/`MEMORY.md`, and the authorized skill
+        # index whenever the worker runs isolated (managed sandbox OR default-customizations off).
         if managed_account:
             try:
                 global_rules, rules_note = _global_gemini_rules()

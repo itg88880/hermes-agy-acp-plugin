@@ -78,7 +78,7 @@ flowchart LR
 - **连接池与预热**：LRU + 空闲 TTL（`300s`，4 槽）进程池，配合网关启动预热（`_PrewarmSlot`），省去每轮冷启动 CLI 开销；支持会话中断、进程组级清理与轮次内插话（`hermes.agent/turnBoundSteering`）。
 - **审批等待时间补偿 (`approval_timer.py`)**：人类审批工具调用（`session/request_permission`）的等待耗时（最高 `900s`）从轮次超时预算（空闲 `120s` / 硬上限 `600s`）中自动扣除，思考审批多久都不会误触发超时。
 - **Prompt Prefix 冻结与增量回放 (`host_context.py`, `session_instructions.py`)**：
-  - 优先协商 `_meta.antigravity.systemPrompt.append` 注入全局规则（`GEMINI.md`）、核心记忆（`MEMORY.md`/`USER.md`）与技能索引，自动跳过 `SOUL.md` 保持原生身份干净；
+  - 优先协商 `_meta.antigravity.systemPrompt.append` 注入工作原则（`SOUL.md`）、全局规则（`GEMINI.md`）、核心记忆（`MEMORY.md`/`USER.md`）与技能索引；
   - 首轮送达后冻结第 1 页前缀（`stable_delivered=True`），后续轮次不再反复修改系统提示词破坏 KV 缓存，直到 `/compress` 主动刷新；历史消息按 `agy_acp_context` 水位线仅增量回放新增部分。
 - **流式体验优化 (`adapter.py`, `activity.py`, `media.py`)**：
   - 实时流式前瞻 `_split_stream_safe()` 将 `[label](file://...#Lx-Ly)` 规范为行内代码并保留上层父目录名，避免流式输出中途闪烁成整行附件卡片；

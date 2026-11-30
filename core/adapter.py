@@ -1114,9 +1114,14 @@ def _run_turn_inner(agent: Any, request: Any) -> dict[str, Any]:
     ) if host_tools_on else ""
 
     try:
+        include_defaults = False
+        try:
+            include_defaults = bool(_client().runtime_settings().get("include_default_customizations", False))
+        except Exception:
+            include_defaults = False
         prepare_kw: dict[str, Any] = {
             "watermark": watermark,
-            "managed_account": home is not None,
+            "managed_account": (home is not None) or (not include_defaults),
         }
         if _accepts(host_context.prepare, "extra_append"):
             prepare_kw["extra_append"] = vision_rule
