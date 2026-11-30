@@ -1,5 +1,8 @@
 # Antigravity ACP Provider for Hermes Agent (`agy-acp-spike`)
 
+[![License: MIT](https://img.shields.io/badge/License-MIT-green?style=flat-square)](./LICENSE)
+[![LINUX DO](https://img.shields.io/badge/Community-LINUX%20DO-1e88e5?style=flat-square)](https://linux.do)
+
 > **零宿主补丁（Zero-Host-Patch）** 将 Google Antigravity CLI (`agy acp`) 接入原生上游 [Hermes Agent](https://github.com/NousResearch/hermes-agent) 的完整全轮次（Whole-Turn）模型插件。
 
 通过 Python `MetaPathFinder` 运行时无侵入挂载，无需修改 `hermes-agent` 任何一行源码，即可在 **Hermes Desktop / CLI / Gateway** 中获得原生级 Antigravity 体验：多账号沙箱隔离、实时额度与 5 分钟 KV 缓存热窗状态栏、递归子代理费用/缓存节省统计、ACP/Hermes 双子代理引擎、原生 `/compress` 与回滚同步、实时流式渲染与可选思维链翻译。
@@ -219,6 +222,12 @@ hermes-agy-acp-plugin/
 - **永不越权调用 Google 内部私密接口**：会员等级标识（`Ultra`/`Pro`/`Free`）纯本地标注与持久化，额度查询仅调用官方 `agy -p /usage`，不使用提取出的 OAuth Token 请求非公开内部端点。
 - **Dashboard 路由鉴权**：所有 `/api/plugins/agy-acp-spike/*` 接口均强制校验 Hermes 原生本地 Principal 与 Profile 归属范围，拒绝跨 Profile 访问与非 Google HTTPS 登录链接。
 - **默认零外发翻译**：`thought_translate` 默认为 `false`，仅在用户显式启用时调用翻译服务。
+
+---
+
+## 社区与致谢
+
+- 本项目在 [LINUX DO](https://linux.do) 开源分享，欢迎前往社区交流讨论，或直接在本仓库提交 Issue 与 PR 共建。
 
 ---
 
