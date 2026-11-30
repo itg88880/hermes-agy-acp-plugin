@@ -602,8 +602,8 @@ def _schedule_bg_refresh(profile_dir: str | Path) -> None:
     pkey = str(Path(profile_dir).resolve())
     now = time.monotonic()
     with _lock:
-        last = _refresh_attempt.get(pkey, 0.0)
-        if now - last < _REFRESH_COOLDOWN_S:
+        last = _refresh_attempt.get(pkey)
+        if last is not None and now - last < _REFRESH_COOLDOWN_S:
             return
         _refresh_attempt[pkey] = now
 
