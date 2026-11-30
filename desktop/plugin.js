@@ -575,7 +575,7 @@ function Chip({ctx, connection, profile, sessionId, runtimeId}) {
   // Owned by the CHIP, not the popover: a confirm followed by an immediate
   // dismiss must still settle. Cache writes ride mutationFn, so they land even
   // if the chip unmounts on a connection/profile switch.
-  const sessionBusy = useStore(host.state.busy)
+  const sessionBusy = !!useValue(host.state.busy || NULL_ATOM)
   const applyBoundAccountCache = (vars, nextAccountId, nextLabel) => {
     if (!vars.handoffSessionId) return
     const key = ['agy-acp-spike', 'session-account', vars.connection, vars.profile, vars.handoffSessionId]
@@ -945,8 +945,8 @@ function AccountPopover({ctx, connection, profile, titleId, groups, selected, on
 
   const sameFocus = () => {
     if (!scoped({connection, profile})) return false
-    if (host.state.focusedStoredSessionId.get() !== sessionId) return false
-    const liveFocused = host.state.focusedSessionId.get()
+    if (host.state.focusedStoredSessionId?.get?.() !== sessionId) return false
+    const liveFocused = (host.state.focusedSessionId || host.state.activeSessionId)?.get?.()
     if (liveFocused && runtimeId && liveFocused !== runtimeId) return false
     return true
   }
