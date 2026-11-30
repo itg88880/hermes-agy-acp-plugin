@@ -159,9 +159,8 @@ plugins:
 ```bash
 # macOS (launchd)
 launchctl kickstart -k gui/$(id -u)/ai.hermes.gateway
-# 如同时运行了独立 Dashboard 服务也一并重启
-launchctl kickstart -k gui/$(id -u)/com.xuejian.hermes-conduit-dashboard 2>/dev/null || true
 ```
+> 若本地同时以独立服务运行了 Hermes Dashboard，也请一并重启。
 
 随后退出并重新打开 `Hermes.app`，在模型选择器中即可看到 **Antigravity** 分组，并在底栏右侧看到 `AGY` 额度与缓存热窗胶囊。
 
