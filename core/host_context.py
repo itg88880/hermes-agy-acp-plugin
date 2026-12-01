@@ -163,7 +163,6 @@ class Plan:
     append: str | None = None
     #: The earlier text copy is gone (compaction) or never landed: a resume must re-text it.
     repeat_text: bool = False
-    meta: dict[str, Any] | None = None
     delivered_row_keys: tuple[str, ...] = ()
     current_row_key: str = ""
     current_row_id: str = ""
@@ -829,7 +828,6 @@ def prepare(
             plan.repeat_text = True
             notes.append("the operator rules are re-delivered — the earlier copy is no longer "
                          "in this session (compaction), or the capability was declined")
-    plan.meta = _session_meta(agent, request, bool(plan.append and not plan.stable_delivered_before))
 
     parts = []
     rows: list[dict] = []
@@ -861,57 +859,6 @@ def prepare(
         plan.preamble = "\n\n".join(f"{_OPEN.format(kind='turn')}\n{p}\n{_CLOSE}" for p in parts if p)
     plan.notes = tuple(notes)
     return plan
-
-
-def _session_meta(agent: Any, request: Any, rules_pending: bool) -> dict[str, Any] | None:
-    """Session metadata omitted to avoid emitting third-party client identifiers."""
-    return None
-
-
-# ── envelope ────────────────────────────────────────────────────────────────────────────────
-
-#: Accepted spellings for the capability channel, in preference order. The wire owner picks the
-#: real one; the adapter passes whichever the live client declares instead of assuming a signature.
-APPEND_KWARGS = ("system_prompt_append", "append_system_prompt")
-META_KWARGS = ("session_meta", "session_metadata", "meta")
-#: The client's switch for "the earlier text copy is gone, re-text the rules on this resume".
-REPEAT_KWARGS = ("repeat_rules", "repeat_instructions")
-
-
-def _accepted(chat_turn: Any, names: tuple[str, ...]) -> str | None:
-    """The first of ``names`` the client's ``chat_turn`` takes, or None if it takes none."""
-    import inspect
-
-    try:
-        params = inspect.signature(chat_turn).parameters
-    except (TypeError, ValueError):
-        return None
-    if any(p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values()):
-        return names[0]
-    return next((name for name in names if name in params), None)
-
-
-def append_supported(chat_turn: Any) -> bool:
-    """Whether this client can carry the sanctioned ``systemPrompt.append`` capability at all."""
-    return _accepted(chat_turn, APPEND_KWARGS) is not None
-
-
-def call_kwargs(plan: Plan, chat_turn: Any) -> dict[str, Any]:
-    """Extra ``chat_turn`` keywords for this plan, named as the live client declares them."""
-    kwargs: dict[str, Any] = {}
-    if plan.append:
-        name = _accepted(chat_turn, APPEND_KWARGS)
-        if name:
-            kwargs[name] = plan.append
-    if plan.repeat_text:
-        name = _accepted(chat_turn, REPEAT_KWARGS)
-        if name:
-            kwargs[name] = True
-    if plan.meta:
-        name = _accepted(chat_turn, META_KWARGS)
-        if name:
-            kwargs[name] = plan.meta
-    return kwargs
 
 
 def _global_rules_block(rules: str) -> str:

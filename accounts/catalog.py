@@ -428,11 +428,6 @@ def _picker_families_and_efforts(names: dict[str, str]) -> tuple[dict[str, str],
     return grouped, efforts
 
 
-def _picker_families(names: dict[str, str]) -> dict[str, str]:
-    """Use one family ID only for corroborated siblings of the same official label."""
-    return _picker_families_and_efforts(names)[0]
-
-
 def scoped_listing(
     state: Any, *, force_refresh: bool = False, non_blocking: bool = False,
 ) -> tuple[Optional[list[str]], dict]:

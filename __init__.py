@@ -53,10 +53,6 @@ class AgyAcpProfile(ProviderProfile):
 
     picker_opt_in_package = "agy-acp-spike"
 
-    def requires_delegated_worktree(self) -> bool:
-        from .subagents.child_sessions import _settings
-        return _settings().get('delegated_children') == 'workspace'
-
     def fetch_models(self, **_kwargs) -> list[str] | None:
         """The CLI's own catalog, read locally: no ``/models`` endpoint, no HTTP probe.
 

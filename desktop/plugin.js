@@ -16,8 +16,8 @@ const attempts = new Map()
 // session.info projection; never infer a provider from the model's name.
 const $sessionModelInfo = atom(null)
 
-const DONE = new Set(['verified', 'completed', 'succeeded', 'success', 'ok', 'done', 'authorized', 'connected'])
-const FAILED = new Set(['failed', 'error', 'denied', 'expired', 'cancelled', 'canceled', 'timeout'])
+const DONE = new Set(['verified'])
+const FAILED = new Set(['failed', 'error', 'expired', 'cancelled'])
 const LOGIN_DETAIL = {
   duplicate_identity_existing_kept: '已保留原账号的登录状态',
   staging_cleanup_failed: '已保留原账号，但本次登录的暂存目录未能清理',
@@ -34,17 +34,8 @@ const LOGIN_DETAIL = {
 }
 const loginDetailText = detail => (detail ? LOGIN_DETAIL[detail] || String(detail) : '')
 const loginAttemptId = res => {
-  const raw = res?.id ?? res?.attempt_id
+  const raw = res?.id
   return typeof raw === 'string' && raw ? raw : null
-}
-// The backend prints the URL of a HOSTED callback; the gated code is typed into
-// the operator's terminal. Only an https Google host may ever be opened.
-const GOOGLE_HOSTS = new Set(['google.com', 'accounts.google.com', 'myaccount.google.com', 'oauth2.googleapis.com'])
-const isGoogleUrl = raw => {
-  try {
-    const url = new URL(String(raw))
-    return url.protocol === 'https:' && (GOOGLE_HOSTS.has(url.hostname) || url.hostname.endsWith('.google.com'))
-  } catch { return false }
 }
 const windowLabel = w => ({ '5h': '5h', daily: '日', '24h': '24h', weekly: '周' })[w] || w
 const groupLabel = name => name === 'Gemini Models' ? 'Gemini' : name === 'Claude and GPT models' ? 'Claude/GPT' : name
@@ -55,7 +46,7 @@ const percent = w => {
   const rounded = Math.round(100 * w.remaining)
   return rounded < 1 ? '<1%' : `${rounded}%`
 }
-const windowsOf = g => (Array.isArray(g?.windows) ? g.windows : Array.isArray(g?.quotas) ? g.quotas : [])
+const windowsOf = g => (Array.isArray(g?.windows) ? g.windows : [])
 const sortWindows = g => [...windowsOf(g)].sort((a, b) => Number(a.window === 'weekly') - Number(b.window === 'weekly'))
 const scopeKey = (connection, profile) => `${connection}\u0000${profile}`
 const errorText = e => String(e?.message || e || '请求失败').replace(/^Error:\s*/, '')
@@ -467,43 +458,7 @@ const IDLE_GATEWAY_ATOM = atom('idle')
 const runtimeModelKey = (connection, profile, runtimeId, sessionId, draftModel) =>
   ['agy-acp-spike', 'runtime-model', connection, profile, runtimeId, sessionId, runtimeId ? null : draftModel]
 
-function readCachedModelOptions(queryClient, profile, runtimeId, connection, sessionId = null) {
-  if (!runtimeId && sessionId) return null
-  const profileKey = String(profile || '').trim() || 'default'
-  const connKey = String(connection || '').trim()
-  const scope = runtimeId || 'global'
-  const keys = []
-  if (connKey) keys.push(['model-options', profileKey, scope, 'owner', connKey])
-  keys.push(['model-options', profileKey, scope])
-  if (!runtimeId && profileKey === 'default' && (!connKey || connKey === 'local')) {
-    keys.push(['model-options', 'global'])
-  }
-  for (const key of keys) {
-    const data = queryClient.getQueryData(key)
-    if (data && typeof data === 'object' && (data.provider || Array.isArray(data.providers))) {
-      const updatedAt = Number(queryClient.getQueryState?.(key)?.dataUpdatedAt) || 0
-      return {data, updatedAt}
-    }
-  }
-  return null
-}
-
-function inferProviderFromCatalog(catalog, model) {
-  const slug = String(model || '').trim()
-  if (!slug || !Array.isArray(catalog?.providers)) return null
-  const matches = []
-  for (const p of catalog.providers) {
-    if (!p || !Array.isArray(p.models)) continue
-    if (p.models.includes(slug)) {
-      const id = String(p.slug || p.name || '').trim()
-      if (id) matches.push(id)
-    }
-  }
-  return matches.length === 1 ? matches[0] : null
-}
-
 function useAgyScope() {
-  const queryClient = useQueryClient()
   const owner = useValue(host.state?.focusedSessionOwner || NULL_ATOM)
   const connection = useValue(host.state?.connectionId || NULL_ATOM)
   const profile = useValue(host.state?.profile || DEFAULT_PROFILE_ATOM)
@@ -513,49 +468,24 @@ function useAgyScope() {
   const hostModel = useValue(host.state?.model || EMPTY_STR_ATOM)
   const directProvider = useValue(host.state?.focusedProvider || NULL_ATOM)
   const lastInfo = useValue($sessionModelInfo)
-  const [, bumpCacheRev] = React.useState(0)
-
-  // Mirror host Desktop's `model-options` TanStack Query cache so picking an ACP
-  // model in a fresh new-chat draft (which updates the cache without mutating
-  // config.yaml) lights up the AGY status chip immediately before sending.
-  React.useEffect(() => {
-    const cache = queryClient.getQueryCache?.()
-    if (!cache || typeof cache.subscribe !== 'function') return
-    return cache.subscribe(event => {
-      const key = event?.query?.queryKey
-      if (Array.isArray(key) && key[0] === 'model-options') {
-        bumpCacheRev(v => (v + 1) & 0x7fffffff)
-      }
-    })
-  }, [queryClient])
 
   const owned = gateway === 'open' && !!connection && owner?.connectionId === connection && owner.profile === profile
   const info = !!runtimeId && lastInfo?.runtimeId === runtimeId && lastInfo?.connectionId === connection && lastInfo?.profile === profile
     ? lastInfo : null
-  const cachedEntry = readCachedModelOptions(queryClient, profile, runtimeId, connection, sessionId)
-  const cachedOptions = cachedEntry?.data || null
-  const cachedUpdatedAt = Number(cachedEntry?.updatedAt) || 0
-  const cachedProvider = typeof cachedOptions?.provider === 'string' && cachedOptions.provider ? cachedOptions.provider : null
   const options = useQuery({
     queryKey: runtimeModelKey(connection, profile, runtimeId, sessionId, hostModel),
     queryFn: async () => {
       const result = await host.request('model.options', {
         explicit_only: true, ...(runtimeId ? {session_id: runtimeId} : {}), profile
       })
-      return {
-        provider: result?.provider ?? null,
-        providers: Array.isArray(result?.providers) ? result.providers : []
-      }
+      return {provider: result?.provider ?? null}
     },
-    enabled: owned && !directProvider && !cachedProvider && !info?.provider && (!!runtimeId || !sessionId) && typeof host.request === 'function',
+    enabled: owned && !directProvider && !info?.provider && (!!runtimeId || !sessionId) && typeof host.request === 'function',
     staleTime: 60_000, retry: false, refetchOnWindowFocus: false
   })
-  const inferred = !runtimeId && !sessionId ? inferProviderFromCatalog(cachedOptions || options.data, hostModel) : null
-  const preferInfo = !!info?.provider && (!cachedProvider || (cachedUpdatedAt > 0 && (info.updatedAt || 0) > cachedUpdatedAt))
-  const sessionProvider = preferInfo ? info.provider : (cachedProvider || info?.provider)
   const provider = runtimeId
-    ? (directProvider || sessionProvider || options.data?.provider)
-    : (directProvider || cachedProvider || inferred || options.data?.provider)
+    ? (directProvider || info?.provider || options.data?.provider)
+    : (directProvider || options.data?.provider)
   return {active: owned && provider === 'agy-acp', connection, profile, sessionId, runtimeId}
 }
 
@@ -838,31 +768,27 @@ function Chip({ctx, connection, profile, sessionId, runtimeId}) {
       const data = await ctx.rest('/accounts/select', {
         method: 'POST', timeoutMs: 25_000, body
       })
-      if (data && typeof data === 'object' && Array.isArray(data.accounts)) {
-        queryClient.setQueryData(['agy-acp-spike', 'accounts', vars.connection, vars.profile], data)
-      } else {
-        // The gateway returns the CAS receipt, not a replacement quota roster.
-        // Patch active_id/revision immediately so the new default pins to top without closing the popover.
-        const nextActiveId = data?.active_id ?? vars.accountId
-        const nextRevision = typeof data?.revision === 'number' ? data.revision : undefined
-        queryClient.setQueryData(['agy-acp-spike', 'accounts', vars.connection, vars.profile], prev => {
-          if (!prev || typeof prev !== 'object') return prev
-          const nextAccounts = Array.isArray(prev.accounts)
-            ? prev.accounts.map(a => ({
-                ...a,
-                active: a.id === nextActiveId,
-                ...(a.system && nextActiveId === 'system' ? {system_drifted: false} : {})
-              }))
-            : prev.accounts
-          return {
-            ...prev,
-            active_id: nextActiveId,
-            ...(nextRevision !== undefined ? {revision: nextRevision} : {}),
-            accounts: nextAccounts
-          }
-        })
-        queryClient.invalidateQueries({queryKey: ['agy-acp-spike', 'accounts', vars.connection, vars.profile]})
-      }
+      // The gateway returns the CAS receipt, not a replacement quota roster.
+      // Patch active_id/revision immediately so the new default pins to top without closing the popover.
+      const nextActiveId = data?.active_id ?? vars.accountId
+      const nextRevision = typeof data?.revision === 'number' ? data.revision : undefined
+      queryClient.setQueryData(['agy-acp-spike', 'accounts', vars.connection, vars.profile], prev => {
+        if (!prev || typeof prev !== 'object') return prev
+        const nextAccounts = Array.isArray(prev.accounts)
+          ? prev.accounts.map(a => ({
+              ...a,
+              active: a.id === nextActiveId,
+              ...(a.system && nextActiveId === 'system' ? {system_drifted: false} : {})
+            }))
+          : prev.accounts
+        return {
+          ...prev,
+          active_id: nextActiveId,
+          ...(nextRevision !== undefined ? {revision: nextRevision} : {}),
+          accounts: nextAccounts
+        }
+      })
+      queryClient.invalidateQueries({queryKey: ['agy-acp-spike', 'accounts', vars.connection, vars.profile]})
       queryClient.invalidateQueries({queryKey: ['agy-acp-spike', 'plan-quota', vars.connection, vars.profile]})
       if (data?.handoff?.changed) applyBoundAccountCache(vars, data.handoff.account_id || vars.accountId, data.handoff.label || vars.label)
       const defaultChanged = data?.changed !== false
@@ -1250,7 +1176,7 @@ function AccountPopover({ctx, connection, profile, titleId, groups, selected, on
       roster.refetch(); onChanged()
     } else {
       setAttempt(next)
-      if (status === 'cancelled' || status === 'canceled') {
+      if (status === 'cancelled') {
         setNotice({kind: 'hint', text: '登录已取消。'})
       } else if (FAILED.has(status)) {
         const reason = res?.message || loginDetailText(next.detail)
@@ -1382,12 +1308,7 @@ function AccountPopover({ctx, connection, profile, titleId, groups, selected, on
     setLoginPending(true)
     try {
       const res = await ctx.rest('/accounts/login/start', {method: 'POST', body: {}, timeoutMs: 30_000})
-      const {next, status} = applyLoginResult({
-        rawUrl: typeof res?.authorization_url === 'string' ? res.authorization_url : '',
-        instructions: typeof res?.instructions === 'string' ? res.instructions : '',
-        url: isGoogleUrl(res?.authorization_url) ? String(res.authorization_url) : null,
-        startedAt: Date.now()
-      }, res)
+      const {next, status} = applyLoginResult({startedAt: Date.now()}, res)
       if (isPendingStatus(status) && !next.id) setNotice({kind: 'hint', text: '请按终端提示完成登录，完成后点刷新。'})
     } catch (error) {
       setLoginError(errorText(error))
@@ -1423,13 +1344,6 @@ function AccountPopover({ctx, connection, profile, titleId, groups, selected, on
     } finally {
       setCancelPending(false)
     }
-  }
-
-  const openLoginUrl = () => {
-    if (!attempt?.url) return
-    // Explicit gesture only — never auto-open, never a non-Google origin.
-    if (ctx.os?.openExternal) ctx.os.openExternal(attempt.url)
-    else window.open(attempt.url, '_blank', 'noopener')
   }
 
   const loginBusy = !!attempt && isPendingStatus(attempt.status)
@@ -1578,7 +1492,7 @@ function AccountPopover({ctx, connection, profile, titleId, groups, selected, on
     jsxs('div', {className: 'border-t border-(--ui-stroke-secondary) px-3 py-2', children: [
       showLoginPanel && jsx(LoginPanel, {
         attempt, busy: loginBusy, cancelPending,
-        onOpen: openLoginUrl, onCancel: cancelLogin, onRefresh: refreshAll,
+        onCancel: cancelLogin, onRefresh: refreshAll,
         onDismiss: () => { setAttempt(null); setLoginError(null) }
       }, 'login'),
       loginError && jsx('div', {'data-agy-login-error': '', role: 'alert', className: 'mb-1.5 text-[0.6875rem] text-destructive', children: loginError}, 'login-error'),
@@ -1935,10 +1849,10 @@ function AccountRow({account, selectedGroup, accountCount, usageScope, isDefault
   })
 }
 
-function LoginPanel({attempt, busy, cancelPending, onOpen, onCancel, onRefresh, onDismiss}) {
+function LoginPanel({attempt, busy, cancelPending, onCancel, onRefresh, onDismiss}) {
   const done = DONE.has(attempt.status)
   const failed = FAILED.has(attempt.status)
-  const cancelled = attempt.status === 'cancelled' || attempt.status === 'canceled'
+  const cancelled = attempt.status === 'cancelled'
   const cancelling = attempt.status === 'verifying' && attempt.detail === 'cancelling'
   const title = done
     ? '登录完成'
@@ -1952,13 +1866,6 @@ function LoginPanel({attempt, busy, cancelPending, onOpen, onCancel, onRefresh, 
   const detailNote = attempt.message || ((done || (failed && !cancelled) || cancelling) && loginDetailText(attempt.detail))
   return jsxs('div', {'data-agy-login-status': attempt.status, className: 'mb-2 rounded-[3px] border border-(--ui-stroke-secondary) px-2 py-1.5', children: [
     jsx('div', {className: 'font-medium text-(--ui-text-primary)', children: title}, 'title'),
-    attempt.instructions && jsx('div', {className: 'mt-1 whitespace-pre-line text-[0.6875rem] text-(--ui-text-secondary)', children: attempt.instructions}, 'instructions'),
-    attempt.rawUrl && jsxs('div', {className: 'mt-1.5', children: [
-      jsx('code', {className: 'block max-h-16 overflow-y-auto break-all rounded-[2px] bg-(--ui-bg-quaternary) px-1.5 py-1 text-[0.625rem] text-(--ui-text-tertiary)', children: attempt.rawUrl}, 'code'),
-      jsx(Button, {variant: 'outline', size: 'xs', type: 'button', className: 'mt-1', 'data-agy-open-login': '', disabled: !attempt.url,
-        onClick: onOpen, children: attempt.url ? '在浏览器打开 Google 登录' : '链接非 Google https，未自动打开'}, 'open'),
-      !attempt.url && jsx('div', {className: 'mt-0.5 text-[0.625rem] text-amber-600 dark:text-amber-300', children: '可复制到浏览器手动打开；插件不会按任意 scheme/origin 打开。'}, 'bad-url')
-    ]}, 'url'),
     detailNote && jsx('div', {className: `mt-1 text-[0.6875rem] ${failed ? 'text-destructive' : 'text-(--ui-text-secondary)'}`, children: detailNote}, 'attempt-error'),
     jsxs('div', {className: 'mt-1.5 flex gap-1.5', children: [
       !done && !failed && jsx(Button, {variant: 'ghost', size: 'xs', type: 'button', 'data-agy-cancel-login': '', disabled: !busy || !attempt.id || cancelPending, onClick: onCancel, children: cancelPending ? '取消中…' : '取消登录'}, 'cancel'),
@@ -1967,17 +1874,6 @@ function LoginPanel({attempt, busy, cancelPending, onOpen, onCancel, onRefresh, 
     ]}, 'actions'),
     !attempt.id && !done && !failed && jsx('div', {className: 'mt-1 text-[0.625rem] text-amber-600 dark:text-amber-300', children: '后端未返回登录尝试 id，无法自动轮询；在终端完成后点刷新账号。'}, 'no-attempt')
   ]})
-}
-
-// An older Desktop without per-chat identity cannot distinguish a draft from a bound chat. No
-// account, store or CLI is probed to build this — there is nothing to attribute safely.
-function DegradedChip() {
-  return jsx('span', {
-    'data-agy-chip-degraded': '', title: '需要更新桌面以使用账户面板',
-    style: {whiteSpace: 'nowrap', fontSize: '11px'},
-    className: 'rounded-[3px] px-1 text-(--ui-text-tertiary)',
-    children: 'AGY 额度 · 需要更新桌面'
-  })
 }
 
 export default { id: 'agy-acp-spike', name: 'Antigravity ACP', register(ctx) {
@@ -1999,8 +1895,6 @@ export default { id: 'agy-acp-spike', name: 'Antigravity ACP', register(ctx) {
     area: STATUSBAR_AREAS?.right || 'statusBar.right',
     order: 125,
     title: 'Antigravity 账号与额度',
-    render: () => host?.state?.focusedStoredSessionId && host?.state?.busy
-      ? jsx(FocusedChip, {ctx})
-      : jsx(DegradedChip, {})
+    render: () => (host?.state?.focusedStoredSessionId && host?.state?.busy ? jsx(FocusedChip, {ctx}) : null)
   })
 } }

@@ -77,10 +77,6 @@ TEXT_EXTENSIONS = frozenset({
     ".txt", ".md", ".mdx", ".json", ".jsonl", ".yaml", ".yml", ".toml", ".xml", ".csv", ".tsv",
     ".ini", ".conf", ".log", ".py", ".js", ".ts", ".tsx", ".sh", ".sql", ".rs", ".go",
 })
-#: Staging subdirectories of ``$HERMES_HOME`` a gateway/platform writes inbound media into. Listed
-#: because they are directories a user's path may name — not because they grant anything on their
-#: own: everything under ``$HERMES_HOME`` is private, so a staged path is refused like any other.
-STAGING_SUBDIRS = ("cache/images", "cache/documents", "cache/audio")
 
 #: What may be read from one file, before base64.
 MAX_IMAGE_BYTES = 20 * 1024 * 1024
@@ -211,7 +207,7 @@ def _decode_text(data: bytes) -> Optional[str]:
 
 
 def _data_url(url: str, *, max_bytes: Optional[int] = None) -> Optional[tuple[str, bytes]]:
-    """``(mime, bytes)`` from a base64 ``data:`` URL; ``None`` when invalid or above *max_bytes*."""
+    """``(mime, bytes)`` from a base64 ``data:`` URL; ``None`` if invalid, raises ``OverflowError`` if > *max_bytes*."""
     if not url.startswith("data:"):
         return None
     header, _, body = url[5:].partition(",")
@@ -221,31 +217,18 @@ def _data_url(url: str, *, max_bytes: Optional[int] = None) -> Optional[tuple[st
         # base64.b64decode(..., validate=True) rejects whitespace, so exact decoded size is O(1).
         b_len = len(body)
         if b_len > ((max_bytes + 2) // 3) * 4:
-            return None
+            raise OverflowError(max_bytes)
         pad = 2 if body.endswith("==") else (1 if body.endswith("=") else 0)
         if (b_len // 4) * 3 - pad > max_bytes:
-            return None
+            raise OverflowError(max_bytes)
     mime = _mime_main(header.split(";", 1)[0])
     try:
         raw = base64.b64decode(body, validate=True)
     except (binascii.Error, ValueError):
         return None
     if max_bytes is not None and len(raw) > max_bytes:
-        return None
+        raise OverflowError(max_bytes)
     return (mime, raw) if raw else None
-
-
-def _data_url_too_large(url: str, max_bytes: int) -> bool:
-    if not url.startswith("data:"):
-        return False
-    header, _, body = url[5:].partition(",")
-    if not body or ";base64" not in header:
-        return False
-    b_len = len(body)
-    if b_len > ((max_bytes + 2) // 3) * 4:
-        return True
-    pad = 2 if body.endswith("==") else (1 if body.endswith("=") else 0)
-    return (b_len // 4) * 3 - pad > max_bytes
 
 
 def _as_path(url: str) -> tuple[Optional[Path], str]:
@@ -576,10 +559,11 @@ class _Build:
             self.fail(handle, _NO_CAP["image"])
             return
         if part.source.startswith("data:"):
-            if _data_url_too_large(part.source, MAX_IMAGE_BYTES):
+            try:
+                info = _data_url(part.source, max_bytes=MAX_IMAGE_BYTES)
+            except OverflowError:
                 self.fail(handle, f"over the {_mib(MAX_IMAGE_BYTES)} image limit")
                 return
-            info = _data_url(part.source, max_bytes=MAX_IMAGE_BYTES)
             if info is None:
                 self.fail(handle, "not base64 data")
                 return
@@ -620,15 +604,13 @@ class _Build:
             self.fail(handle, _NO_CAP["audio"])
             return
         if part.source.startswith("data:"):
-            if _data_url_too_large(part.source, MAX_AUDIO_BYTES):
+            try:
+                info = _data_url(part.source, max_bytes=MAX_AUDIO_BYTES)
+            except OverflowError:
                 self.fail(handle, f"over the {_mib(MAX_AUDIO_BYTES)} audio limit")
                 return
-            info = _data_url(part.source, max_bytes=MAX_AUDIO_BYTES)
             if info is None:
                 self.fail(handle, "not base64 data")
-                return
-            if len(info[1]) > MAX_AUDIO_BYTES:
-                self.fail(handle, f"over the {_mib(MAX_AUDIO_BYTES)} audio limit")
                 return
             self._append({"type": "audio", "data": base64.b64encode(info[1]).decode("ascii"),
                           "mimeType": info[0] or part.mime}, handle)
@@ -786,12 +768,6 @@ def _message(problems: list[tuple[str, str]], total: int) -> str:
     return "\n".join(lines)[:MESSAGE_LIMIT]
 
 
-def build_blocks(text: str, media: Any, caps: Caps, *, cwd: Any,
-                 roots: Optional[Iterable[Any]] = None, strict: bool = False) -> list[dict[str, Any]]:
-    """The prompt blocks only — see :func:`build_prompt` for the notices as well."""
-    return build_prompt(text, media, caps, cwd=cwd, roots=roots, strict=strict)[0]
-
-
 def build_prompt(text: str, media: Any, caps: Caps, *, cwd: Any,
                  roots: Optional[Iterable[Any]] = None, strict: bool = False) -> tuple[list[dict[str, Any]], tuple[str, ...]]:
     """``(blocks, notices)`` for one turn: text first, then the attachments.
@@ -866,7 +842,6 @@ __all__ = [
     "Caps",
     "MediaRejected",
     "approved_roots",
-    "build_blocks",
     "build_prompt",
     "coerce_message",
     "private_dirs",

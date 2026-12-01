@@ -15,7 +15,6 @@ import contextlib
 from contextvars import ContextVar, copy_context
 from dataclasses import dataclass
 import functools
-import hashlib
 import inspect
 import json
 import logging
@@ -28,6 +27,18 @@ import time
 import types
 from typing import Any, Callable, Optional
 import weakref
+
+from .adapter import (
+    _canon_provider as _canonical_provider,
+    _is_agy_provider,
+    _sanitize_projected_call_id as _sanitize_wire_call_id,
+    _sanitize_projected_tool_name as _sanitize_wire_tool_name,
+)
+from .native_usage import (
+    CONFIG_KEY as _NATIVE_USAGE_CONFIG_KEY,
+    _clean_view as _clean_native_view,
+    _db_reader as _db_usage_reader,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -78,9 +89,7 @@ _PENDING_DETACH_QUEUE: ContextVar[dict[str, dict[str, Any]] | None] = ContextVar
 )
 _MUTATION_REQUEST_ID_CTX: ContextVar[str] = ContextVar("_agy_mutation_request_id", default="")
 
-_AGY_PROVIDERS = frozenset({"agy-acp", "antigravity-native"})
 _AGY_UUID_RE = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}", re.I)
-_NATIVE_USAGE_CONFIG_KEY = "agy_acp_usage"
 _STATE_CONFIG_KEY = "agy_acp_session"
 _BINDING_EPOCH_KEY = "agy_acp_binding_epoch"
 
@@ -97,15 +106,6 @@ _CORE_TURN_MODULES = (
     "agent.turn_finalizer",
     "agent.turn_context_compaction",
 )
-
-
-def _canonical_provider(provider: Any) -> str:
-    val = str(provider or "").strip().lower()
-    return "agy-acp" if val in _AGY_PROVIDERS else val
-
-
-def _is_agy_provider(provider: Any) -> bool:
-    return _canonical_provider(provider) == "agy-acp"
 
 
 def _finite(value: Any) -> float | None:
@@ -1345,32 +1345,11 @@ def _patch_turn_context_compaction(mod: Any) -> None:
         _record_attr_patch("agent.turn_context_compaction", tc, "run_turn_start_compaction", _wrapped_run_turn_start_compaction)
 
 
-_WIRE_TOOL_NAME_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
-_WIRE_CALL_ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
 _GEMINI_FILTER_BLOCK_PREFIX = "This request was blocked by Gemini's filters."
 _SETTLED_AGY_TOOL_CAP = 520
 _UNSETTLED_AGY_TOOL_CAP = 2000
 _SETTLED_AGY_ARG_VAL_CAP = 320
 _UNSETTLED_AGY_ARG_VAL_CAP = 800
-
-
-def _sanitize_wire_tool_name(name: Any, fallback: str = "agy_tool") -> str:
-    raw = str(name or "").strip()
-    if _WIRE_TOOL_NAME_RE.fullmatch(raw):
-        return raw
-    coerced = re.sub(r"_+", "_", re.sub(r"[^A-Za-z0-9_-]", "_", raw)).strip("_")
-    return coerced[:64] or fallback
-
-
-def _sanitize_wire_call_id(cid: Any) -> str:
-    raw = str(cid or "").strip()
-    if _WIRE_CALL_ID_RE.fullmatch(raw):
-        return raw
-    cleaned = re.sub(r"_+", "_", re.sub(r"[^A-Za-z0-9_-]", "_", raw)).strip("_") or "agy_call"
-    if len(cleaned) <= 64:
-        return cleaned
-    digest = hashlib.sha1(raw.encode("utf-8", "surrogatepass")).hexdigest()[:8]
-    return f"{cleaned[:55]}_{digest}"
 
 
 def _is_agy_tool_call_dict(tc: Any) -> bool:
@@ -1605,35 +1584,16 @@ def _patch_turn_request_assembly(tra: Any) -> None:
 # ── 5. Live Usage, Native Context, TPS, and /context Breakdown ───────────────────────────────
 
 
-def _clean_native_view(value: Any) -> dict[str, Any] | None:
-    if not isinstance(value, dict):
-        return None
-    if "used" not in value and "size" not in value:
-        return None
-    coerced: dict[str, Any] = {}
-    for key in ("used", "size"):
-        raw = value.get(key)
-        coerced[key] = raw if isinstance(raw, int) and not isinstance(raw, bool) and raw >= 0 else None
-    updated = value.get("updated_at_ms")
-    if isinstance(updated, int) and not isinstance(updated, bool):
-        coerced["updated_at_ms"] = updated
-    return coerced
-
-
 def _read_db_usage_record(agent: Any, session_id: str | None) -> dict[str, Any] | None:
     if not session_id or agent is None:
         return None
     db = getattr(agent, "_session_db", None)
-    if db is None:
+    reader = _db_usage_reader(db) if db is not None else None
+    if reader is None:
         return None
     with contextlib.suppress(Exception):
-        if callable(getattr(db, "get_session_model_config_value", None)):
-            rec = db.get_session_model_config_value(session_id, _NATIVE_USAGE_CONFIG_KEY)
-            return rec if isinstance(rec, dict) else None
-        sessions = getattr(db, "sessions", None)
-        if callable(getattr(sessions, "get_model_config_value", None)):
-            rec = sessions.get_model_config_value(session_id, _NATIVE_USAGE_CONFIG_KEY, None)
-            return rec if isinstance(rec, dict) else None
+        rec = reader(session_id)
+        return rec if isinstance(rec, dict) else None
     return None
 
 
@@ -2132,34 +2092,6 @@ def _patch_session_mutation_model(smm: Any) -> None:
 # ── 6. Native /compress Routing ───────────────────────────────────────────────────────────────
 
 
-async def _impl_execute_native_compress(
-    orig_exec: Callable[..., Any], authority: Any, live: Any, fields: Any, *args: Any, **kwargs: Any
-) -> Any:
-    result = await orig_exec(authority, live, fields, *args, **kwargs)
-    if isinstance(result, dict):
-        sid = str((fields or {}).get("session_id") or result.get("session_id") or "")
-        if "message_count" not in result or result.get("message_count") is None:
-            msg_count = 0
-            with contextlib.suppress(Exception):
-                from gateway.session_persistence import authority_persistence
-
-                store = authority_persistence(authority)
-                row = store.sessions.get(sid) if sid else None
-                msg_count = int(getattr(row, "message_count", 0) or 0)
-            result = {**result, "message_count": msg_count}
-        if result.get("status") == "compacted" and sid and live is not None:
-            with contextlib.suppress(Exception):
-                from gateway.session_usage import snapshot_usage
-
-                cached_agent = getattr(authority.runner, "_cached_agent_for", None)
-                resident = cached_agent(live.route) if callable(cached_agent) else None
-                ref = types.SimpleNamespace(session_id=sid)
-                snap = snapshot_usage(authority, ref, resident)
-                if isinstance(snap, dict):
-                    live.event_stream.publish(sid, {"usage": snap}, event_type="session.usage")
-    return result
-
-
 def _read_session_msg_count_and_usage(store: Any, resident: Any, target_sid: str) -> tuple[int, dict[str, Any] | None]:
     msg_count = 0
     row = None
@@ -2424,16 +2356,6 @@ async def _impl_prepare_compress(
 
 
 def _patch_compress(smc: Any) -> None:
-    if hasattr(smc, "execute_native_compress"):
-        orig_exec = getattr(smc, "execute_native_compress", None)
-        if callable(orig_exec) and not getattr(orig_exec, "_agy_shimmed", False):
-            @functools.wraps(orig_exec)
-            async def _wrapped_execute_native_compress(authority, live, fields, *args, **kwargs):
-                return await _dispatch_async_call("execute_native_compress", orig_exec, authority, live, fields, *args, **kwargs)
-
-            _wrapped_execute_native_compress._agy_shimmed = True  # type: ignore[attr-defined]
-            _record_attr_patch("gateway.session_mutation_compress", smc, "execute_native_compress", _wrapped_execute_native_compress)
-        return
     if getattr(smc.prepare_compress, "_agy_shimmed", False):
         return
     orig_prepare = smc.prepare_compress
@@ -3463,7 +3385,6 @@ def _refresh_dispatch_table() -> None:
         "model_options": _impl_model_options,
         "write_mutation": _impl_write_mutation,
         "prepare_model": _impl_prepare_model,
-        "execute_native_compress": _impl_execute_native_compress,
         "prepare_compress": _impl_prepare_compress,
         "child_seed_workspace": _impl_child_seed_workspace,
         "child_await": _impl_child_await,

@@ -210,18 +210,6 @@ def _tail_fd(fd: int, cap: int = LOG_TAIL) -> Optional[bytes]:
     return b''.join(chunks)
 
 
-def _tail_path(path: Path, cap: int = LOG_TAIL) -> Optional[bytes]:
-    """The last *cap* bytes of an owned regular file, read by pread (never the whole log)."""
-    try:
-        fd = os.open(path, os.O_RDONLY | _NOFOLLOW | os.O_NONBLOCK)
-    except OSError:
-        return None
-    try:
-        return _tail_fd(fd, cap)
-    finally:
-        os.close(fd)
-
-
 def _read_json(path: Path) -> Optional[dict]:
     raw = _read_path(path)
     if raw is None:
@@ -385,8 +373,6 @@ def _set_status(at: _At, meta: dict, status: str, *, detail: str = '',
         meta.clear()
         meta.update(fresh)
     if status in ('verified', 'failed', 'cancelled', 'expired'):
-        # The native CLI keeps its own log in the home; the attempt keeps only state + receipt.
-        at.unlink('worker.log')
         at.unlink('verify_receipt.json')
     return True
 
@@ -421,8 +407,6 @@ def _valid_receipt(at: _At, fresh: dict) -> Optional[dict]:
     if receipt is None:
         return None
     expected = fresh.get('nonce')
-    if 'nonce' not in receipt:  # a worker started before the nonce was added to job.json
-        expected = (at.json('job.json') or {}).get('nonce')
     if receipt.get('nonce') != expected:
         return None  # never unlink: the live worker may already have replaced it
     return receipt
@@ -534,7 +518,6 @@ def start(store: Any, attempt_id: Optional[str] = None, label: Optional[str] = N
             if meta is not None:
                 at.unlink('cancel.flag')
                 at.unlink('result.json')
-                at.unlink('worker.log')
             return _start_locked(store, at, directory, attempt_id, label)
         finally:
             at.close()
@@ -760,10 +743,7 @@ def _verify(store: Any, at: _At, meta: dict, receipt: dict) -> None:
             return
         label = (meta.get('label') or '').strip() or email
         try:
-            try:
-                registered = store.add_verified(meta['id'], label, identity=email)
-            except TypeError:
-                registered = store.add_verified(meta['id'], label, email=email)
+            registered = store.add_verified(meta['id'], label, identity=email)
         except Exception:
             if at.exists('cancel.flag'):
                 _set_status(at, meta, 'cancelled', detail='cancelled_by_operator', only_from=('verifying',))
@@ -1047,7 +1027,6 @@ def worker(job_path: Path) -> int:
     except (OSError, ValueError, KeyError):
         return 70
     at.unlink('result.json')
-    at.unlink('worker.log')  # an older attempt may still carry the tee
     stopped: list[str] = []
 
     def on_signal(_signum, _frame):

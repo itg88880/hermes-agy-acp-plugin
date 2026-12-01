@@ -491,16 +491,6 @@ def _cache_dir(profile_dir: str | Path) -> Path:
     return Path(profile_dir) / "cache"
 
 
-def _write_json_atomic(path: Path, data: Any) -> None:
-    try:
-        path.parent.mkdir(parents=True, exist_ok=True)
-        tmp = path.with_name(f".{path.name}.{os.getpid()}.{threading.get_ident()}.tmp")
-        tmp.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
-        os.replace(tmp, path)
-    except OSError:
-        pass
-
-
 def _parse_iso_ts(value: Any) -> Optional[float]:
     if isinstance(value, (int, float)) and value > 0:
         return float(value) / 1000.0 if value > 1e12 else float(value)
@@ -568,7 +558,8 @@ def refresh_pricing(profile_dir: str | Path, *, include_fx: bool = False) -> dic
             "source": OFFICIAL_SOURCE,
             "status": "live",
         }
-        _write_json_atomic(_cache_dir(profile_dir) / "agy-pricing.json", data)
+        with contextlib.suppress(OSError):
+            _write_json_atomic(_cache_dir(profile_dir) / "agy-pricing.json", data)
         with _lock:
             _pricing_mem[pkey] = (time.monotonic() + 300.0, data)
             _usage_cache.pop(pkey, None)
@@ -591,7 +582,8 @@ def _refresh_fx_rate(profile_dir: str | Path) -> dict[str, Any]:
             rate = float(json.loads(text).get("rates", {}).get("CNY"))
             if 3.0 <= rate <= 15.0:
                 data = {"rate": round(rate, 4), "at": int(time.time() * 1000), "source": "live"}
-                _write_json_atomic(_cache_dir(profile_dir) / "agy-fx-rate.json", data)
+                with contextlib.suppress(OSError):
+                    _write_json_atomic(_cache_dir(profile_dir) / "agy-fx-rate.json", data)
                 with _lock:
                     _fx_mem[pkey] = (time.monotonic() + 3600.0, data)
                 return data
@@ -828,10 +820,6 @@ def _read_transcript_data(path: Path) -> tuple[list[dict[str, Any]], list[str]]:
             _transcript_cache.pop(next(iter(_transcript_cache)))
         _transcript_cache[key] = (st.st_mtime_ns, st.st_size, parsed)
     return parsed
-
-
-def _read_transcript_events(path: Path) -> list[dict[str, Any]]:
-    return _read_transcript_data(path)[0]
 
 
 def _collect_descendant_transcripts(

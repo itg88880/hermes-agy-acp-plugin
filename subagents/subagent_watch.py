@@ -31,7 +31,21 @@ import time
 from typing import Any, Optional
 import weakref
 
-from ..features.activity import redact_secrets
+from ..core.prefs import (
+    DEFAULT_SUBAGENT_MODE,
+    VALID_ACCOUNT_TIERS,
+    VALID_SUBAGENT_MODES,
+    _ACCOUNT_ID_RE,
+    _PREFS_LOCK,
+    _prefs_path,
+    _read_prefs_unlocked,
+    _write_prefs_unlocked,
+    get_account_tiers,
+    get_subagent_mode,
+    set_account_tier,
+    set_subagent_mode,
+)
+from ..features.activity import redact_secrets, shape_tool_call
 
 logger = logging.getLogger(__name__)
 
@@ -52,105 +66,6 @@ _MAX_EMIT_GOAL_CHARS = 1000
 _MAX_EMIT_PREVIEW_CHARS = 240
 _MAX_EMIT_SUMMARY_CHARS = 500
 _MAX_JSONL_READ_BYTES = 4 * 1024 * 1024
-VALID_SUBAGENT_MODES = ("acp", "hermes")
-DEFAULT_SUBAGENT_MODE = "acp"
-VALID_ACCOUNT_TIERS = ("", "free", "pro", "ultra")
-_ACCOUNT_ID_RE = re.compile(r"^[0-9a-f]{32}$")
-_PREFS_LOCK = threading.Lock()
-
-
-def _prefs_path(profile_dir: str | Path) -> Path:
-    return Path(profile_dir).resolve() / "cache" / "agy-prefs.json"
-
-
-def _read_prefs_unlocked(path: Path) -> dict[str, Any]:
-    if not path.is_file():
-        return {}
-    try:
-        loaded = json.loads(path.read_text(encoding="utf-8"))
-        return loaded if isinstance(loaded, dict) else {}
-    except Exception:
-        return {}
-
-
-def _write_prefs_unlocked(path: Path, data: dict[str, Any]) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_name(f".{path.name}.{os.getpid()}.{threading.get_ident()}.tmp")
-    tmp.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
-    try:
-        os.chmod(tmp, 0o600)
-    except OSError:
-        pass
-    os.replace(tmp, path)
-
-
-def get_subagent_mode(profile_dir: str | Path | None = None) -> str:
-    """Read persisted subagent mode (``'acp'`` or ``'hermes'``); defaults to ``'acp'``."""
-    try:
-        if profile_dir is None:
-            from hermes_constants import get_hermes_home
-            profile_dir = get_hermes_home()
-        raw = _read_prefs_unlocked(_prefs_path(profile_dir))
-        val = str(raw.get("subagent_mode") or "").strip().lower()
-        return val if val in VALID_SUBAGENT_MODES else DEFAULT_SUBAGENT_MODE
-    except Exception:
-        return DEFAULT_SUBAGENT_MODE
-
-
-def set_subagent_mode(profile_dir: str | Path, mode: str) -> str:
-    """Persist ``subagent_mode`` atomically under ``<profile>/cache/agy-prefs.json``."""
-    val = str(mode or "").strip().lower()
-    if val not in VALID_SUBAGENT_MODES:
-        raise ValueError(f"invalid subagent_mode: {mode!r}")
-    path = _prefs_path(profile_dir)
-    with _PREFS_LOCK:
-        data = _read_prefs_unlocked(path)
-        data["subagent_mode"] = val
-        _write_prefs_unlocked(path, data)
-    return val
-
-
-def get_account_tiers(profile_dir: str | Path | None = None) -> dict[str, str]:
-    """Read persisted per-account membership badges (``'ultra'`` / ``'pro'`` / ``'free'``)."""
-    try:
-        if profile_dir is None:
-            from hermes_constants import get_hermes_home
-            profile_dir = get_hermes_home()
-        raw = _read_prefs_unlocked(_prefs_path(profile_dir))
-        tiers = raw.get("account_tiers")
-        if not isinstance(tiers, dict):
-            return {}
-        out: dict[str, str] = {}
-        for k, v in tiers.items():
-            aid = str(k or "").strip()
-            t = str(v or "").strip().lower()
-            if (aid == "system" or _ACCOUNT_ID_RE.fullmatch(aid)) and t in VALID_ACCOUNT_TIERS and t:
-                out[aid] = t
-        return out
-    except Exception:
-        return {}
-
-
-def set_account_tier(profile_dir: str | Path, account_id: str, tier: str) -> dict[str, str]:
-    """Persist one account's local membership badge atomically under ``agy-prefs.json``."""
-    aid = str(account_id or "").strip()
-    if aid != "system" and not _ACCOUNT_ID_RE.fullmatch(aid):
-        raise ValueError(f"invalid account_id: {account_id!r}")
-    t = str(tier or "").strip().lower()
-    if t not in VALID_ACCOUNT_TIERS:
-        raise ValueError(f"invalid tier: {tier!r}")
-    path = _prefs_path(profile_dir)
-    with _PREFS_LOCK:
-        data = _read_prefs_unlocked(path)
-        raw_tiers = data.get("account_tiers")
-        tiers = dict(raw_tiers) if isinstance(raw_tiers, dict) else {}
-        if t:
-            tiers[aid] = t
-        else:
-            tiers.pop(aid, None)
-        data["account_tiers"] = tiers
-        _write_prefs_unlocked(path, data)
-    return get_account_tiers(profile_dir)
 
 
 def _clean_model(raw: Any) -> str:
@@ -206,64 +121,49 @@ def _shape_child_tool(tc: dict[str, Any]) -> tuple[str, dict[str, Any], str]:
     low = raw_name.lower()
     args = _tc_args(tc)
 
-    if "read_file" in low or "read_slices" in low or "quick_outline" in low:
-        path = args.get("Path") or args.get("path") or ""
-        if not path and isinstance(args.get("paths"), list) and args["paths"]:
-            path = args["paths"][0]
-        if not path and isinstance(args.get("slices"), list) and args["slices"] and isinstance(args["slices"][0], dict):
-            path = args["slices"][0].get("path") or ""
-        label = _basename(path) or "文件"
-        native_args: dict[str, Any] = {"path": str(path)} if path else {}
-        return "read_file", native_args, f"读取 {label}"
-
-    if "run_command" in low or "run_checks" in low:
-        summary = str(args.get("toolSummary") or "").strip()
-        cmd_raw = args.get("CommandLine") or args.get("command") or ""
-        if not cmd_raw and isinstance(args.get("commands"), list) and args["commands"]:
-            first = args["commands"][0]
-            cmd_raw = first.get("command") if isinstance(first, dict) else str(first)
-        cmd = str(cmd_raw or "").strip().splitlines()[0] if cmd_raw else ""
-        native_args = {"command": str(cmd_raw or summary or "command")[:500]}
-        if summary:
-            return "terminal", native_args, f"执行 · {summary[:40]}"
-        return "terminal", native_args, f"执行 {cmd[:42]}" if cmd else "执行终端命令"
-
-    if "batch_search" in low or "grep" in low or "find_by_name" in low or "codegraph" in low:
-        summary = str(args.get("toolSummary") or "").strip()
-        q = str(args.get("query") or args.get("Query") or args.get("Pattern") or "").strip()
-        if not q and isinstance(args.get("queries"), list) and args["queries"]:
-            first = args["queries"][0]
-            if isinstance(first, dict):
-                q = str(first.get("pattern") or "")
-        native_args = {"pattern": q or summary or "*"}
-        if summary:
-            return "search_files", native_args, f"搜索 · {summary[:40]}"
-        return "search_files", native_args, f"搜索 {q[:40]}" if q else "检索代码"
-
-    if "edit_file" in low or "write_file" in low or "apply_edits" in low:
-        path = args.get("Path") or args.get("path") or ""
-        if not path and isinstance(args.get("edits"), list) and args["edits"] and isinstance(args["edits"][0], dict):
-            path = args["edits"][0].get("path") or ""
-        label = _basename(path) or "文件"
-        tname = "write_file" if "write_file" in low else "patch"
-        native_args = {"path": str(path)} if path else {}
-        return tname, native_args, f"修改 {label}"
-
-    if "search_web" in low:
-        q = str(args.get("query") or "").strip()
-        return "web_search", ({"query": q} if q else {}), (f"搜索网页 {q[:38]}" if q else "联网搜索")
-
     if "send_message" in low:
         return "send_message", {}, "向主代理回传分析结果"
-
     if "update_focus" in low:
         f = str(args.get("focus") or "").strip()
         return "update_focus", {}, (f[:48] if f else "")
 
+    native_name, native_args, _ = shape_tool_call(
+        tc,
+        raw_name=low,
+        raw_input=args,
+        title=str(tc.get("title") or ""),
+    )
     summary = str(args.get("toolSummary") or "").strip()
-    if summary:
-        return raw_name or "tool", dict(args), summary[:44]
-    return raw_name or "tool", dict(args), raw_name or "执行步骤"
+
+    if native_name == "read_file":
+        label = _basename(native_args.get("path")) or "文件"
+        return native_name, native_args, f"读取 {label}"
+    if native_name == "terminal":
+        cmd_raw = str(native_args.get("command") or "")
+        if "command" not in native_args:
+            native_args["command"] = (summary or "command")[:500]
+        cmd = cmd_raw.strip().splitlines()[0] if cmd_raw.strip() else ""
+        if summary:
+            return native_name, native_args, f"执行 · {summary[:40]}"
+        return native_name, native_args, f"执行 {cmd[:42]}" if cmd else "执行终端命令"
+    if native_name == "search_files":
+        q = str(native_args.get("pattern") or "").strip()
+        if "pattern" not in native_args:
+            native_args["pattern"] = summary or "*"
+        if summary:
+            return native_name, native_args, f"搜索 · {summary[:40]}"
+        return native_name, native_args, f"搜索 {q[:40]}" if q else "检索代码"
+    if native_name in ("patch", "write_file"):
+        label = _basename(native_args.get("path")) or "文件"
+        return native_name, native_args, f"修改 {label}"
+    if native_name == "web_search":
+        q = str(native_args.get("query") or "").strip()
+        return native_name, native_args, (f"搜索网页 {q[:38]}" if q else "联网搜索")
+
+    out_name = (raw_name or "tool") if native_name.startswith("agy/") else native_name
+    out_args = dict(args) if native_name.startswith("agy/") else native_args
+    preview = summary[:44] if summary else (raw_name or "执行步骤")
+    return out_name, out_args, preview
 
 
 def _format_child_tool(tc: dict[str, Any]) -> tuple[str, str]:

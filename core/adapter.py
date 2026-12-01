@@ -818,8 +818,12 @@ _AGY_PROVIDERS = frozenset({"agy-acp", "antigravity-native"})
 
 
 def _canon_provider(name: Any) -> str:
-    val = str(name or "").strip()
+    val = str(name or "").strip().lower()
     return "agy-acp" if val in _AGY_PROVIDERS else val
+
+
+def _is_agy_provider(name: Any) -> bool:
+    return _canon_provider(name) == "agy-acp"
 
 
 def _home_realpath() -> str:
@@ -1029,16 +1033,15 @@ def _persist_turn_watermark(
     hsid = str(getattr(request, "session_id", "") or "")
     if db is not None and hsid and hasattr(host_context, "build_watermark"):
         combined_patch: dict[str, Any] = dict(extra_patch or {})
-        bw_kw: dict[str, Any] = {
-            "applied": applied,
-            "session_handle": session_handle,
-            "assistant_text": assistant_text,
-        }
-        if _accepts(host_context.build_watermark, "own_assistant"):
-            bw_kw["own_assistant"] = own_assistant
-        if _accepts(host_context.build_watermark, "outcome_state"):
-            bw_kw["outcome_state"] = outcome_state
-        wm_next = host_context.build_watermark(request, plan, **bw_kw)
+        wm_next = host_context.build_watermark(
+            request,
+            plan,
+            applied=applied,
+            session_handle=session_handle,
+            assistant_text=assistant_text,
+            own_assistant=own_assistant,
+            outcome_state=outcome_state,
+        )
         host_context.record_watermark_in_memory(hsid, wm_next)
         combined_patch[host_context.CONTEXT_KEY] = wm_next
         try:
@@ -1046,14 +1049,16 @@ def _persist_turn_watermark(
         except Exception:
             logger.warning("agy acp: coalesced turn-end state write failed", exc_info=True)
         return True
-    commit_kw: dict[str, Any] = {"applied": applied, "session_handle": session_handle}
-    if _accepts(host_context.commit, "assistant_text"):
-        commit_kw["assistant_text"] = assistant_text
-    if _accepts(host_context.commit, "own_assistant"):
-        commit_kw["own_assistant"] = own_assistant
-    if _accepts(host_context.commit, "outcome_state"):
-        commit_kw["outcome_state"] = outcome_state
-    host_context.commit(agent, request, plan, **commit_kw)
+    host_context.commit(
+        agent,
+        request,
+        plan,
+        applied=applied,
+        session_handle=session_handle,
+        assistant_text=assistant_text,
+        own_assistant=own_assistant,
+        outcome_state=outcome_state,
+    )
     return False
 
 
@@ -1090,11 +1095,6 @@ def _run_turn_inner(agent: Any, request: Any) -> dict[str, Any]:
     if getattr(agent, "_interrupt_requested", False):
         return _stopped_before_send(str(state.get("session_id") or ""))
 
-    if tuple(getattr(request, "media", ()) or ()) and not _accepts(_client().chat_turn, "media"):
-        return {"final_response": "", "delivery_state": "not_sent", "error": (
-            "agy-acp was not run: this client cannot carry attachments, so nothing was sent."
-        )}
-
     from ..accounts.account_runtime import route_for_turn
     try:
         account_id, home = route_for_turn(state)
@@ -1119,23 +1119,17 @@ def _run_turn_inner(agent: Any, request: Any) -> dict[str, Any]:
             include_defaults = bool(_client().runtime_settings().get("include_default_customizations", False))
         except Exception:
             include_defaults = False
-        prepare_kw: dict[str, Any] = {
-            "watermark": watermark,
-            "managed_account": (home is not None) or (not include_defaults),
-        }
-        if _accepts(host_context.prepare, "extra_append"):
-            prepare_kw["extra_append"] = vision_rule
-        if _accepts(host_context.prepare, "session_handle"):
-            prepare_kw["session_handle"] = str(state.get("session_id") or "")
-        plan = host_context.prepare(agent, request, **prepare_kw)
-        if vision_rule and not _accepts(host_context.prepare, "extra_append") and (
-            not state.get("session_id") or plan.repeat_text
-        ):
-            plan.append = f"{plan.append}\n\n{vision_rule}" if plan.append else vision_rule
+        plan = host_context.prepare(
+            agent,
+            request,
+            watermark=watermark,
+            managed_account=(home is not None) or (not include_defaults),
+            extra_append=vision_rule,
+            session_handle=str(state.get("session_id") or ""),
+        )
     except Exception as exc:
         logger.warning("agy acp: context assembly failed", exc_info=True)
         return {"final_response": "", "error": _explain(exc)}
-    append_ok = host_context.append_supported(_client().chat_turn)
 
     effective_cwd = _effective_cwd(state, request.cwd)
     pending_state: dict[str, Any] = {}
@@ -1401,32 +1395,27 @@ def _run_turn_inner(agent: Any, request: Any) -> dict[str, Any]:
         else:
             _note_stream_chunk(chunk)
 
-    if _accepts(chat_turn, "on_activity"):
-        extra["on_activity"] = _on_activity
-    if _accepts(chat_turn, "on_thought"):
-        extra["on_thought"] = _on_thought
+    extra["on_activity"] = _on_activity
+    extra["on_thought"] = _on_thought
     thought_level = _requested_thought_level(agent)
-    if thought_level and _accepts(chat_turn, "thought_level"):
+    if thought_level:
         extra["thought_level"] = thought_level
-    if _accepts(chat_turn, "on_elicitation") and callable(getattr(agent, "clarify_callback", None)):
+    if callable(getattr(agent, "clarify_callback", None)):
         extra["on_elicitation"] = lambda params: _elicitation(agent, params)
-    if _accepts(chat_turn, "on_unsupported_elicitation"):
-        extra["on_unsupported_elicitation"] = lambda msg: _notify_unsupported_form(agent, msg)
+    extra["on_unsupported_elicitation"] = lambda msg: _notify_unsupported_form(agent, msg)
     # Only what THIS user row carried; never a guess parsed back out of the text.
     media = tuple(getattr(request, "media", ()) or ())
-    if media and _accepts(chat_turn, "media"):
+    if media:
         extra["media"] = list(media)
     # A drained steer that agy refuses is reported, not silently dropped and not re-queued.
     steer: dict[str, list[str]] = {"missed": [], "unconfirmed": [], "sent_unverified": []}
-    if _accepts(chat_turn, "take_steer") and _accepts(chat_turn, "on_steer_failure") \
-            and getattr(agent, "_drain_pending_steer", None):
+    if getattr(agent, "_drain_pending_steer", None):
         extra["take_steer"] = agent._drain_pending_steer
         extra["on_steer_failure"] = lambda text, state: _steer_lost(agent, steer, text, state)
     # Whether the ``session/prompt`` frame was written. Set by the client at the write, so it is
     # readable even from an exception path and never inferred from poll order.
     delivery: dict[str, Any] = {}
-    if _accepts(chat_turn, "delivery"):
-        extra["delivery"] = delivery
+    extra["delivery"] = delivery
 
     # ``turn_text`` texts the rules when no capability channel took them. That is right for a peer
     # without the capability, but not on every turn of it: once the earlier copy is known-delivered
@@ -1475,8 +1464,7 @@ def _run_turn_inner(agent: Any, request: Any) -> dict[str, Any]:
         text = _normalize_file_links("".join(streamed).rstrip())
         return f"{text}\n\n[{note}]" if text else ""
 
-    if _accepts(chat_turn, "on_segment_end"):
-        extra["on_segment_end"] = _on_segment_end
+    extra["on_segment_end"] = _on_segment_end
 
     turn_routing_notes: list[str] = []
     if subagent_mode == "hermes":
@@ -1500,9 +1488,7 @@ def _run_turn_inner(agent: Any, request: Any) -> dict[str, Any]:
         suffix = "\n\n".join(turn_routing_notes)
         turn_user_text = f"{turn_user_text}\n\n{suffix}" if turn_user_text else suffix
 
-    text = host_context.turn_text(plan, turn_user_text,
-                                  append_ok=append_ok or (plan.stable_delivered_before
-                                                          and not plan.repeat_text))
+    text = host_context.turn_text(plan, turn_user_text, append_ok=True)
 
     from ..subagents.delegation_bridge import close_session_mcp as _close_delegation_mcp, delegation_mcp
     from .host_tools import close_session_mcp as _close_host_tools_mcp, host_tools_mcp
@@ -1524,9 +1510,8 @@ def _run_turn_inner(agent: Any, request: Any) -> dict[str, Any]:
                 _close_host_tools_mcp(hsid)
         bridge_ctx.copy().run(_run)
 
-    if _accepts(chat_turn, "pool_scope") and request.session_id:
+    if request.session_id:
         extra["pool_scope"] = f"{request.session_id}:{subagent_mode}"
-    if _accepts(chat_turn, "on_pool_evict") and request.session_id:
         extra["on_pool_evict"] = _close_bridges
 
     wait_scope_cm: Any = nullcontext()
@@ -1542,7 +1527,7 @@ def _run_turn_inner(agent: Any, request: Any) -> dict[str, Any]:
     preserve_relay_bearer = bool(
         state.get("session_id") and callable(has_pooled_fn) and has_pooled_fn(state["session_id"])
     )
-    del_kw = {"preserve_bearer": preserve_relay_bearer} if _accepts(delegation_mcp, "preserve_bearer") else {}
+    del_kw = {"preserve_bearer": preserve_relay_bearer}
     ht_kw = {"preserve_bearer": preserve_relay_bearer} if _accepts(host_tools_mcp, "preserve_bearer") else {}
     try:
         with wait_scope_cm, ExitStack() as stack:
@@ -1561,7 +1546,8 @@ def _run_turn_inner(agent: Any, request: Any) -> dict[str, Any]:
                 on_permission=lambda params: _permission(agent, params, active_bridge_servers),
                 cancelled=cancelled, on_session=on_session,
                 full_access=full_access(agent), on_usage=on_usage,
-                **(host_context.call_kwargs(plan, chat_turn)),
+                **({"system_prompt_append": plan.append} if plan.append else {}),
+                **({"repeat_rules": True} if plan.repeat_text else {}),
                 **extra,
                 **({"mcp_servers": servers} if servers else {}),
                 **({"managed_home": home} if home is not None else {}),
@@ -1765,7 +1751,6 @@ def _run_turn_inner(agent: Any, request: Any) -> dict[str, Any]:
     delivered = (
         not plan.append
         or mode in ("meta", "text")
-        or not append_ok
         or (mode == "none" and plan.stable_delivered_before and not plan.repeat_text)
     )
     sid_str = str(result.get("session_id") or "")
@@ -1906,15 +1891,12 @@ def run_isolated_child_turn(agent: Any, request: Any, *, connection_factory: Cal
 
     try:
         chat_turn = _client().chat_turn
-        child_extra: dict[str, Any] = {}
-        if _accepts(chat_turn, "on_thought"):
-            child_extra["on_thought"] = lambda chunk: _stream_thought(agent, chunk)
         acp = chat_turn(
             text=request.text, cwd=request.cwd, connection_factory=connection_factory,
             take_steer=agent._drain_pending_steer,
             on_steer_failure=lambda text, state: failures.setdefault(state, []).append(text),
             on_text=lambda text: _stream_text(agent, text), cancelled=cancelled,
-            **child_extra,
+            on_thought=lambda chunk: _stream_thought(agent, chunk),
         )
         err_raw = acp.get("error")
         stop_reason = str(acp.get("stop_reason") or "")

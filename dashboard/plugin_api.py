@@ -80,7 +80,6 @@ MAX_PROBES = 3
 _HERE = Path(__file__).resolve().parent
 _PLUGIN_DIR = _HERE.parent
 _DEFAULT_PKG = "_hermes_agy_acp_spike_runtime"
-_PKG = _DEFAULT_PKG
 _PLUGIN_DIR_RESOLVED = _PLUGIN_DIR.resolve()
 _RELOAD_DIR_CACHE: dict[str, bool] = {}
 

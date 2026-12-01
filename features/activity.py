@@ -19,6 +19,7 @@ Two hard rules remain intact:
 from __future__ import annotations
 
 import difflib
+import hashlib
 import json
 import logging
 import os
@@ -78,7 +79,6 @@ _REDACTIONS: tuple[tuple[re.Pattern[str], str], ...] = (
                 r"(?!<redacted>|<token>|<key>|<jwt>|<data>|<private_key>)(?!-)([^\s\"'=:,;)}\]]{8,})"),
      r"\1\2<redacted>"),
 )
-import hashlib
 _CALL_ID = re.compile(r"[^A-Za-z0-9_-]")
 _TIMESTAMP_LINE_RE = re.compile(r"(?m)^\s*(?:Created|Completed)\s+At:\s+[^\n]*\n?")
 _EXIT_CODE_RE = re.compile(r"(?m)^Command exited with code\s+(-?\d+)\s*$")
@@ -95,7 +95,7 @@ _TERMINAL_TOOLS = frozenset({
     "mcp_agy-fast_fast_run_checks", "fast_run_checks",
 })
 _SEARCH_TOOLS = frozenset({
-    "search_files", "grep_search", "find_by_name", "codegraph_explore",
+    "search_files", "grep_search", "grep", "find_by_name", "codegraph_explore",
     "mcp_codegraph_codegraph_explore", "mcp_agy-fast_fast_batch_search", "fast_batch_search",
 })
 _EDIT_TOOLS = frozenset({
@@ -889,6 +889,36 @@ def _title(update: dict, kind: str, path: str) -> str:
     return sanitize(update.get("title") or base or kind or "tool", MAX_TITLE)
 
 
+def shape_tool_call(
+    update: dict[str, Any],
+    *,
+    raw_name: Optional[str] = None,
+    raw_input: Any = None,
+    kind: Optional[str] = None,
+    title: Optional[str] = None,
+    path: str = "",
+) -> tuple[str, dict[str, Any], str]:
+    """Normalize an ACP tool frame or transcript ``tool_call`` into ``(native_name, native_args, preview)``."""
+    resolved_name = _raw_tool_name(update) if raw_name is None else str(raw_name).strip().lower()
+    resolved_input = _raw_input(update) if raw_input is None else raw_input
+    resolved_kind = _kind(update) if kind is None else kind
+    resolved_path = path
+    if not resolved_path:
+        paths = _paths(update)
+        resolved_path = paths[0] if paths else ""
+    resolved_title = _title(update, resolved_kind, resolved_path) if title is None else title
+    native_name = _native_tool_name(resolved_kind, update, resolved_input)
+    native_args, preview = _shape_native_args(
+        native_name,
+        resolved_name,
+        resolved_input,
+        kind=resolved_kind,
+        title=resolved_title,
+        path=resolved_path,
+    )
+    return native_name, native_args, preview
+
+
 class Projector:
     """Per-turn dedupe/ordering state for one session prompt."""
 
@@ -944,9 +974,13 @@ class Projector:
         labelled = bool(update.get("title") or first_path or has_input)
         title = _title(update, kind, first_path)
         status = str(update.get("status") or "").strip().lower()
-        native_name = _native_tool_name(kind, update, raw_input)
-        fresh_args, preview = _shape_native_args(
-            native_name, raw_name, raw_input, kind=kind, title=title, path=first_path,
+        native_name, fresh_args, preview = shape_tool_call(
+            update,
+            raw_name=raw_name,
+            raw_input=raw_input,
+            kind=kind,
+            title=title,
+            path=first_path,
         )
         resolved_path = first_path or str(fresh_args.get("path") or "")
 
@@ -1072,11 +1106,6 @@ class Projector:
         return out
 
 
-def _flatten_output(raw: Any) -> str:
-    """Legacy single-line helper preserved for callers/tests."""
-    return sanitize(_extract_multiline_output(raw), MAX_BODY_CHARS)
-
-
 # ── emission ────────────────────────────────────────────────────────────────────────────────────
 
 
@@ -1124,4 +1153,4 @@ def emit(agent: Any, activity: Activity) -> None:
         _touch(agent, f"plan {activity.preview}")
 
 
-__all__ = ["Activity", "Projector", "emit", "redact_secrets", "sanitize"]
+__all__ = ["Activity", "Projector", "emit", "redact_secrets", "sanitize", "shape_tool_call"]

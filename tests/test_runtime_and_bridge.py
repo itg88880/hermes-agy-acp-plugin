@@ -546,7 +546,7 @@ class TestPoolAndBridgeLifecycle(unittest.TestCase):
             slot = acp_client._PrewarmSlot()
             closed = []
             c1 = SimpleNamespace(alive=lambda: True, close=lambda: closed.append("c1"), cwd="/tmp")
-            slot._slot = (c1, {"ok": 1}, True, True, True, False, "", (), time.monotonic() + 60.0)
+            slot._slot = (c1, {"ok": 1}, True, True, True, False, "", (), False, time.monotonic() + 60.0)
 
             # Mismatch on sandbox=True closes & discards slot
             got_c, _ = slot.take(cwd=str(link_dir), full_access=True, http_mcp=True, want_elicitation=True, sandbox=True)
@@ -557,7 +557,7 @@ class TestPoolAndBridgeLifecycle(unittest.TestCase):
 
             # Exact match normalizes cwd with realpath
             c2 = SimpleNamespace(alive=lambda: True, close=lambda: closed.append("c2"), cwd="/tmp")
-            slot._slot = (c2, {"ok": 2}, True, True, True, False, "http://127.0.0.1:8000", (("HTTP_PROXY", ""),), time.monotonic() + 60.0)
+            slot._slot = (c2, {"ok": 2}, True, True, True, False, "http://127.0.0.1:8000", (("HTTP_PROXY", ""),), False, time.monotonic() + 60.0)
             got_c2, got_h2 = slot.take(
                 cwd=str(link_dir),
                 full_access=True,
@@ -573,7 +573,7 @@ class TestPoolAndBridgeLifecycle(unittest.TestCase):
 
             # reap_expired closes expired prewarm process
             c3 = SimpleNamespace(alive=lambda: True, close=lambda: closed.append("c3"), cwd="/tmp")
-            slot._slot = (c3, {}, True, True, True, False, "", (), time.monotonic() - 1.0)
+            slot._slot = (c3, {}, True, True, True, False, "", (), False, time.monotonic() - 1.0)
             self.assertTrue(slot.reap_expired())
             self.assertIn("c3", closed)
 
@@ -1246,7 +1246,7 @@ class TestWorkerBRuntimeAndBillingFixes(unittest.TestCase):
         pool = acp_client._SessionPool(prewarm=slot)
         closed: list[str] = []
         fake_client = SimpleNamespace(alive=lambda: True, close=lambda: closed.append("prewarm"))
-        slot._slot = (fake_client, {"ok": 1}, True, True, True, False, "", (), time.monotonic() + 0.12)
+        slot._slot = (fake_client, {"ok": 1}, True, True, True, False, "", (), False, time.monotonic() + 0.12)
 
         pool.ensure_reaper()
         deadline = time.monotonic() + 2.0

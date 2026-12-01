@@ -169,15 +169,6 @@ def _explicit_thought_value(tier, thought_opt):
     return next(iter(matches)) if len(matches) == 1 else None
 
 
-def _accepts_kw(fn, name):
-    import inspect
-    try:
-        params = inspect.signature(fn).parameters
-    except (TypeError, ValueError):
-        return False
-    return name in params or any(p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values())
-
-
 _SIBLING_SUBPKG = {
     'account_runtime': 'accounts',
     'account_store': 'accounts',
@@ -188,7 +179,6 @@ _SIBLING_SUBPKG = {
     'quota_windows': 'accounts',
     'activity': 'features',
     'media': 'features',
-    'thought_translator': 'features',
     'subagent_watch': 'subagents',
     'delegation_bridge': 'subagents',
     'child_sessions': 'subagents',
@@ -1125,10 +1115,7 @@ class _Steering:
         params = {'sessionId': self.sid, 'prompt': [{'type': 'text', 'text': text}]}
         if self.bound:
             params['_meta'] = {TURN_BOUND_STEERING: {'promptRequestId': prompt_id}}
-        if _accepts_kw(client.start_request, 'deadline'):
-            client.start_request('session/prompt', params, deadline=deadline, should_cancel=should_cancel)
-        else:
-            client.start_request('session/prompt', params)
+        client.start_request('session/prompt', params, deadline=deadline, should_cancel=should_cancel)
 
     def receipt(self, msg, prompt_id):
         if not self.pending or msg.get('id') != self.pending[0]:
@@ -1580,14 +1567,12 @@ class _Events:
             if cancelled and cancelled():
                 return 'cancelled'
             req_kw = {'steering': steering} if steering else {}
-            if max_timeout is not None and _accepts_kw(self.client.request, 'max_timeout'):
+            if max_timeout is not None:
                 req_kw['max_timeout'] = max_timeout
-            if cancelled is not None and _accepts_kw(self.client.request, 'should_cancel'):
+            if cancelled is not None:
                 req_kw['should_cancel'] = cancelled
-            if mark_sent and _accepts_kw(self.client.request, 'on_sending'):
+            if mark_sent:
                 req_kw['on_sending'] = mark_sent
-            elif mark_sent:
-                mark_sent()
             self._turn_started_epoch = time.time()
             result = self.client.request(
                 'session/prompt',
@@ -1615,19 +1600,16 @@ def _open(client, events, session_id, on_session=None, mcp_servers=None, prepare
     state is what a resume must be reconciled with — a picked model only needs sending when it differs.
 
     ``prepare(hello)`` runs AFTER ``initialize`` but BEFORE any session is created or resumed, so a
-    media/session-meta rejection costs no upstream session. Its dict carries ``blocks`` (the ready
-    prompt), optional caller ``session_meta`` (sent on every open) and the agent extension ``append``
-    meta, which rides every opening call: a resume rebuilds the session's system prompt from its own
-    ``_meta``, so dropping it there loses the rules (and re-sending replaces rather than doubles).
+    media rejection costs no upstream session. Its dict carries ``blocks`` (the ready prompt) and the
+    agent extension ``append_meta``, which rides every opening call: a resume rebuilds the session's
+    system prompt from its own ``_meta``, so dropping it there loses the rules (and re-sending
+    replaces rather than doubles).
     """
     if isinstance(preinitialized_hello, dict):
         hello = preinitialized_hello
     else:
         init_caps = {'elicitation': {'form': {}}} if events.on_elicitation is not None else None
-        if init_caps and _accepts_kw(client.initialize, 'client_capabilities'):
-            hello = client.initialize(client_capabilities=init_caps)
-        else:
-            hello = client.initialize()
+        hello = client.initialize(client_capabilities=init_caps) if init_caps else client.initialize()
     caps = hello.get('agentCapabilities') if isinstance(hello, dict) else None
     if _needs_http(mcp_servers) and (not isinstance(caps, dict) or not isinstance(caps.get('mcpCapabilities'), dict)
                                      or caps['mcpCapabilities'].get('http') is not True):
@@ -1639,14 +1621,10 @@ def _open(client, events, session_id, on_session=None, mcp_servers=None, prepare
         version = re.fullmatch(r'(\d{1,4})\.(\d{1,4})\.(\d{1,4})', str(agent.get('version') or ''))
         events.native_prompt_steering = bool(version and tuple(map(int, version.groups())) >= (1, 5, 0))
     opts = {'cwd': client.cwd, 'mcpServers': [] if mcp_servers is None else mcp_servers}
-    # Caller ``_meta`` is per-session info; it is not a repeat of the rules, so a resume keeps it.
-    # The agent extension is merged on top and rides BOTH opens (see ``session_instructions``).
-    meta = dict((prepared or {}).get('session_meta') or {})
+    # The agent extension rides BOTH opens (see ``session_instructions``).
     extension = (prepared or {}).get('append_meta')
     if extension:
-        meta.update(extension)
-    if meta:
-        opts['_meta'] = meta
+        opts['_meta'] = dict(extension)
     if session_id:
         resumed = client.request('session/resume', dict(opts, sessionId=session_id), handle=events.handle)
         if resumed.get('sessionId', session_id) != session_id:
@@ -2076,7 +2054,7 @@ class _PrewarmSlot:
 
     def __init__(self):
         self._lock = threading.Lock()
-        self._slot = None  # (client, hello, full_access, http_mcp, want_elicitation, sandbox, cc_url, proxy_sig, expires_at)
+        self._slot = None  # (client, hello, full_access, http_mcp, want_elicitation, sandbox, cc_url, proxy_sig, inc_cust, expires_at)
         self._warming = False
 
     def next_deadline(self):
@@ -2122,11 +2100,7 @@ class _PrewarmSlot:
             slot = self._slot
             if slot is None:
                 return None, None
-            if len(slot) == 10:
-                client, hello, s_fa, s_http, s_elic, s_sbx, s_cc, s_proxy, s_cust, exp = slot
-            else:
-                client, hello, s_fa, s_http, s_elic, s_sbx, s_cc, s_proxy, exp = slot
-                s_cust = False
+            client, hello, s_fa, s_http, s_elic, s_sbx, s_cc, s_proxy, s_cust, exp = slot
             if not client.alive() or now >= exp:
                 self._slot = None
                 stale = client
@@ -2234,7 +2208,7 @@ def has_pooled_session(session_id):
     return _POOL.has_idle(session_id)
 
 
-def _chat_turn_impl(*, text, cwd, session_id=None, on_text=None, on_permission=None, cancelled=None, on_session=None, on_usage=None, full_access=False, model=None, managed_home=None, mcp_servers=None, take_steer=None, on_steer_failure=None, connection_factory=None, media=None, on_activity=None, on_thought=None, thought_level=None, on_elicitation=None, on_unsupported_elicitation=None, session_instructions=None, roots=None, system_prompt_append=None, session_meta=None, repeat_rules=False, delivery=None, pool_scope=None, on_pool_evict=None, on_segment_end=None):
+def _chat_turn_impl(*, text, cwd, session_id=None, on_text=None, on_permission=None, cancelled=None, on_session=None, on_usage=None, full_access=False, model=None, managed_home=None, mcp_servers=None, take_steer=None, on_steer_failure=None, connection_factory=None, media=None, on_activity=None, on_thought=None, thought_level=None, on_elicitation=None, on_unsupported_elicitation=None, session_instructions=None, roots=None, system_prompt_append=None, repeat_rules=False, delivery=None, pool_scope=None, on_pool_evict=None, on_segment_end=None):
     """One whole turn, reusing a live per-session `agy acp` process when eligible."""
     media_mod, rules = _sibling('media'), _sibling('session_instructions')
     instructions = system_prompt_append or session_instructions
@@ -2264,7 +2238,6 @@ def _chat_turn_impl(*, text, cwd, session_id=None, on_text=None, on_permission=N
         append_meta = rules.session_meta(instructions) if install == rules.META_MODE else None
         prepared.update(blocks=blocks, notices=notices, install=install, append_meta=append_meta)
         return {'blocks': blocks, 'notices': notices, 'install': install,
-                'session_meta': session_meta,
                 'append_meta': append_meta}
 
     cfg = runtime_settings()

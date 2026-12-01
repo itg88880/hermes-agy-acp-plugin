@@ -23,10 +23,6 @@ from fastapi import APIRouter, Depends, HTTPException, Request, Response
 from fastapi.responses import JSONResponse
 
 _DEFAULT_PKG = '_hermes_agy_acp_spike_runtime'
-_PKG = _DEFAULT_PKG
-_MODULE = f'{_PKG}.accounts.login'
-
-_LOADED = False
 
 
 def _plugin_api_module():
@@ -112,43 +108,7 @@ def _principal(request: Request, *, expected_profile: Path | None = None) -> dic
             plugin_api = None
     if plugin_api is not None:
         return plugin_api.require_principal(request, expected_profile=expected_profile)
-
-    # Standalone load without plugin_api: mirror Branch 1 (native ticket) and Branch 2 (Web/Conduit), fail-closed.
-    raw_native = getattr(getattr(request, 'state', None), 'native_http_principal', None)
-    if raw_native is not None:
-        headers = getattr(request, 'headers', None)
-        if headers is not None and 'origin' in headers:
-            raise HTTPException(status_code=401, detail='Unauthorized')
-        if not isinstance(raw_native, dict) or not raw_native.get('profile_id'):
-            raise HTTPException(status_code=401, detail='Unauthorized')
-        if expected_profile is not None:
-            try:
-                if Path(str(raw_native['profile_id'])).resolve() != expected_profile.resolve():
-                    raise HTTPException(status_code=403, detail='profile_scope_mismatch')
-            except OSError:
-                raise HTTPException(status_code=403, detail='profile_scope_mismatch') from None
-        return raw_native
-
-    try:
-        from hermes_cli.plugin_host_http_auth import admitted_for_sensitive_route
-    except ImportError:
-        raise HTTPException(status_code=401, detail='Unauthorized') from None
-    if not admitted_for_sensitive_route(request):
-        raise HTTPException(status_code=401, detail='Unauthorized')
-    headers = getattr(request, 'headers', None)
-    if headers is not None:
-        sec_fetch_site = str(headers.get('sec-fetch-site', '') or '').strip().lower()
-        if sec_fetch_site == 'cross-site':
-            raise HTTPException(status_code=403, detail='Origin not allowed')
-        if 'origin' in headers:
-            raw_origin = headers.get('origin', '')
-            if not raw_origin or raw_origin.strip().lower() == 'null':
-                raise HTTPException(status_code=403, detail='Origin not allowed')
-        elif 'referer' in headers:
-            raw_ref = str(headers.get('referer', '') or '').strip()
-            if not raw_ref or raw_ref.lower() == 'null':
-                raise HTTPException(status_code=403, detail='Origin not allowed')
-    return {}
+    raise HTTPException(status_code=401, detail='Unauthorized')
 
 
 def _guard(request: Request, store: Any) -> None:
