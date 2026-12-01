@@ -765,6 +765,17 @@ function Chip({ctx, connection, profile, sessionId, runtimeId}) {
           ]}, 'g-bound-empty')] : [])),
       (hasHeat || showAuditWarn || (tipUsage?.all && (tipUsage.all.requests > 0 || tipUsage.all.total_tokens > 0))) && jsx('div', {style: tipDivider}, 'd2'),
       hasHeat && jsx(CacheHeatCountdown, {heat: rawHeat, fetchedAtMs: heatFetchedAtMs, mode: 'tip'}, 'r-heat'),
+      query.data?.system_drifted && (!bound || boundId === 'system') && jsxs('div', {
+        style: {...tipRow, marginTop: '2px'},
+        title: '本机共享钥匙串已被 Antigravity 桌面端切号，已拦截静默沿用；请点开账号面板切换或确认',
+        children: [
+          jsx('span', {style: tipMuted, children: '桌面切号'}, 'dk'),
+          jsx('span', {
+            style: {...tipVal, color: '#f59e0b'},
+            children: `原 ${shortAccountTag(query.data.system_pinned_email) || query.data.system_pinned_email} → 已拦截`
+          }, 'dv')
+        ]
+      }, 'r-drift'),
       showAuditWarn && jsxs('div', {
         style: {...tipRow, marginTop: '2px'},
         title: '长对话高频终端/运维命令会触发官方后台安全复审，建议执行 /compress 或切换 Hermes 子代理分流',
@@ -1065,6 +1076,26 @@ function AccountPopover({ctx, connection, profile, titleId, groups, selected, on
       setNotice({kind: 'error', text: `切换子代理模式失败：${errorText(error)}`})
     }
   })
+  const switchManagedOnly = useMutation({
+    mutationFn: async nextIso => ctx.rest('/settings', {
+      method: 'POST', timeoutMs: 10_000, body: {managed_only: !!nextIso}
+    }),
+    onSuccess: (data, nextIso) => {
+      const enabled = typeof data?.managed_only === 'boolean' ? data.managed_only : !!nextIso
+      setStagedId(null)
+      queryClient.invalidateQueries({queryKey: ['agy-acp-spike', 'accounts', connection, profile]})
+      queryClient.invalidateQueries({queryKey: ['agy-acp-spike', 'plan-quota', connection, profile]})
+      setNotice({
+        kind: 'success',
+        text: enabled
+          ? '已开启桌面端隔离：仅使用独立沙箱账号，Antigravity 桌面端切号不再同步或覆盖 Hermes 默认账号。'
+          : '已关闭桌面端隔离：重新显示本机钥匙串共享槽位。'
+      })
+    },
+    onError: error => {
+      setNotice({kind: 'error', text: `切换桌面隔离失败：${errorText(error)}`})
+    }
+  })
   const applyTierToCache = (accountId, nextTier, tiersMap = null) => {
     queryClient.setQueryData(['agy-acp-spike', 'accounts', connection, profile], prev => {
       if (!prev || typeof prev !== 'object' || !Array.isArray(prev.accounts)) return prev
@@ -1155,10 +1186,12 @@ function AccountPopover({ctx, connection, profile, titleId, groups, selected, on
     }
   }, [accounts, stagedId])
   React.useEffect(() => {
-    if (stagedId && stagedId === activeId && (!boundId || stagedId === boundId)) {
+    const cur = accounts.find(a => a.id === stagedId)
+    const driftedSys = !!cur && !!cur.system && !!cur.system_drifted
+    if (stagedId && stagedId === activeId && !driftedSys && (!boundId || stagedId === boundId)) {
       setStagedId(null)
     }
-  }, [activeId, boundId, stagedId])
+  }, [accounts, activeId, boundId, stagedId])
 
   const applyLoginResult = (prev, res, {fromCancel = false} = {}) => {
     const status = String(res?.status || prev?.status || 'running')
@@ -1237,15 +1270,18 @@ function AccountPopover({ctx, connection, profile, titleId, groups, selected, on
     return () => { stop = true; clearTimeout(timer) }
   }, [attempt?.id, attempt?.status])
 
-  const busy = select.isPending || handoff.isPending || loginPending || cancelPending
+  const busy = select.isPending || handoff.isPending || loginPending || cancelPending || switchManagedOnly.isPending
   const conflictPending = !!conflictLock && conflictLock.connection === connection && conflictLock.profile === profile && (roster.isFetching || roster.isError || revision === conflictLock.revision)
-  const canConfirmDefault = !!staged && staged.id !== activeId && revision !== undefined && revision !== null && !busy && !conflict && !conflictPending
+  const stagedDriftedSystem = !!staged && !!staged.system && !!staged.system_drifted
+  const canConfirmDefault = !!staged && (staged.id !== activeId || stagedDriftedSystem) && revision !== undefined && revision !== null && !busy && !conflict && !conflictPending
   const canHandoffToStaged = !!staged && !!boundId && !binding?.missing && staged.id !== boundId && !busy && !sessionBusy
   const stagedShort = staged ? (shortAccountTag(staged.email || staged.label) || staged.email || staged.label) : ''
-  const confirmLabel = staged ? `确认切换到 ${staged.email || staged.label}` : '确认切换'
+  const confirmLabel = stagedDriftedSystem
+    ? `确认接受桌面账号 ${staged.email || staged.label}`
+    : (staged ? `确认切换到 ${staged.email || staged.label}` : '确认切换')
   const showSwitchAndHandoff = !!staged && staged.id !== activeId && !!boundId && !binding?.missing && staged.id !== boundId
-  const showHandoffOnly = !!staged && staged.id === activeId && !!boundId && !binding?.missing && staged.id !== boundId
-  const showConfirm = (!!staged && staged.id !== activeId) || showHandoffOnly || (!!activeId && !!accounts.length && !active)
+  const showHandoffOnly = !!staged && staged.id === activeId && !stagedDriftedSystem && !!boundId && !binding?.missing && staged.id !== boundId
+  const showConfirm = (!!staged && (staged.id !== activeId || stagedDriftedSystem)) || showHandoffOnly || (!!activeId && !!accounts.length && !active)
 
   // Arrow keys move real focus between rows and stage as they go (radio semantics); Enter then
   // still needs the explicit confirm button, so a keyboard pass never switches by accident.
@@ -1475,7 +1511,7 @@ function AccountPopover({ctx, connection, profile, titleId, groups, selected, on
           disabled: busy,
           onStage: () => {
             setNotice(null)
-            const alreadyBoth = a.id === activeId && (!boundId || a.id === boundId)
+            const alreadyBoth = a.id === activeId && !(a.system && a.system_drifted) && (!boundId || a.id === boundId)
             setStagedId(alreadyBoth ? null : (stagedId === a.id ? null : a.id))
           },
           onCycleTier: () => {
@@ -1577,11 +1613,41 @@ function AccountPopover({ctx, connection, profile, titleId, groups, selected, on
               }, 'sa-toggle')
             ]
           }, 'subagent-mode'),
-          pricingDate && jsx('span', {
-            title: '仅统计 Hermes 会话 · 官方标准价',
-            style: {fontSize: '10px', color: 'var(--ui-text-quaternary)', fontVariantNumeric: 'tabular-nums'},
-            children: `单价 ${pricingDate}`
-          }, 'date')
+          jsxs('div', {className: 'flex items-center gap-1.5', children: [
+            jsx('button', {
+              type: 'button',
+              'data-agy-managed-only-toggle': managedOnly ? 'on' : 'off',
+              'aria-pressed': managedOnly,
+              disabled: busy || (!managedOnly && !accounts.some(a => !a.system)),
+              title: managedOnly
+                ? '当前已隔离桌面端（仅使用沙箱账号）；点击可重新显示本机共享槽位'
+                : accounts.some(a => !a.system)
+                  ? '开启后隐藏本机钥匙串共享槽位，Antigravity 桌面端切号永不同步/不覆盖 Hermes 账号与默认设置'
+                  : '请先通过「+ 添加」登录至少一个独立沙箱账号后再开启桌面端隔离',
+              onClick: () => switchManagedOnly.mutate(!managedOnly),
+              style: managedOnly
+                ? {
+                    fontSize: '10px', lineHeight: '16px', fontWeight: 600,
+                    padding: '0 6px', borderRadius: '3px', cursor: busy ? 'not-allowed' : 'pointer',
+                    color: '#34d399', background: 'rgba(16, 185, 129, 0.14)',
+                    border: '1px solid rgba(52, 211, 153, 0.4)'
+                  }
+                : {
+                    fontSize: '10px', lineHeight: '16px', fontWeight: 500,
+                    padding: '0 6px', borderRadius: '3px',
+                    cursor: (busy || !accounts.some(a => !a.system)) ? 'not-allowed' : 'pointer',
+                    color: accounts.some(a => !a.system) ? 'var(--ui-text-secondary)' : 'var(--ui-text-quaternary)',
+                    background: 'var(--ui-bg-quaternary)',
+                    border: '1px solid var(--ui-stroke-secondary)'
+                  },
+              children: switchManagedOnly.isPending ? '切换中…' : (managedOnly ? '✓ 已隔离桌面' : '隔离桌面')
+            }, 'managed-only-toggle'),
+            pricingDate && jsx('span', {
+              title: '仅统计 Hermes 会话 · 官方标准价',
+              style: {fontSize: '10px', color: 'var(--ui-text-quaternary)', fontVariantNumeric: 'tabular-nums'},
+              children: `单价 ${pricingDate}`
+            }, 'date')
+          ]}, 'foot-right')
         ]
       }, 'foot-row')
     ]}, 'footer')
@@ -1613,11 +1679,14 @@ function AccountRow({account, selectedGroup, accountCount, usageScope, isDefault
     ...(models.length ? models.map(m => `${shortModelName(m.model)}: ${m.requests}次 · ${compactTok(m.total_tokens)} · ${fmtUsd(m.cost_usd)}`) : [])
   ].join('\n') : ''
 
-  const borderStyle = staged && !isDefault
+  const driftedSystem = !!account.system && !!account.system_drifted
+  const borderStyle = staged && (!isDefault || driftedSystem)
     ? {borderColor: 'var(--ui-accent)', background: 'var(--ui-bg-quaternary)'}
-    : isDefault
-      ? {borderColor: 'rgba(16, 185, 129, 0.52)', background: 'rgba(16, 185, 129, 0.06)'}
-      : {borderColor: 'var(--ui-stroke-secondary)'}
+    : driftedSystem
+      ? {borderColor: 'rgba(245, 158, 11, 0.58)', background: 'rgba(245, 158, 11, 0.08)'}
+      : isDefault
+        ? {borderColor: 'rgba(16, 185, 129, 0.52)', background: 'rgba(16, 185, 129, 0.06)'}
+        : {borderColor: 'var(--ui-stroke-secondary)'}
 
   return jsxs('div', {
     role: 'radio', 'aria-checked': staged || isDefault, 'data-agy-account-row': '', 'data-agy-account-id': account.id,
@@ -1662,27 +1731,64 @@ function AccountRow({account, selectedGroup, accountCount, usageScope, isDefault
               },
           children: tierMeta ? tierMeta.label : '+等级'
         }, 'tier'),
-        isBound && jsx(Badge, {variant: 'success', size: 'xs', children: '本会话'}, 'bound'),
-        isDefault && jsx('span', {
+        account.system && jsx('span', {
+          'data-agy-system-badge': driftedSystem ? 'drifted' : 'shared',
+          title: '与 Antigravity 桌面端共享 macOS 钥匙串：桌面端切号会覆盖此槽位。建议用「+ 添加」以独立沙箱登录并开启底部「隔离桌面」。',
           style: {
-            fontSize: '9.5px', lineHeight: '14px', fontWeight: 600,
-            padding: '0 5px', borderRadius: '3px', flexShrink: 0,
-            color: '#34d399', background: 'rgba(16, 185, 129, 0.16)',
-            border: '1px solid rgba(52, 211, 153, 0.42)'
+            fontSize: '9px', lineHeight: '14px', fontWeight: 500,
+            padding: '0 4px', borderRadius: '3px', flexShrink: 0,
+            color: driftedSystem ? '#fbbf24' : 'var(--ui-text-tertiary)',
+            background: driftedSystem ? 'rgba(245, 158, 11, 0.16)' : 'var(--ui-bg-quaternary)',
+            border: `1px solid ${driftedSystem ? 'rgba(251, 191, 36, 0.42)' : 'var(--ui-stroke-secondary)'}`
           },
-          children: '✓ 默认'
-        }, 'default'),
+          children: '桌面共享'
+        }, 'sys-tag'),
+        isBound && jsx(Badge, {variant: 'success', size: 'xs', children: '本会话'}, 'bound'),
+        isDefault && (driftedSystem
+          ? jsx('span', {
+              'data-agy-drift-badge': '',
+              title: `原默认 ${account.system_pinned_email || '原账号'} 已被桌面端切为 ${account.email || account.system_actual_email || '新账号'}，已拦截自动沿用`,
+              style: {
+                fontSize: '9.5px', lineHeight: '14px', fontWeight: 600,
+                padding: '0 5px', borderRadius: '3px', flexShrink: 0,
+                color: '#fbbf24', background: 'rgba(245, 158, 11, 0.18)',
+                border: '1px solid rgba(251, 191, 36, 0.48)'
+              },
+              children: '⚠ 桌面已切号'
+            }, 'default-drift')
+          : jsx('span', {
+              style: {
+                fontSize: '9.5px', lineHeight: '14px', fontWeight: 600,
+                padding: '0 5px', borderRadius: '3px', flexShrink: 0,
+                color: '#34d399', background: 'rgba(16, 185, 129, 0.16)',
+                border: '1px solid rgba(52, 211, 153, 0.42)'
+              },
+              children: '✓ 默认'
+            }, 'default')),
         isRecommended && !isDefault && jsx(Badge, {variant: 'success', size: 'xs', children: '余量最高'}, 'rec'),
-        staged && !isDefault && jsx('span', {
+        staged && (!isDefault || driftedSystem) && jsx('span', {
           style: {
             fontSize: '9.5px', lineHeight: '14px', fontWeight: 600,
             padding: '0 5px', borderRadius: '3px', flexShrink: 0,
             color: '#fbbf24', background: 'rgba(245, 158, 11, 0.15)',
             border: '1px solid rgba(251, 191, 36, 0.4)'
           },
-          children: '待切换'
+          children: driftedSystem ? '待确认' : '待切换'
         }, 'staged')
       ]}, 'head'),
+
+      driftedSystem && jsxs('div', {
+        'data-agy-system-drift-warning': '',
+        style: {
+          marginTop: '5px', padding: '4px 6px', borderRadius: '4px',
+          fontSize: '10px', lineHeight: '1.4',
+          color: '#fbbf24', background: 'rgba(245, 158, 11, 0.12)',
+          border: '1px solid rgba(251, 191, 36, 0.35)'
+        },
+        children: [
+          `原 ${account.system_pinned_email || '原账号'} 已被本机/桌面端切为 ${account.email || account.system_actual_email || '新账号'}，已拦截自动沿用；请用「+ 添加」沙箱登录，或点此行确认改用。`
+        ]
+      }, 'drift-warn'),
 
       primaryWindows.length > 0
         ? jsxs('div', {className: 'mt-1 flex flex-col gap-1', style: {fontVariantNumeric: 'tabular-nums'}, children: [

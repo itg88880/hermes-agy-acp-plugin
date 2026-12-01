@@ -867,6 +867,14 @@ def _probe(profile: str, account: str | None, *, expected_generation: int | None
             if account is None:
                 data['email'] = None
     data['checked_at'] = int(time.time())
+    if account is None and data.get('status') == 'ok' and data.get('email'):
+        try:
+            st = get_store(profile)
+            record_fn = getattr(st, 'record_system_email', None)
+            if callable(record_fn):
+                record_fn(data.get('email'), pin=False)
+        except Exception:
+            pass
     version = _store_cache(key, data, expected_generation=expected_generation)
     return dict(data, version=version) if account is None else data
 
@@ -1107,6 +1115,14 @@ def quota(request: Request = None):
     tier_val = tiers.get(aid, '')
     if isinstance(account_info, dict):
         account_info = dict(account_info, tier=tier_val)
+    sys_drift = {'drifted': False, 'pinned_email': None, 'actual_email': email}
+    if account is None and not managed_only:
+        drift_fn = getattr(store, 'system_drift', None)
+        if callable(drift_fn):
+            try:
+                sys_drift = drift_fn(actual_email=email)
+            except Exception:
+                pass
     payload.update({
         'active_id': aid,
         'account_id': aid,
@@ -1115,6 +1131,9 @@ def quota(request: Request = None):
         'tier': tier_val,
         'account_count': account_count,
         'system': account is None,
+        'system_drifted': bool(sys_drift.get('drifted')),
+        'system_pinned_email': sys_drift.get('pinned_email'),
+        'system_actual_email': sys_drift.get('actual_email'),
         'managed_only': managed_only,
         'revision': revision,
         'root': str(store.root),
@@ -1211,10 +1230,20 @@ def accounts(request: Request = None):
         data = _system_result(system, deadline - _now())
         if data.get('status') == 'pending' and sys_disk is not None:
             data = dict(sys_disk, status='stale', version=0)
+        sys_drift = {'drifted': False, 'pinned_email': None, 'actual_email': data.get('email')}
+        drift_fn = getattr(store, 'system_drift', None)
+        if callable(drift_fn):
+            try:
+                sys_drift = drift_fn(actual_email=data.get('email'))
+            except Exception:
+                pass
         rows.insert(0, {
             **_account(store, None, system_email=data.get('email')),
             'email': data.get('email'),
             'system': True,
+            'system_drifted': bool(sys_drift.get('drifted')),
+            'system_pinned_email': sys_drift.get('pinned_email'),
+            'system_actual_email': sys_drift.get('actual_email'),
             'active': active is None,
             'status': data.get('status', 'unavailable'),
             'version': data.get('version', 0),
@@ -1559,7 +1588,20 @@ def select(request: Request = None, payload: dict = Body(...)):
             raise HTTPException(status_code=503, detail=str(exc)) from None
     # Report the decision from this CAS, not a later window's selection.
     account = account_id
-    changed = revision != expected
+    drift_cleared = False
+    if account is None and not store.managed_only:
+        drift_fn = getattr(store, 'system_drift', None)
+        record_fn = getattr(store, 'record_system_email', None)
+        if callable(drift_fn) and callable(record_fn):
+            try:
+                before = drift_fn()
+                actual = before.get('actual_email')
+                if actual:
+                    record_fn(actual, pin=True)
+                    drift_cleared = bool(before.get('drifted'))
+            except Exception:
+                pass
+    changed = (revision != expected) or drift_cleared
     if changed or (handoff_result and handoff_result.get('changed')):
         _invalidate_catalog()
     out = {
@@ -1619,12 +1661,13 @@ def handoff(request: Request = None, payload: dict = Body(...)):
 
 @router.post('/settings', dependencies=[Depends(_private_response)])
 def update_settings(request: Request = None, payload: dict = Body(default={})):
-    """Update lightweight plugin preferences (``subagent_mode``, ``account_tier``)."""
+    """Update lightweight plugin preferences (``subagent_mode``, ``account_tier``, ``managed_only``)."""
     _require_account_owner(request, payload)
     if not isinstance(payload, dict):
         raise HTTPException(status_code=400, detail="body must be an object")
     profile = _profile()
     sw = _load("subagent_watch", _PLUGIN_DIR)
+    store = get_store(profile)
     mode = payload.get('subagent_mode')
     if mode is not None:
         try:
@@ -1645,7 +1688,39 @@ def update_settings(request: Request = None, payload: dict = Body(default={})):
             raise HTTPException(status_code=400, detail=str(exc)) from None
     else:
         tiers = sw.get_account_tiers(profile)
-    return {'status': 'ok', 'subagent_mode': saved, 'account_tiers': tiers}
+    if 'managed_only' in payload and payload.get('managed_only') is not None:
+        raw_iso = payload.get('managed_only')
+        if not isinstance(raw_iso, bool):
+            raise HTTPException(status_code=400, detail="managed_only must be a boolean")
+        store_mod = account_store()
+        try:
+            if raw_iso:
+                if not store.accounts():
+                    raise HTTPException(
+                        status_code=400,
+                        detail="请先通过「+ 添加」登录至少一个独立沙箱账号，再开启桌面端隔离",
+                    )
+                store.mark_managed_only()
+                skey = _key(profile, None)
+                with _state_lock:
+                    _generations[skey] = _generations.get(skey, 0) + 1
+                    _cache.pop(skey, None)
+                    _inflight.pop(skey, None)
+            else:
+                clear_fn = getattr(store, 'clear_managed_only', None)
+                if callable(clear_fn):
+                    clear_fn()
+            _invalidate_catalog()
+        except HTTPException:
+            raise
+        except (store_mod.StoreError, OSError, sqlite3.OperationalError) as exc:
+            raise HTTPException(status_code=503, detail=str(exc)) from None
+    return {
+        'status': 'ok',
+        'subagent_mode': saved,
+        'account_tiers': tiers,
+        'managed_only': store.managed_only,
+    }
 
 
 @router.post('/accounts/refresh', dependencies=[Depends(_private_response)])

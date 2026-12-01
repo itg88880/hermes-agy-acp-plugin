@@ -74,7 +74,9 @@ _SCHEMA = (
     """CREATE TABLE IF NOT EXISTS active (
         id INTEGER PRIMARY KEY CHECK (id = 1),
         account_id TEXT REFERENCES accounts(id),
-        revision INTEGER NOT NULL
+        revision INTEGER NOT NULL,
+        pinned_system_email TEXT,
+        observed_system_email TEXT
     )""",
 )
 
@@ -219,9 +221,24 @@ class AccountStore:
         """Write the marker (idempotent); the launcher's only store-side call."""
         _ensure_private_dir(self.root)
         marker = self.root / MANAGED_ONLY_MARKER
+        if marker.is_symlink():
+            raise InsecureState(f"{marker} is a symlink")
         if not marker.exists():
             marker.write_text("managed-only\n", encoding="utf-8")
         return marker
+
+    def clear_managed_only(self) -> bool:
+        """Remove the managed-only marker if present (refuses symlinks)."""
+        marker = self.root / MANAGED_ONLY_MARKER
+        try:
+            info = marker.lstat()
+        except FileNotFoundError:
+            return False
+        if stat.S_ISLNK(info.st_mode):
+            raise InsecureState(f"{marker} is a symlink")
+        marker.unlink()
+        self._invalidate_caches()
+        return True
 
     # --- sqlite ----------------------------------------------------------------
 
@@ -273,6 +290,11 @@ class AccountStore:
                 cols = {row[1] for row in conn.execute("PRAGMA table_info(accounts)").fetchall()}
                 if "updated_at" not in cols:
                     conn.execute("ALTER TABLE accounts ADD COLUMN updated_at INTEGER")
+                active_cols = {row[1] for row in conn.execute("PRAGMA table_info(active)").fetchall()}
+                if "pinned_system_email" not in active_cols:
+                    conn.execute("ALTER TABLE active ADD COLUMN pinned_system_email TEXT")
+                if "observed_system_email" not in active_cols:
+                    conn.execute("ALTER TABLE active ADD COLUMN observed_system_email TEXT")
                 conn.execute("INSERT OR IGNORE INTO active(id, account_id, revision) VALUES (1, NULL, 0)")
                 _guard_file(self.db_path)
             except BaseException:
@@ -297,6 +319,90 @@ class AccountStore:
         if row is None:  # pragma: no cover - the row is created with the schema
             return None, 0
         return row["account_id"], int(row["revision"])
+
+    @staticmethod
+    def _norm_email(value: str | None) -> str | None:
+        if not isinstance(value, str):
+            return None
+        cleaned = value.strip().lower()
+        return cleaned if cleaned and "@" in cleaned and len(cleaned) <= 254 else None
+
+    def system_identity(self) -> tuple[str | None, str | None]:
+        """``(pinned_system_email, observed_system_email)``; inert when store is absent."""
+        conn = self._connect(create=False)
+        if conn is None:
+            return None, None
+        try:
+            cols = {row[1] for row in conn.execute("PRAGMA table_info(active)").fetchall()}
+            if "pinned_system_email" not in cols or "observed_system_email" not in cols:
+                return None, None
+            row = conn.execute(
+                "SELECT pinned_system_email, observed_system_email FROM active WHERE id = 1"
+            ).fetchone()
+        finally:
+            conn.close()
+        if row is None:
+            return None, None
+        return self._norm_email(row["pinned_system_email"]), self._norm_email(row["observed_system_email"])
+
+    def system_drift(self, actual_email: str | None = None) -> dict:
+        """Compare the pinned system identity against the latest observed/live email (read-only)."""
+        pinned, observed = self.system_identity()
+        actual = self._norm_email(actual_email) or observed
+        drifted = bool(pinned and actual and pinned != actual)
+        return {
+            "drifted": drifted,
+            "pinned_email": pinned,
+            "actual_email": actual,
+        }
+
+    def record_system_email(self, email: str | None, *, pin: bool = False) -> dict:
+        """Record the live system CLI email.
+
+        Passive probes (``pin=False``) are strictly inert on an absent store so read-only
+        probing creates no state. Once a store exists, passive probes latch the initial
+        ``pinned_system_email`` only when ``active`` is on ``system`` and no pin exists yet;
+        subsequent changes by Antigravity Desktop update ``observed_system_email`` alone so
+        identity drift is detected instead of silently taking over the default route.
+        Explicit confirmation (``pin=True``) updates both pinned and observed identities.
+        """
+        norm = self._norm_email(email)
+        if norm is None:
+            return self.system_drift()
+        if not pin and not self.exists:
+            return {"drifted": False, "pinned_email": None, "actual_email": norm}
+        with self._lock:
+            conn = self._connect(create=True)
+            assert conn is not None
+            try:
+                conn.execute("BEGIN IMMEDIATE")
+                row = conn.execute(
+                    "SELECT account_id, pinned_system_email, observed_system_email FROM active WHERE id = 1"
+                ).fetchone()
+                cur_acct = row["account_id"] if row is not None else None
+                cur_pinned = self._norm_email(row["pinned_system_email"]) if row is not None else None
+                if pin:
+                    next_pinned = norm
+                elif cur_pinned is None and cur_acct is None:
+                    next_pinned = norm
+                else:
+                    next_pinned = cur_pinned
+                conn.execute(
+                    "UPDATE active SET pinned_system_email = ?, observed_system_email = ? WHERE id = 1",
+                    (next_pinned, norm),
+                )
+                conn.execute("COMMIT")
+            except BaseException:
+                if conn.in_transaction:
+                    conn.execute("ROLLBACK")
+                raise
+            finally:
+                conn.close()
+        return {
+            "drifted": bool(next_pinned and next_pinned != norm),
+            "pinned_email": next_pinned,
+            "actual_email": norm,
+        }
 
     def accounts(self) -> list[dict]:
         """Registered accounts as ``{"id", "label"}``, oldest first."""

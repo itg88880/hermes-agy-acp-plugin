@@ -1773,6 +1773,97 @@ class TestAuditRegressionFixes(unittest.TestCase):
                 )
                 self.assertEqual(r_exact.status_code, 200)
 
+    def test_system_identity_drift_guard_and_managed_only_toggle(self) -> None:
+        runtime_mod = _load_plugin_module("accounts", "account_runtime")
+        with tempfile.TemporaryDirectory() as td:
+            pdir = Path(td).resolve()
+            store = self.store_mod.get_store(pdir)
+            # 1. Passive record_system_email on an absent store is strictly inert
+            inert = store.record_system_email("init@example.com", pin=False)
+            self.assertFalse(store.exists)
+            self.assertFalse(inert["drifted"])
+
+            # 2. Register a managed account (creates state.db); active remains system (None)
+            acct = "a" * 32
+            store.new_home(acct)
+            store.add_verified(acct, "Managed", "managed@example.com")
+            self.assertEqual(store.active(), (None, 0))
+
+            # 3. First system observation pins the active system identity
+            client = self._make_authed_client(pdir)
+            with mock.patch.object(self.plugin_api, "get_hermes_home", return_value=pdir), \
+                 mock.patch.object(self.store_mod, "get_hermes_home", return_value=pdir), \
+                 mock.patch("hermes_constants.get_hermes_home", return_value=pdir), \
+                 mock.patch.object(
+                     self.plugin_api, "_fetch",
+                     return_value=([{"name": "Gemini", "windows": [{"window": "5h", "remaining": 0.9}]}], "orig@example.com"),
+                 ):
+                q1 = client.get("/quota").json()
+            self.assertFalse(q1["system_drifted"])
+            self.assertEqual(q1["system_pinned_email"], "orig@example.com")
+
+            # 4. Desktop switches shared macOS Keychain to desktop@example.com -> drift flagged & route_for_turn fails closed
+            with mock.patch.object(self.plugin_api, "get_hermes_home", return_value=pdir), \
+                 mock.patch.object(self.store_mod, "get_hermes_home", return_value=pdir), \
+                 mock.patch("hermes_constants.get_hermes_home", return_value=pdir), \
+                 mock.patch.object(
+                     self.plugin_api, "_fetch",
+                     return_value=([{"name": "Gemini", "windows": [{"window": "5h", "remaining": 0.95}]}], "desktop@example.com"),
+                 ):
+                q2 = client.get("/quota").json()
+                a2 = client.get("/accounts").json()
+            self.assertTrue(q2["system_drifted"])
+            self.assertEqual(q2["system_pinned_email"], "orig@example.com")
+            self.assertEqual(q2["system_actual_email"], "desktop@example.com")
+            sys_row = next(r for r in a2["accounts"] if r["id"] == "system")
+            self.assertTrue(sys_row["system_drifted"])
+            self.assertEqual(sys_row["system_pinned_email"], "orig@example.com")
+            with mock.patch.object(self.store_mod, "get_hermes_home", return_value=pdir), \
+                 mock.patch("hermes_constants.get_hermes_home", return_value=pdir):
+                with self.assertRaises(ValueError) as ctx_drift:
+                    runtime_mod.route_for_turn({})
+                self.assertIn("orig@example.com", str(ctx_drift.exception))
+                self.assertIn("desktop@example.com", str(ctx_drift.exception))
+
+            # 5. Explicit user confirmation on system re-pins and clears drift
+            with mock.patch.object(self.plugin_api, "get_hermes_home", return_value=pdir), \
+                 mock.patch.object(self.store_mod, "get_hermes_home", return_value=pdir), \
+                 mock.patch("hermes_constants.get_hermes_home", return_value=pdir):
+                sel = client.post("/accounts/select", json={
+                    "account_id": "system", "expected_revision": 0, "confirmed": True,
+                })
+                self.assertEqual(sel.status_code, 200)
+                self.assertTrue(sel.json()["changed"])
+                self.assertFalse(store.system_drift()["drifted"])
+                self.assertEqual(runtime_mod.route_for_turn({}), ("system", None))
+
+            # 6. POST /settings managed_only toggle hides system route and rejects when no managed accounts exist
+            with mock.patch.object(self.plugin_api, "get_hermes_home", return_value=pdir), \
+                 mock.patch.object(self.store_mod, "get_hermes_home", return_value=pdir), \
+                 mock.patch("hermes_constants.get_hermes_home", return_value=pdir):
+                r_on = client.post("/settings", json={"managed_only": True})
+                self.assertEqual(r_on.status_code, 200)
+                self.assertTrue(r_on.json()["managed_only"])
+                self.assertTrue(store.managed_only)
+                a_iso = client.get("/accounts").json()
+                self.assertTrue(a_iso["managed_only"])
+                self.assertFalse(any(r["id"] == "system" for r in a_iso["accounts"]))
+
+                r_off = client.post("/settings", json={"managed_only": False})
+                self.assertEqual(r_off.status_code, 200)
+                self.assertFalse(r_off.json()["managed_only"])
+                self.assertFalse(store.managed_only)
+
+        # Verify managed_only refuses activation on a fresh profile with 0 managed accounts
+        with tempfile.TemporaryDirectory() as td_empty:
+            pempty = Path(td_empty).resolve()
+            client_empty = self._make_authed_client(pempty)
+            with mock.patch.object(self.plugin_api, "get_hermes_home", return_value=pempty), \
+                 mock.patch.object(self.store_mod, "get_hermes_home", return_value=pempty), \
+                 mock.patch("hermes_constants.get_hermes_home", return_value=pempty):
+                r_refuse = client_empty.post("/settings", json={"managed_only": True})
+                self.assertEqual(r_refuse.status_code, 400)
+
 
 if __name__ == "__main__":
     unittest.main()

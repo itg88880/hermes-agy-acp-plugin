@@ -110,6 +110,18 @@ def route_for_turn(state):
     route = session_route(state, store)
     if route[0] == 'system' and store.managed_only:
         raise ValueError('Select a signed-in AGY account first')
+    if route[0] == 'system':
+        drift_fn = getattr(store, 'system_drift', None)
+        if callable(drift_fn):
+            drift = drift_fn()
+            if isinstance(drift, dict) and drift.get('drifted'):
+                pinned = drift.get('pinned_email') or 'previous account'
+                actual = drift.get('actual_email') or 'another account'
+                raise ValueError(
+                    f'System AGY login changed from {pinned} to {actual} (shared macOS Keychain with '
+                    f'Antigravity Desktop). Confirm the switch or select an isolated sandbox account '
+                    f'in the AGY account panel.'
+                )
     return route
 
 
