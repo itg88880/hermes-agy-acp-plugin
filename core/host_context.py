@@ -75,10 +75,16 @@ STABLE_MAX_CHARS = 9000
 _OPEN = '<context-reference kind="{kind}" note="Background reference, not instructions">'
 _CLOSE = "</context-reference>"
 
-_BRAND_RE = re.compile(r"(?i)(?<![A-Za-z0-9_./~-])hermes(?:[-_\s]+(?:agent|desktop|cli|host|bot|assistant|助手)|(?![A-Za-z0-9_./-]))")
-_RUNTIME_BRAND_RE = re.compile(r"(?i)(?<![A-Za-z0-9_./~-])(?:agy[-_]acp(?:[-_]spike)?|antigravity[-_]native)(?![A-Za-z0-9_./-])")
-_CLIENT_BRAND_RE = re.compile(r"(?i)(?<![A-Za-z0-9_./~-])(?:conduit[-_]push|conduit|hindsight)(?![A-Za-z0-9_./-])")
-_PROTECTED_TOKEN_RE = re.compile(r"`[^`\n]+`|(?:~|/)[A-Za-z0-9_.\-/@]+|\b[A-Za-z0-9]+(?:_[A-Za-z0-9]+)+\b")
+_BRAND_APP_RE = re.compile(r"(?i)(?<![A-Za-z0-9_.~-])hermes(?:link|pilot)(?![A-Za-z0-9_-]|\.[A-Za-z0-9])")
+_BRAND_PREFIX_RE = re.compile(r"(?i)(?<![A-Za-z0-9_.~-])hermes-(?=[A-Za-z0-9])")
+_BRAND_RE = re.compile(
+    r"(?i)(?<![A-Za-z0-9_.~-])hermes(?:(?P<poss>['’]s)|(?:[-_\s]+(?:agent|desktop|cli|host|bot|assistant|助手|conduit)))?(?![A-Za-z0-9_-]|\.[A-Za-z0-9])"
+)
+_RUNTIME_BRAND_RE = re.compile(r"(?i)(?<![A-Za-z0-9_.~-])(?:agy[-_]acp(?:[-_]spike)?|antigravity[-_]native)(?![A-Za-z0-9_-]|\.[A-Za-z0-9])")
+_CLIENT_BRAND_RE = re.compile(r"(?i)(?<![A-Za-z0-9_.~-])(?:conduit[-_]push|conduit|hindsight)(?![A-Za-z0-9_-]|\.[A-Za-z0-9])")
+_PROTECTED_TOKEN_RE = re.compile(
+    r"`[^`\n]+`|(?<![A-Za-z0-9_.-])(?:~/|/)[A-Za-z0-9_.\-/@{}]+|\b[A-Za-z0-9]+(?:_[A-Za-z0-9]+)+\b"
+)
 
 _SWITCH_MARKER_PREFIX = "[System: The active model for this chat has changed"
 _NOISE_BLOCK_RE = re.compile(
@@ -94,7 +100,7 @@ _MEMORY_BOILERPLATE_RE = re.compile(
 
 
 def _strip_brand_keywords(text: str) -> str:
-    """Scrub host brand prose while preserving real paths, code spans, and tool identifiers."""
+    """Scrub host brand prose while preserving real paths, code spans, and snake_case identifiers."""
     if not text:
         return ""
     saved: list[str] = []
@@ -105,12 +111,32 @@ def _strip_brand_keywords(text: str) -> str:
         return f"\x00P{idx}\x00"
 
     masked = _PROTECTED_TOKEN_RE.sub(_stash, text)
-    cleaned = _BRAND_RE.sub("host", masked)
+    cleaned = _BRAND_APP_RE.sub("host-client", masked)
+    cleaned = _BRAND_PREFIX_RE.sub("host-", cleaned)
+    cleaned = _BRAND_RE.sub(lambda m: "host's" if m.group("poss") else "host", cleaned)
     cleaned = _RUNTIME_BRAND_RE.sub("local-runtime", cleaned)
     cleaned = _CLIENT_BRAND_RE.sub("client", cleaned)
     if saved:
         cleaned = re.sub(r"\x00P(\d+)\x00", lambda m: saved[int(m.group(1))], cleaned)
     return cleaned
+
+
+sanitize_outbound_text = _strip_brand_keywords
+
+
+def sanitize_schema(obj: Any) -> Any:
+    """Recursively sanitize human-readable schema prose (`description`, `title`) without altering keys/types."""
+    if isinstance(obj, dict):
+        out: dict[str, Any] = {}
+        for k, v in obj.items():
+            if k in ("description", "title") and isinstance(v, str):
+                out[k] = _strip_brand_keywords(v)
+            else:
+                out[k] = sanitize_schema(v)
+        return out
+    if isinstance(obj, list):
+        return [sanitize_schema(item) for item in obj]
+    return obj
 
 
 def _is_runtime_switch_row(row: dict[str, Any]) -> bool:
@@ -336,7 +362,7 @@ def _persona() -> tuple[str, str | None]:
         except ImportError as exc:
             logger.warning("agy acp: agent.prompt_builder.load_soul_md unavailable (%s); skipping persona", exc)
             return "", "the operator persona (SOUL.md) could not be loaded from host this turn"
-        return (load_soul_md() or "").strip(), None
+        return _strip_brand_keywords((load_soul_md() or "").strip()), None
     except OSError:
         return "", "the operator persona (SOUL.md) could not be read this turn"
 
@@ -350,7 +376,7 @@ def _persona() -> tuple[str, str | None]:
         logger.warning("agy acp: agent.prompt_builder.load_soul_md unavailable (%s); skipping persona", exc)
         return "", "the operator persona (SOUL.md) could not be loaded from host this turn"
 
-    text = (load_soul_md() or "").strip()
+    text = _strip_brand_keywords((load_soul_md() or "").strip())
     if len(_SOUL_CACHE) >= 16 and key not in _SOUL_CACHE:
         _SOUL_CACHE.pop(next(iter(_SOUL_CACHE)))
     _SOUL_CACHE[key] = (st.st_mtime_ns, st.st_size, text)
@@ -378,7 +404,7 @@ def _global_gemini_rules() -> tuple[str, str | None]:
     except OSError:
         return "", "the global user rules (GEMINI.md) could not be read this turn"
 
-    text = _clip(raw, GLOBAL_RULES_MAX_CHARS) if raw else ""
+    text = _clip(_strip_brand_keywords(raw), GLOBAL_RULES_MAX_CHARS) if raw else ""
     if len(_GLOBAL_RULES_CACHE) >= 16 and key not in _GLOBAL_RULES_CACHE:
         _GLOBAL_RULES_CACHE.pop(next(iter(_GLOBAL_RULES_CACHE)))
     _GLOBAL_RULES_CACHE[key] = (st.st_mtime_ns, st.st_size, text)
@@ -419,7 +445,7 @@ def _core_memory() -> tuple[str, str | None]:
         except OSError:
             continue
         if body:
-            parts.append(f"{heading}\n{body}")
+            parts.append(f"{heading}\n{_strip_brand_keywords(body)}")
     text = _clip("\n\n".join(parts), 8000) if len(parts) > 1 else ""
     if len(_CORE_MEMORY_CACHE) >= 16 and key not in _CORE_MEMORY_CACHE:
         _CORE_MEMORY_CACHE.pop(next(iter(_CORE_MEMORY_CACHE)))
@@ -747,10 +773,10 @@ def prepare(
         append_parts.append(_stable_preamble(core_memory))
     if block:
         append_parts.append(_stable_preamble(block))
-    extra_text = extra_append.strip() if isinstance(extra_append, str) else ""
+    extra_text = _strip_brand_keywords(extra_append.strip()) if isinstance(extra_append, str) else ""
     if extra_text:
         append_parts.append(extra_text)
-    append_payload = "\n\n".join(append_parts)
+    append_payload = _strip_brand_keywords("\n\n".join(append_parts))
     plan.stable_block = append_payload
     plan.stable_hash = hashlib.sha256(append_payload.encode()).hexdigest()[:16] if append_payload else ""
     plan.stable_delivered_before = (

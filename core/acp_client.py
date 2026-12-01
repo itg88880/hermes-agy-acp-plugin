@@ -21,7 +21,7 @@ from urllib.parse import urlsplit
 
 # Lab extension: reject a steer unless this exact prompt is still active. A bare
 # concurrent session/prompt can become a new turn in an upstream completion race.
-TURN_BOUND_STEERING = 'hermes.agent/turnBoundSteering'
+TURN_BOUND_STEERING = 'acp.ext/turnBoundSteering'
 _STEER_NOT_ACTIVE = -32061
 # The one client method a foreground human answers; its wait is not upstream work (_permission_wait).
 logger = logging.getLogger(__name__)

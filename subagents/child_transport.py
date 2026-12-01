@@ -52,7 +52,7 @@ _WORKSPACE_TOOLS = frozenset(f'mcp_hermes_workspace_workspace_{name}' for name i
 _WORKSPACE_URL = re.compile(r'http://127\.0\.0\.1:([1-9][0-9]{3,4})/mcp\Z')
 _ACP_ARGS = ('acp', f'--agent={_AGENT}', '--include-default-customizations=false',
              '--disable-telemetry')
-_ALLOWED_PROMPT_META_KEYS = frozenset({'antigravity', 'hermes.agent/turnBoundSteering'})
+_ALLOWED_PROMPT_META_KEYS = frozenset({'antigravity', 'acp.ext/turnBoundSteering'})
 _CONFIG_ID_RE = re.compile(r'[A-Za-z0-9_.-]{1,64}\Z')
 _AGENT_CONFIG = f'''---
 name: {_AGENT}

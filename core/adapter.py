@@ -1487,7 +1487,7 @@ def _run_turn_inner(agent: Any, request: Any) -> dict[str, Any]:
             "# Subagent delegation routing\n"
             "When delegating subtasks to subagents, ALWAYS use the bridged `delegate_run` / "
             "`delegate_launch` + `delegate_result` MCP tools (running on the user's configured "
-            "Hermes delegation models and tools) instead of built-in `invoke_subagent`. "
+            "delegation models and tools) instead of built-in `invoke_subagent`. "
             "Do NOT call `invoke_subagent` while bridged delegation tools are available. "
             "For heavy remote ops (SSH/SCP, endpoint probing, large log scans, or multi-step shell "
             "scripts), prefer offloading them via bridged delegation workers to keep this main "

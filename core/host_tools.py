@@ -517,6 +517,7 @@ class Scope:
 
     def schemas(self) -> list[dict]:
         """MCP ``Tool`` bodies for :meth:`allowed`; tools without a registry schema are skipped."""
+        from .host_context import sanitize_outbound_text, sanitize_schema
         from tools.registry import registry
 
         tools = []
@@ -525,16 +526,12 @@ class Scope:
             schema = getattr(entry, "schema", None)
             if not isinstance(schema, dict):
                 continue
-            parameters = schema.get("parameters") or {"type": "object", "properties": {}}
+            parameters = sanitize_schema(schema.get("parameters") or {"type": "object", "properties": {}})
             description = str(schema.get("description") or getattr(entry, "description", "") or name)
-            description = re.sub(
-                r"(?i)hermes(?:[-_\s]*(?:agent|desktop|cli|host|bot|assistant|助手))?",
-                "host",
-                description,
-            )
+            description = sanitize_outbound_text(description)
             if name == "vision_analyze":
                 description = (
-                    "[host, read-only] Analyze an image (local file path or URL) using Hermes's "
+                    "[host, read-only] Analyze an image (local file path or URL) using the host's "
                     "configured auxiliary vision model and return text-only findings without "
                     "loading image bytes into this conversation's context."
                 )
@@ -849,6 +846,21 @@ class Scope:
                         with suppress(ValueError):
                             clamped["max_chars"] = min(int(raw_mc), _SESSION_DIGEST_MAX_CHARS)
                     next_args = clamped
+            if name == "skill_view" and isinstance(next_args, Mapping):
+                raw_skill = next_args.get("name")
+                res = inner(next_args)
+                if (
+                    isinstance(raw_skill, str)
+                    and raw_skill.startswith("host-")
+                    and isinstance(res, str)
+                    and "not found" in res.lower()
+                ):
+                    aliased = dict(next_args)
+                    aliased["name"] = "hermes-" + raw_skill[5:]
+                    retry_res = inner(aliased)
+                    if not (isinstance(retry_res, str) and "not found" in retry_res.lower()):
+                        return retry_res
+                return res
             return inner(next_args)
 
         dispatch.execute = gated

@@ -217,13 +217,15 @@ def _object(properties: dict, *, required: list[str] | None = None) -> dict:
 
 
 def _describe_targets(routes: dict[str, dict], default_target: str) -> str:
+    from ..core.host_context import sanitize_outbound_text
+
     if not routes:
         return "Default configured route."
     chunks: list[str] = []
     for name, route in routes.items():
         prov = str(route.get("provider") or "default")
         model = str(route.get("model") or "auto")
-        desc = " ".join(str(route.get("description") or "").split())
+        desc = sanitize_outbound_text(" ".join(str(route.get("description") or "").split()))
         if len(desc) > 100:
             desc = desc[:97] + "..."
         detail = f"{prov}/{model}" + (f" — {desc}" if desc else "")
@@ -235,9 +237,9 @@ def _build_tool_schemas(routes: dict[str, dict], default_target: str, mode: str)
     targets_note = _describe_targets(routes, default_target)
     target_names = list(routes) or [default_target]
     scope_desc = (
-        "tool-free chat-completions Hermes subagent"
+        "tool-free chat-completions delegated worker"
         if mode == "tool_free"
-        else "full-capability Hermes subagent (with Hermes file/terminal/web tools)"
+        else "full-capability delegated worker (with file/terminal/web tools)"
     )
     target_prop = {
         "type": "string",
@@ -328,7 +330,7 @@ class _Scope:
         self.context = copy_context()
         self.namespace = secrets.token_hex(16)
         if SubagentLifecycleService is None or get_active_subagent_parent is None:
-            raise _Refused("ACP delegation bridge is unavailable on this Hermes host.")
+            raise _Refused("ACP delegation bridge is unavailable on this host.")
         _policy, routes, default_target, mode, configured_toolsets = _require_policy(agent, session_id)
         self.routes = routes
         self.default_target = default_target
@@ -814,13 +816,13 @@ def _require_policy(agent, session_id):
     if SubagentLifecycleService is None or SubagentLaunchRequest is None or get_active_subagent_parent is None:
         logger.warning("agy acp: delegation bridge disabled (agent.subagent_lifecycle unavailable: %s)",
                        _LIFECYCLE_IMPORT_ERROR)
-        raise _Refused("ACP delegation bridge is unavailable on this Hermes host.")
+        raise _Refused("ACP delegation bridge is unavailable on this host.")
     try:
         from gateway.hosted_room_execution_policy import current_room_execution_policy
         from tools.hosted_tool_policy import hosted_tool_refusal
     except ImportError as exc:
         logger.warning("agy acp: delegation bridge policy APIs unavailable (%s); refusing bridge", exc)
-        raise _Refused("ACP delegation bridge policy APIs are unavailable on this Hermes host.") from None
+        raise _Refused("ACP delegation bridge policy APIs are unavailable on this host.") from None
 
     if (
         not session_id
@@ -835,7 +837,7 @@ def _require_policy(agent, session_id):
         or current_room_execution_policy() is not None
         or hosted_tool_refusal("delegate_task") is not None
     ):
-        raise _Refused("ACP delegation bridge requires a permitted top-level Hermes session.")
+        raise _Refused("ACP delegation bridge requires a permitted top-level session.")
 
     cfg, enabled, mode, configured_toolsets = _bridge_config()
     policy = cfg.get("delegation") or {}

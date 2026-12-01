@@ -411,7 +411,7 @@ class ChildTransportAndWorktreeTests(unittest.TestCase):
                     "params": {
                         "sessionId": "sid-abc",
                         "prompt": [{"type": "text", "text": "hello"}],
-                        "_meta": {"hermes.agent/turnBoundSteering": {"promptRequestId": 7}},
+                        "_meta": {"acp.ext/turnBoundSteering": {"promptRequestId": 7}},
                     },
                 })
                 # Unsafe _meta key rejected
