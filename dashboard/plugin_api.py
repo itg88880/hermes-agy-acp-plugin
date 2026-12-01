@@ -87,6 +87,11 @@ _RELOAD_DIR_CACHE: dict[str, bool] = {}
 #: ``(profile, account_key) -> (expiry_monotonic, version, data)``; kept as a plain dict so an
 #: isolated import can clear it. ``account_key`` is the account id or ``"system"``.
 _cache: dict = {}
+#: Short-lived coalescing cache for ``GET /accounts`` system row so a 4s probe finishing after
+#: ``ACCOUNTS_WAIT_S`` (2.5s) is picked up on the next poll instead of spawning an endless stale loop.
+#: Never used by ``GET /quota`` (which always probes fresh).
+_system_recent: dict = {}
+SYSTEM_RECENT_TTL = 15.0
 _state_lock = threading.Lock()
 _disk_cache_lock = threading.Lock()
 _versions: dict = {}
@@ -842,6 +847,8 @@ def _store_cache(key: tuple[str, str], data: dict, *, expected_generation: int |
         _versions[key] = version
         if key[1] != "system":
             _cache[key] = (_now() + TTL, version, data)
+        elif data.get("status") == "ok":
+            _system_recent[key[0]] = (_now() + SYSTEM_RECENT_TTL, version, dict(data))
     _write_disk_snapshot(key[0], key[1], data, generation=current_gen)
     return version
 
@@ -1123,6 +1130,11 @@ def quota(request: Request = None):
                 sys_drift = drift_fn(actual_email=email)
             except Exception:
                 pass
+        if not email and sys_drift.get('actual_email'):
+            email = sys_drift['actual_email']
+            account_info = _account(store, account, system_email=email)
+            if isinstance(account_info, dict):
+                account_info = dict(account_info, tier=tier_val)
     payload.update({
         'active_id': aid,
         'account_id': aid,
@@ -1184,7 +1196,13 @@ def accounts(request: Request = None):
     by_account = usage_bundle.get('by_account') or {}
 
     started = _now()
-    system = None if managed_only else _start_probe(profile, None)
+    system_recent_data = None
+    if not managed_only:
+        with _state_lock:
+            rec = _system_recent.get(profile)
+            if rec is not None and _now() < rec[0]:
+                system_recent_data = dict(rec[2], version=rec[1])
+    system = None if (managed_only or system_recent_data is not None) else _start_probe(profile, None)
     deadline = started + ACCOUNTS_WAIT_S
     rows = []
     for account in registered:
@@ -1225,11 +1243,14 @@ def accounts(request: Request = None):
             'groups': data.get('groups', []),
             'usage': by_account.get(account_id) or _empty_account_usage(usage_bundle),
         })
-    if system is not None:
-        sys_disk = _read_disk_snapshot(profile, 'system')
-        data = _system_result(system, deadline - _now())
-        if data.get('status') == 'pending' and sys_disk is not None:
-            data = dict(sys_disk, status='stale', version=0)
+    if system_recent_data is not None or system is not None:
+        if system_recent_data is not None:
+            data = system_recent_data
+        else:
+            sys_disk = _read_disk_snapshot(profile, 'system')
+            data = _system_result(system, deadline - _now())
+            if data.get('status') == 'pending' and sys_disk is not None:
+                data = dict(sys_disk, status='stale', version=0)
         sys_drift = {'drifted': False, 'pinned_email': None, 'actual_email': data.get('email')}
         drift_fn = getattr(store, 'system_drift', None)
         if callable(drift_fn):
@@ -1237,9 +1258,10 @@ def accounts(request: Request = None):
                 sys_drift = drift_fn(actual_email=data.get('email'))
             except Exception:
                 pass
+        display_email = data.get('email') or sys_drift.get('actual_email')
         rows.insert(0, {
-            **_account(store, None, system_email=data.get('email')),
-            'email': data.get('email'),
+            **_account(store, None, system_email=display_email),
+            'email': display_email,
             'system': True,
             'system_drifted': bool(sys_drift.get('drifted')),
             'system_pinned_email': sys_drift.get('pinned_email'),
@@ -1706,10 +1728,13 @@ def update_settings(request: Request = None, payload: dict = Body(default={})):
                     _generations[skey] = _generations.get(skey, 0) + 1
                     _cache.pop(skey, None)
                     _inflight.pop(skey, None)
+                    _system_recent.pop(profile, None)
             else:
                 clear_fn = getattr(store, 'clear_managed_only', None)
                 if callable(clear_fn):
                     clear_fn()
+                with _state_lock:
+                    _system_recent.pop(profile, None)
             _invalidate_catalog()
         except HTTPException:
             raise
@@ -1742,6 +1767,8 @@ def refresh(request: Request = None, payload: dict = Body(default={})):
             _generations[key] = _generations.get(key, 0) + 1
             _cache.pop(key, None)
             _inflight.pop(key, None)
+        if account_id is None or account_id == 'system':
+            _system_recent.pop(profile, None)
     try:
         mod = _load("account_usage", _PLUGIN_DIR)
         mod._schedule_bg_refresh(profile)

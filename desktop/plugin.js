@@ -666,7 +666,8 @@ function Chip({ctx, connection, profile, sessionId, runtimeId}) {
     ? (boundRow || {id: boundId, email: null, label: boundLabel, tier: '', system: boundId === 'system'})
     : (query.data?.account || {id: query.data?.active_id, email: null, label: query.data?.label, tier: query.data?.tier || '', system: !!query.data?.system})
   const effectiveTier = tierMetaOf(effectiveAccount?.tier || (!bound ? query.data?.tier : ''))
-  const effectiveShort = shortAccountTag(effectiveAccount?.email, effectiveAccount?.label)
+  const effectiveEmail = effectiveAccount?.email || effectiveAccount?.system_actual_email || (!bound ? query.data?.system_actual_email : null)
+  const effectiveShort = shortAccountTag(effectiveEmail, effectiveAccount?.label)
   const multiCount = Math.max(
     Number(query.data?.account_count) || 0,
     Array.isArray(roster.data?.accounts) ? roster.data.accounts.length : 0
@@ -696,8 +697,8 @@ function Chip({ctx, connection, profile, sessionId, runtimeId}) {
   const hasHeat = Number.isFinite(Number(rawHeat?.last_step_ts_ms)) && Number(rawHeat?.last_step_ts_ms) > 0
   const auditHealth = bound ? binding.data?.audit_health : null
   const showAuditWarn = Boolean(auditHealth?.overheated && Number(auditHealth?.severe_calls) >= 3)
-  const boundDisp = boundRow?.email || boundLabel
-  const defaultDisp = query.data?.account?.email || query.data?.label || (query.data?.managed_only ? '未选默认账号' : '读取中')
+  const boundDisp = boundRow?.email || boundRow?.system_actual_email || boundLabel
+  const defaultDisp = query.data?.account?.email || query.data?.system_actual_email || query.data?.label || (query.data?.managed_only ? '未选默认账号' : '读取中')
   const showSeparateDefault = !!sessionId && ((bound && !sameAsActive) || !bound)
   const tipDivider = {borderTop: '1px solid var(--ui-stroke-tertiary)', margin: '5px 0'}
   const tipRow = {display: 'flex', alignItems: 'baseline', justifyContent: 'space-between', gap: '12px', lineHeight: '1.45'}
@@ -1706,9 +1707,9 @@ function AccountRow({account, selectedGroup, accountCount, usageScope, isDefault
         jsx(StatusDot, {tone}, 'dot'),
         jsx('span', {
           'data-agy-account-email': '',
-          title: `${account.email || account.label || '未命名账号'}（${account.system ? '本机系统登录' : '独立目录 + macOS 沙箱隔离'}）`,
+          title: `${account.email || account.system_actual_email || account.label || '未命名账号'}（${account.system ? '本机系统登录' : '独立目录 + macOS 沙箱隔离'}）`,
           className: 'min-w-0 flex-1 truncate font-medium text-(--ui-text-primary)',
-          children: account.email || account.label || '未命名账号'
+          children: account.email || account.system_actual_email || account.label || '未命名账号'
         }, 'email'),
         jsx('button', {
           type: 'button',

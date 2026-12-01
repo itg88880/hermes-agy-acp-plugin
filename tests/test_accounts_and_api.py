@@ -866,6 +866,7 @@ class TestAuditRegressionFixes(unittest.TestCase):
         self.catalog.invalidate()
         with self.plugin_api._state_lock:
             self.plugin_api._cache.clear()
+            self.plugin_api._system_recent.clear()
             self.plugin_api._inflight.clear()
             self.plugin_api._generations.clear()
 
@@ -1863,6 +1864,51 @@ class TestAuditRegressionFixes(unittest.TestCase):
                  mock.patch("hermes_constants.get_hermes_home", return_value=pempty):
                 r_refuse = client_empty.post("/settings", json={"managed_only": True})
                 self.assertEqual(r_refuse.status_code, 400)
+
+    def test_accounts_system_recent_breaks_stale_loop_and_preserves_email(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            pdir = Path(td).resolve()
+            store = self.store_mod.get_store(pdir)
+            acct = "b" * 32
+            store.new_home(acct)
+            store.add_verified(acct, "Managed", "managed@example.com")
+            store.record_system_email("desktop@example.com", pin=True)
+            client = self._make_authed_client(pdir)
+
+            # Seed disk snapshot (status=stale, email=None) and simulate slow probe (> ACCOUNTS_WAIT_S)
+            self.plugin_api._write_disk_snapshot(
+                str(pdir), "system",
+                {"status": "ok", "groups": [{"name": "Gemini", "windows": [{"window": "5h", "remaining": 0.9}]}], "checked_at": int(time.time())},
+            )
+            gate = threading.Event()
+            fetch_calls = 0
+
+            def _slow_fetch():
+                nonlocal fetch_calls
+                fetch_calls += 1
+                gate.wait(timeout=3.0)
+                return ([{"name": "Gemini", "windows": [{"window": "5h", "remaining": 0.95}]}], "desktop@example.com")
+
+            with mock.patch.object(self.plugin_api, "get_hermes_home", return_value=pdir), \
+                 mock.patch.object(self.store_mod, "get_hermes_home", return_value=pdir), \
+                 mock.patch("hermes_constants.get_hermes_home", return_value=pdir), \
+                 mock.patch.object(self.plugin_api, "ACCOUNTS_WAIT_S", 0.05), \
+                 mock.patch.object(self.plugin_api, "_fetch", side_effect=_slow_fetch):
+                # First poll times out at 0.05s -> stale fallback STILL preserves observed email (never blanks to 系统默认)
+                a1 = client.get("/accounts").json()
+                s1 = next(r for r in a1["accounts"] if r["id"] == "system")
+                self.assertEqual(s1["status"], "stale")
+                self.assertEqual(s1["email"], "desktop@example.com")
+                # Release slow probe and let it populate _system_recent
+                gate.set()
+                time.sleep(0.1)
+                # Next poll immediately gets fresh status=ok WITHOUT spawning a second slow probe
+                a2 = client.get("/accounts").json()
+                s2 = next(r for r in a2["accounts"] if r["id"] == "system")
+                self.assertEqual(s2["status"], "ok")
+                self.assertEqual(s2["email"], "desktop@example.com")
+                self.assertEqual(s2["groups"][0]["windows"][0]["remaining"], 0.95)
+                self.assertEqual(fetch_calls, 1)
 
 
 if __name__ == "__main__":
