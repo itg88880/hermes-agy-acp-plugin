@@ -842,6 +842,25 @@ function Chip({ctx, connection, profile, sessionId, runtimeId}) {
         queryClient.setQueryData(['agy-acp-spike', 'accounts', vars.connection, vars.profile], data)
       } else {
         // The gateway returns the CAS receipt, not a replacement quota roster.
+        // Patch active_id/revision immediately so the new default pins to top without closing the popover.
+        const nextActiveId = data?.active_id ?? vars.accountId
+        const nextRevision = typeof data?.revision === 'number' ? data.revision : undefined
+        queryClient.setQueryData(['agy-acp-spike', 'accounts', vars.connection, vars.profile], prev => {
+          if (!prev || typeof prev !== 'object') return prev
+          const nextAccounts = Array.isArray(prev.accounts)
+            ? prev.accounts.map(a => ({
+                ...a,
+                active: a.id === nextActiveId,
+                ...(a.system && nextActiveId === 'system' ? {system_drifted: false} : {})
+              }))
+            : prev.accounts
+          return {
+            ...prev,
+            active_id: nextActiveId,
+            ...(nextRevision !== undefined ? {revision: nextRevision} : {}),
+            accounts: nextAccounts
+          }
+        })
         queryClient.invalidateQueries({queryKey: ['agy-acp-spike', 'accounts', vars.connection, vars.profile]})
       }
       queryClient.invalidateQueries({queryKey: ['agy-acp-spike', 'plan-quota', vars.connection, vars.profile]})
@@ -1029,6 +1048,8 @@ function AccountPopover({ctx, connection, profile, titleId, groups, selected, on
   const attemptRef = React.useRef(attempt)
   attemptRef.current = attempt
   const sent = React.useRef(false)
+  const rosterListRef = React.useRef(null)
+  const prevActiveIdRef = React.useRef(undefined)
   React.useEffect(() => { if (!select.isPending && !handoff.isPending) sent.current = false })
   React.useEffect(() => { if (notice?.kind === 'success') setStagedId(null) }, [notice])
   React.useEffect(() => {
@@ -1140,6 +1161,22 @@ function AccountPopover({ctx, connection, profile, titleId, groups, selected, on
   const hasExplicitActiveId = !!roster.data && Object.prototype.hasOwnProperty.call(roster.data, 'active_id')
   const activeId = hasExplicitActiveId ? roster.data.active_id : activeFallback
   const active = accounts.find(a => a.id === activeId)
+  const orderedAccounts = React.useMemo(() => {
+    if (accounts.length <= 1) return accounts
+    const rank = a => (a.id === activeId ? 0 : (boundId && a.id === boundId ? 1 : 2))
+    return [...accounts].sort((a, b) => rank(a) - rank(b))
+  }, [accounts, activeId, boundId])
+  React.useEffect(() => {
+    const prev = prevActiveIdRef.current
+    prevActiveIdRef.current = activeId
+    if (prev !== undefined && prev !== activeId && activeId) {
+      const el = rosterListRef.current
+      if (el) {
+        if (typeof el.scrollTo === 'function') el.scrollTo({top: 0, behavior: 'smooth'})
+        else el.scrollTop = 0
+      }
+    }
+  }, [activeId])
   const boundEmail = accounts.find(a => a.id === boundId)?.email
   const staged = accounts.find(a => a.id === stagedId) || null
   const exists = id => accounts.some(a => a.id === id)
@@ -1496,15 +1533,15 @@ function AccountPopover({ctx, connection, profile, titleId, groups, selected, on
     }, 'toolbar'),
     jsx(Separator, {}, 'rule'),
 
-    jsxs('div', {style: {maxHeight: '286px', overflowY: 'auto', padding: '6px 8px'}, children: [
+    jsxs('div', {ref: rosterListRef, style: {maxHeight: '286px', overflowY: 'auto', padding: '6px 8px'}, children: [
       roster.isPending && jsx('div', {className: 'px-1 py-2 text-(--ui-text-tertiary)', role: 'status', children: '读取账号…'}, 'loading'),
       roster.isError && jsxs('div', {'data-agy-roster-error': '', role: 'alert', className: 'mx-1 mb-1 rounded-[3px] bg-destructive/10 px-2 py-1 text-[0.6875rem] text-destructive', children: [
         `账号列表读取失败：${errorText(roster.error)} `,
         jsx('button', {type: 'button', className: 'underline', onClick: () => roster.refetch(), children: '重试'})
       ]}, 'error'),
-      !!accounts.length && jsx('div', {role: 'radiogroup', 'aria-label': 'Antigravity 账号；标记为本会话的账号不随默认切换搬家',
+      !!orderedAccounts.length && jsx('div', {role: 'radiogroup', 'aria-label': 'Antigravity 账号；标记为本会话的账号不随默认切换搬家',
         className: 'flex flex-col gap-1.5', onKeyDown: onRowKeys, children:
-        accounts.map((a, index) => jsx(AccountRow, {
+        orderedAccounts.map((a, index) => jsx(AccountRow, {
           account: a, selectedGroup: selected, accountCount: accounts.length, usageScope,
           isDefault: a.id === activeId, isBound: a.id === boundId,
           isRecommended: a.id === recommendedId, staged: a.id === stagedId,
