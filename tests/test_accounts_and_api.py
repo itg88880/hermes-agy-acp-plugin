@@ -846,6 +846,78 @@ class TestSeatbeltMacOS(unittest.TestCase):
                 outside.terminate()
                 outside.wait(timeout=5)
 
+    def test_identity_only_mode_allows_home_and_pty_while_blocking_credentials(self) -> None:
+        if sys.platform != "darwin" or not self.runtime.supported():
+            self.skipTest("macOS sandbox-exec + agy required")
+        with tempfile.TemporaryDirectory() as td:
+            td_p = Path(td).resolve()
+            accounts_root = td_p / "agy-accounts"
+            home = accounts_root / "homes" / ("a" * 32)
+            other = accounts_root / "homes" / ("b" * 32)
+            home.mkdir(parents=True, mode=0o700)
+            other.mkdir(parents=True, mode=0o700)
+            other_secret = other / "token.json"
+            other_secret.write_text("secret", encoding="utf-8")
+            outside_file = td_p / "capture.json"
+            outside_file.write_text('{"ok": true}', encoding="utf-8")
+
+            # Identity-only mode allows Home (~) as cwd, while still rejecting agy-accounts & ~/.gemini
+            cmd, env = self.runtime.command(
+                home,
+                ["acp", "--disable-telemetry"],
+                workspace=Path.home(),
+                restrict_workspace=False,
+                path_env="/opt/homebrew/bin:/usr/bin:/bin",
+            )
+            self.assertIn("/opt/homebrew/bin", env["PATH"])
+            with self.assertRaises(ValueError):
+                self.runtime.command(home, ["models"], workspace=accounts_root, restrict_workspace=False)
+            with self.assertRaises(ValueError):
+                self.runtime.command(home, ["models"], workspace=Path.home() / ".gemini", restrict_workspace=False)
+
+            p_idx = cmd.index("-p")
+            sb_prefix = cmd[: p_idx + 2]
+            py_exe = sys.executable
+            outside = subprocess.Popen([py_exe, "-I", "-c", "import time; time.sleep(15)"])
+            try:
+                script = (
+                    "import errno, os, pty, signal\n"
+                    "m, s = pty.openpty(); os.close(m); os.close(s)\n"
+                    f"data = open({str(outside_file)!r}).read()\n"
+                    "blocked = []\n"
+                    f"for p in ({str(other_secret)!r}, {str(Path.home() / '.gemini' / 'GEMINI.md')!r}):\n"
+                    "    try:\n"
+                    "        open(p, 'rb').read(1)\n"
+                    "        blocked.append('EXPOSED')\n"
+                    "    except PermissionError:\n"
+                    "        blocked.append('EPERM')\n"
+                    "    except FileNotFoundError:\n"
+                    "        blocked.append('ENOENT')\n"
+                    "sig_err = None\n"
+                    "try:\n"
+                    f"    os.kill({outside.pid}, signal.SIGTERM)\n"
+                    "except OSError as e:\n"
+                    "    sig_err = e.errno\n"
+                    "print(data.strip(), '|', ','.join(blocked), '|', sig_err)\n"
+                )
+                res = subprocess.run(
+                    [*sb_prefix, py_exe, "-I", "-c", script],
+                    env=env,
+                    cwd=str(Path.home()),
+                    capture_output=True,
+                    text=True,
+                    timeout=10,
+                )
+                self.assertEqual(res.returncode, 0, msg=res.stderr)
+                parts = [x.strip() for x in res.stdout.strip().split("|")]
+                self.assertEqual(parts[0], '{"ok": true}')
+                self.assertNotIn("EXPOSED", parts[1])
+                self.assertTrue(parts[1].startswith("EPERM"))
+                self.assertEqual(parts[2], str(errno.EPERM))
+            finally:
+                outside.terminate()
+                outside.wait(timeout=5)
+
 
 class TestAuditRegressionFixes(unittest.TestCase):
     def setUp(self) -> None:

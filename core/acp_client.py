@@ -529,7 +529,11 @@ class Connection:
             argv.append('--dangerously-skip-permissions')
         if self.managed_home is not None:
             command = _sibling('account_runtime').command
-            argv, env = command(self.managed_home, argv[1:], workspace=self.cwd)
+            cmd_kw = {'workspace': self.cwd}
+            if not self.sandbox:
+                cmd_kw['restrict_workspace'] = False
+                cmd_kw['path_env'] = env['PATH']
+            argv, env = command(self.managed_home, argv[1:], **cmd_kw)
         cc_url = _reachable_cloud_code_url(runtime_settings().get('cloud_code_url'))
         if cc_url:
             env['CLOUD_CODE_URL'] = cc_url

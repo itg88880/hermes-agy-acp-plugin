@@ -34,8 +34,20 @@ def _overlaps(a, b):
     return a == b or a in b.parents or b in a.parents
 
 
-def command(home, argv, *, workspace=None):
-    """Build a confined process invocation. Never retry without the OS boundary."""
+def _inside(path: Path, parent: Path) -> bool:
+    return path == parent or parent in path.parents
+
+
+def command(home, argv, *, workspace=None, restrict_workspace: bool = True, path_env: str | None = None):
+    """Build a confined process invocation. Never retry without the OS boundary.
+
+    * ``restrict_workspace=True`` (default; also used for ``workspace=None`` probes): default-deny
+      OS sandbox confining filesystem access to ``home`` + ``workspace`` while allowing PTYs.
+    * ``restrict_workspace=False`` (when operator sets ``sandbox: false``): identity-only OS
+      sandbox that keeps macOS Keychain, host ``~/.gemini``, sibling managed accounts, and
+      external-process signals kernel-blocked while permitting normal filesystem, PTY, Home
+      sessions, and user ``PATH`` access.
+    """
     if not supported():
         raise RuntimeError('Managed AGY accounts require macOS process isolation and the official CLI')
     home = Path(home)
@@ -43,43 +55,95 @@ def command(home, argv, *, workspace=None):
         raise ValueError('Invalid managed account home')
     _private_directory(home)
     home = home.resolve(strict=True)
-    tmp = home / '.runtime-tmp'; tmp.mkdir(mode=0o700,exist_ok=True); _private_directory(tmp)
-    exe = (Path.home()/'.gemini/bin/agy').resolve(strict=True)
+    tmp = home / '.runtime-tmp'; tmp.mkdir(mode=0o700, exist_ok=True); _private_directory(tmp)
+    exe = (Path.home() / '.gemini/bin/agy').resolve(strict=True)
+    import pwd
+    real_userhome = Path(pwd.getpwuid(os.getuid()).pw_dir).resolve()
+    userhomes = {Path.home().resolve(), real_userhome}
+    accounts_root = home.parent.parent.resolve()
     roots = [home]
+    use_identity_only = (workspace is not None) and (not restrict_workspace)
     if workspace is not None:
-        import pwd
         work = Path(workspace).resolve(strict=True)
-        for userhome in {Path.home().resolve(), Path(pwd.getpwuid(os.getuid()).pw_dir).resolve()}:
-            private = [home.parent.parent, userhome/'.gemini', userhome/'.hermes', userhome/'Library',
-                       userhome/'.ssh', userhome/'.config', userhome/'.aws',
-                       userhome/'.gnupg', userhome/'.kube', userhome/'.docker',
-                       userhome/'.netrc', userhome/'.npmrc', userhome/'.pypirc',
-                       Path('/Library/Keychains')]
-            if not work.is_dir() or 'agy-accounts' in work.parts or any(_overlaps(work, p) for p in private):
-                raise ValueError('Choose a project folder separate from AGY credentials and Hermes profiles')
+        if not work.is_dir():
+            raise ValueError('Choose a project folder separate from AGY credentials and Hermes profiles')
+        if use_identity_only:
+            # Identity-only mode blocks Keychain, ~/.gemini, and agy-accounts at the kernel level,
+            # so Home (~) and normal directories are safe; only refuse running directly inside
+            # credential/account stores themselves.
+            for userhome in userhomes:
+                cred_dirs = (
+                    accounts_root,
+                    userhome / '.gemini',
+                    userhome / 'Library' / 'Keychains',
+                    Path('/Library/Keychains'),
+                )
+                if 'agy-accounts' in work.parts or any(_inside(work, p) for p in cred_dirs):
+                    raise ValueError('Choose a project folder separate from AGY credentials and Hermes profiles')
+        else:
+            for userhome in userhomes:
+                private = [accounts_root, userhome / '.gemini', userhome / '.hermes', userhome / 'Library',
+                           userhome / '.ssh', userhome / '.config', userhome / '.aws',
+                           userhome / '.gnupg', userhome / '.kube', userhome / '.docker',
+                           userhome / '.netrc', userhome / '.npmrc', userhome / '.pypirc',
+                           Path('/Library/Keychains')]
+                if 'agy-accounts' in work.parts or any(_overlaps(work, p) for p in private):
+                    raise ValueError('Choose a project folder separate from AGY credentials and Hermes profiles')
         roots.append(work)
-    # Use -D parameters rather than interpolating user paths in the sandbox language. No
-    # Keychain/LaunchServices Mach lookups or filesystem user-home grants. Google OAuth
-    # happens in the browser the human opens; only the official CLI sees their input.
-    areas = ' '.join('(subpath (param "ROOT%d"))' % i for i in range(len(roots)))
-    profile = '''(version 1)
+
+    if use_identity_only:
+        profile = '''(version 1)
+(allow default)
+(deny signal)
+(allow signal (target same-sandbox))
+(deny mach-lookup
+    (global-name "com.apple.SecurityServer")
+    (global-name "com.apple.securityd")
+    (global-name "com.apple.securityd.xpc")
+    (global-name "com.apple.secd")
+    (global-name-prefix "com.apple.security."))
+(deny file-read* file-write*
+    (subpath "/Library/Keychains")
+    (subpath (param "USER_KEYCHAINS"))
+    (subpath (param "USER_GEMINI"))
+    (subpath (param "ACCOUNTS_ROOT")))
+(allow file-read-metadata file-test-existence)
+(allow file-read* file-map-executable (literal (param "EXE")) (subpath (param "USER_GEMINI_BIN")))
+(allow file-read* file-write* file-map-executable (subpath (param "ROOT0")))
+'''
+        args = [
+            SANDBOX,
+            '-D', 'EXE=' + str(exe),
+            '-D', 'ROOT0=' + str(home),
+            '-D', 'ACCOUNTS_ROOT=' + str(accounts_root),
+            '-D', 'USER_GEMINI=' + str(real_userhome / '.gemini'),
+            '-D', 'USER_GEMINI_BIN=' + str(real_userhome / '.gemini' / 'bin'),
+            '-D', 'USER_KEYCHAINS=' + str(real_userhome / 'Library' / 'Keychains'),
+        ]
+    else:
+        # Use -D parameters rather than interpolating user paths in the sandbox language. No
+        # Keychain/LaunchServices Mach lookups or filesystem user-home grants. Google OAuth
+        # happens in the browser the human opens; only the official CLI sees their input.
+        areas = ' '.join('(subpath (param "ROOT%d"))' % i for i in range(len(roots)))
+        profile = '''(version 1)
 (deny default)
-(allow mach-bootstrap syscall* process-exec process-fork sysctl-read)
+(allow mach-bootstrap syscall* process-exec process-fork sysctl-read pseudo-tty)
 (allow signal (target same-sandbox))
 (allow file-read-metadata file-test-existence)
 (allow file-read-data (literal "/") (literal "/private/var/db/DarwinDirectory/local/recordStore.data"))
 (allow file-read* file-map-executable (subpath "/System") (subpath "/usr/lib") (subpath "/usr/share") (subpath "/usr/bin") (subpath "/bin") (subpath "/sbin") (subpath "/Library/Apple") (literal (param "EXE")) %s)
 (allow file-read* (subpath "/private/etc") (subpath "/dev") (subpath "/opt/homebrew/opt/ca-certificates") (subpath "/private/var/db/timezone"))
-(allow file-write* (literal "/dev/null") (literal "/dev/tty") %s)
+(allow file-write* (literal "/dev/null") (literal "/dev/tty") (literal "/dev/ptmx") (regex #"^/dev/ttys[0-9]+$") %s)
+(allow file-ioctl (literal "/dev/tty") (literal "/dev/ptmx") (regex #"^/dev/ttys[0-9]+$"))
 (allow network-outbound (literal "/private/var/run/mDNSResponder") (remote ip "*:*") (local ip "localhost:*"))
 (allow mach-lookup (global-name "com.apple.SystemConfiguration.DNSConfiguration"))
 (allow network-inbound (local ip "localhost:*"))
 (allow network-bind (local ip "localhost:*"))
 (allow mach-lookup (global-name "com.apple.trustd.agent") (global-name "com.apple.system.opendirectoryd.libinfo") (global-name "com.apple.SystemConfiguration.configd") (global-name "com.apple.dnssd.service") (global-name "com.apple.bsd.dirhelper"))
 ''' % (areas, areas)
-    args = [SANDBOX, '-D', 'EXE='+str(exe)]
-    for i, path in enumerate(roots):
-        args.extend(['-D', 'ROOT%d=%s' % (i,path)])
+        args = [SANDBOX, '-D', 'EXE=' + str(exe)]
+        for i, path in enumerate(roots):
+            args.extend(['-D', 'ROOT%d=%s' % (i, path)])
     env = {
         k: os.environ[k]
         for k in ('USER', 'LOGNAME', 'LANG', 'LC_ALL', 'LC_CTYPE', 'HTTPS_PROXY', 'HTTP_PROXY', 'ALL_PROXY', 'NO_PROXY')
@@ -89,7 +153,10 @@ def command(home, argv, *, workspace=None):
     if 'UTF-8' not in loc_blob and 'UTF8' not in loc_blob:
         env.setdefault('LANG', 'en_US.UTF-8')
         env.setdefault('LC_CTYPE', 'UTF-8')
-    env.update(HOME=str(home), CFFIXED_USER_HOME=str(home), TMPDIR=str(tmp), PATH='/usr/bin:/bin:/usr/sbin:/sbin')
+    effective_path = path_env if (use_identity_only and path_env) else (
+        os.environ.get('PATH', '/usr/bin:/bin:/usr/sbin:/sbin') if use_identity_only else '/usr/bin:/bin:/usr/sbin:/sbin'
+    )
+    env.update(HOME=str(home), CFFIXED_USER_HOME=str(home), TMPDIR=str(tmp), PATH=effective_path)
     return [*args, '-p', profile, str(exe), *argv], env
 
 

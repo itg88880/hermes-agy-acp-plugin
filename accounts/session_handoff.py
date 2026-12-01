@@ -544,7 +544,27 @@ def _parse_agy_binding(raw_cfg: Any) -> tuple[dict[str, Any], dict[str, Any], st
     return mc, agy_state, agy_sid, src_key
 
 
-def _validate_managed_workspace(dst_base: Path, raw_cwd: str) -> None:
+def _profile_sandbox_enabled(profile_path: Path | None) -> bool:
+    raw_env = os.environ.get("HERMES_AGY_SANDBOX")
+    if isinstance(raw_env, str) and raw_env.strip():
+        low = raw_env.strip().lower()
+        if low in ("1", "true", "yes", "on"):
+            return True
+        if low in ("0", "false", "no", "off"):
+            return False
+    if profile_path is not None:
+        cfg_file = Path(profile_path) / "config.yaml"
+        if cfg_file.is_file():
+            with contextlib.suppress(Exception):
+                import yaml
+                data = yaml.safe_load(cfg_file.read_text(encoding="utf-8", errors="replace")) or {}
+                entry = ((data.get("plugins") or {}).get("entries") or {}).get("agy-acp-spike")
+                if isinstance(entry, dict) and isinstance(entry.get("sandbox"), bool):
+                    return entry["sandbox"]
+    return True
+
+
+def _validate_managed_workspace(dst_base: Path, raw_cwd: str, *, profile_path: Path | None = None) -> None:
     """Enforce ``account_runtime.command`` workspace rules BEFORE migrating files or state.db."""
     cwd_text = str(raw_cwd or "").strip()
     if not cwd_text:
@@ -558,13 +578,33 @@ def _validate_managed_workspace(dst_base: Path, raw_cwd: str) -> None:
             "当前会话工作目录无效或不可访问，无法迁入受管账号；请切换到独立项目目录后新建会话。",
             status_code=400,
         ) from None
+    restrict_workspace = _profile_sandbox_enabled(profile_path)
     userhomes = {Path.home().resolve()}
     with contextlib.suppress(Exception):
         import pwd
         userhomes.add(Path(pwd.getpwuid(os.getuid()).pw_dir).resolve())
+    accounts_root = dst_base.parent.parent.resolve()
+    if not restrict_workspace:
+        for userhome in userhomes:
+            cred_dirs = (
+                accounts_root,
+                userhome / ".gemini",
+                userhome / "Library" / "Keychains",
+                Path("/Library/Keychains"),
+            )
+            if (
+                not work.is_dir()
+                or "agy-accounts" in work.parts
+                or any(work == p or p in work.parents for p in cred_dirs)
+            ):
+                raise HandoffError(
+                    "当前会话工作目录位于凭据或受管账号目录内，无法迁入；请在普通目录中新建会话后再切换账号。",
+                    status_code=400,
+                )
+        return
     for userhome in userhomes:
         private = [
-            dst_base.parent.parent.resolve(),
+            accounts_root,
             userhome / ".gemini",
             userhome / ".hermes",
             userhome / "Library",
@@ -892,7 +932,7 @@ def handoff_session(
         with _exclusive_turn_lease(profile_path, sid):
             # Precheck A08: managed workspace policy BEFORE touching files, state.db, or account selection.
             if canon_dst is not None:
-                _validate_managed_workspace(dst_base, str(agy_state.get("cwd") or db_cwd or "").strip())
+                _validate_managed_workspace(dst_base, str(agy_state.get("cwd") or db_cwd or "").strip(), profile_path=profile_path)
 
             # Precheck A09: refuse handoff while an active turn lease is running.
             if _has_active_turn(profile_path, sid, agy_sid):
@@ -991,7 +1031,7 @@ def handoff_session(
                             "prior_steps": int(c_agy_state.get("usage_step_offset") or 0),
                         }
                     if canon_dst is not None:
-                        _validate_managed_workspace(dst_base, str(c_agy_state.get("cwd") or c_db_cwd or "").strip())
+                        _validate_managed_workspace(dst_base, str(c_agy_state.get("cwd") or c_db_cwd or "").strip(), profile_path=profile_path)
 
                     c_src_home = None if c_src_key == "system" else account_usage._resolve_managed_home(
                         profile_path, c_src_key, homes_dir=getattr(store, "homes_dir", None),
