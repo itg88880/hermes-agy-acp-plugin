@@ -590,6 +590,7 @@ class _TrackedChild:
         "reg_record",
         "pending_tool_calls",
         "report_mirrored",
+        "host_wait_held",
     )
 
     def __init__(self, call_id: str, goal: str, role: str, started_at: float) -> None:
@@ -613,6 +614,7 @@ class _TrackedChild:
         self.reg_record: Optional[dict[str, Any]] = None
         self.pending_tool_calls: deque[tuple[str, str]] = deque()
         self.report_mirrored: bool = False
+        self.host_wait_held: bool = False
 
 
 class AgySubagentWatcher:
@@ -666,7 +668,36 @@ class AgySubagentWatcher:
             self._parent_path = _transcript_for(self._brain, s)
             self._parent_offset = 0
 
+    def _touch_parent_activity(self, note: str) -> None:
+        touch = getattr(self._agent, "_touch_activity", None)
+        if callable(touch):
+            try:
+                touch(note)
+            except Exception:
+                pass
+
+    def _begin_child_host_wait(self, child: _TrackedChild) -> None:
+        if child.host_wait_held:
+            return
+        try:
+            from ..core import approval_timer as _at
+            _at.begin_host_wait(self._parent_hermes_sid)
+            child.host_wait_held = True
+        except Exception:
+            pass
+
+    def _end_child_host_wait(self, child: _TrackedChild) -> None:
+        if not child.host_wait_held:
+            return
+        child.host_wait_held = False
+        try:
+            from ..core import approval_timer as _at
+            _at.end_host_wait(self._parent_hermes_sid)
+        except Exception:
+            pass
+
     def _emit(self, event_type: str, name: Optional[str], preview: Optional[str], **kwargs: Any) -> None:
+        self._touch_parent_activity(f"{event_type}: {preview or name or 'subagent'}")
         progress = getattr(self._agent, "tool_progress_callback", None)
         if not callable(progress):
             return
@@ -796,6 +827,7 @@ class AgySubagentWatcher:
                 self._thread = threading.Thread(target=self._run, daemon=True, name="agy-subagent-watch")
 
         if is_new and child_ref is not None:
+            self._begin_child_host_wait(child_ref)
             self._init_child_mirror(child_ref)
             if child_ref.child_sid and child_ref.db_ready:
                 _db_patch_child_model(self._db, child_ref.hermes_child_sid, child_ref.model, child_ref.child_sid)
@@ -902,6 +934,7 @@ class AgySubagentWatcher:
         if child.done:
             return
         child.done = True
+        self._end_child_host_wait(child)
         duration_s = round(max(0.1, time.monotonic() - child.started_at), 1)
         summary = ""
         if status == "completed" and child.last_reply_text:

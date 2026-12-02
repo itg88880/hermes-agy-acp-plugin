@@ -17,7 +17,7 @@
 | **多账号 macOS 沙箱隔离** | 每个托管账号独占 `0700` 目录与默认拒绝的 `sandbox-exec`（Seatbelt）沙箱，`HOME`/`CFFIXED_USER_HOME`/`TMPDIR` 完全隔离，阻断宿主 `~/.gemini` / `~/.hermes` / Keychain 跨账号串号；支持 `managed-only` 强制隔离模式 |
 | **零凭据窃取的原生登录** | 通过 `Terminal.app` + `env -i` 直接 TTY 交互运行 `agy acp --login`，插件永不截获 OAuth URL/Code；支持登录完成后自动核验、邮箱去重、以及弹窗关闭后重新打开自动结算 |
 | **无缝切号接力 + CAS 切换** | 支持两种切换方式：**「切换并接力本会话」**（原子 `sqlite3.backup` 无损迁移当前会话的 `conversations/<uuid>.db` 与 `brain/<uuid>` 到新账号沙箱，保留原轨迹与 thought signatures，5 分钟热窗内可跨号续吃隐式 KV 缓存，并按步数分段记账杜绝重复计费）或**「仅切默认」**（只影响新会话）；全局默认切换采用 SQLite 修订号 CAS 乐观锁 |
-| **实时额度、用量、成本与缓存热窗** | 桌面端底栏常驻 `AGY` 胶囊：显示当前会话账号短名、会员等级标签（`Ultra`/`Pro`/`Free`）、**5 分钟隐式 KV 缓存热窗圆点与倒计时**（绿/黄/灰）、5h/周余量；悬停深色卡片对齐展示单步/累计缓存命中率、账号累计/今日消耗（USD & CNY）及缓存节省金额 |
+| **实时额度、用量、成本与缓存热窗** | 桌面端底栏常驻 `AGY` 胶囊：显示当前会话账号短名、会员等级标签（`Ultra`/`Pro`/`Free`）、**5 分钟隐式 KV 缓存热窗圆点与倒计时**（绿/黄/灰）、5h/周余量；悬停深色卡片对齐展示单步/累计缓存命中率、账号本周期/今日/累计消耗（USD & CNY）及缓存节省金额 |
 | **递归子代理用量核算与删除留档** | 单遍解析主会话及嵌套 ACP 子代理 `transcript.jsonl`（BFS 深度 ≤4、最多 64 棵子树），汇总 `PLANNER_RESPONSE` token/费用/缓存节省，并同步接入官方定价表与实时汇率；删除或回滚会话前先写入持久化账本（`agy-usage-ledger.json`），历史统计不丢失 |
 | **Prompt Prefix 冻结与 KV 缓存保护** | 首轮送达系统指令与核心记忆后冻结第 1 页 `systemPrompt.append`（直至 `/compress` 刷新），动态上下文（Hindsight 记忆召回、规则、工具补充）后置到当轮消息末尾，避免中途变更击穿 150k+ 长上下文缓存 |
 | **ACP / Hermes 双子代理模式** | 面板一键切换子代理后端：`ACP` 模式复用 Antigravity 原生子代理并实时镜像进度到 Hermes 侧栏与 `state.db`；`Hermes` 模式通过每轮独立 Loopback MCP 桥接（`delegation_bridge.py`）调用 Hermes 原生委派与隔离工作树 |
@@ -59,9 +59,9 @@ flowchart LR
 ### 1. 桌面端状态栏与多账号管理面板 (`desktop/plugin.js` & `dashboard/plugin_api.py`)
 - **底栏状态胶囊**：
   - 自动按当前聚焦会话归属显示对应账号（而非盲目显示全局默认），包含账号短名、`Ultra`/`Pro`/`Free` 会员标识胶囊、5 分钟隐式缓存热窗圆点与剩余倒计时（`>90s` 绿色热窗、`≤90s` 琥珀色临期、冷却后灰色）及 Gemini / Claude·GPT 5h 与周额度百分比。
-  - **深色主题悬浮卡片**：与 Hermes Desktop 弹窗统一采用 `var(--ui-bg-elevated)` 卡片与对齐小三角，分区展示账号归属与隔离模式、各模型池重置倒计时、本会话缓存热窗（上步命中率 / 累计命中率）、账号累计消耗、今日消耗与累计缓存节省金额。
+  - **深色主题悬浮卡片**：与 Hermes Desktop 弹窗统一采用 `var(--ui-bg-elevated)` 卡片与对齐小三角，分区展示账号归属与隔离模式、各模型池重置倒计时、本会话缓存热窗（上步命中率 / 累计命中率）、账号本周期消耗、今日消耗、累计消耗与累计缓存节省金额。
 - **多账号管理弹窗（固定 `356px` 宽、列表可滚动）**：
-  - 顶部支持按模型池（`Gemini` / `Claude/GPT`）和统计周期（`累计` / `7天` / `今日`）切换视图；
+  - 顶部支持按模型池（`Gemini` / `Claude/GPT`）和统计周期（`本周期` / `今日` / `7天` / `累计`）切换视图；`本周期` 按各账号/模型池真实周重置周期（`reset_at - 7d` 至 `reset_at`，1 分钟精度切片；无重置时间时回退近 7 天）统计；
   - 每张账号卡展示 5h/周彩色进度条（`≤15%` 红、`≤40%` 黄、其余绿）、次要池摘要、可点击切换的本地会员标识（存储在 `~/.hermes/cache/agy-prefs.json`，不向 Google 发送任何额外接口请求）、Hermes 用量/折合人民币与缓存节省、以及紧凑模型标签（如 `Neon / Hydrogen +2`）；
   - 当当前账号余量 `<20%` 时自动高亮推荐**余量最高**的备用账号；
   - 底部提供 `ACP` / `Hermes` 子代理引擎实时切换开关与定价基准日期展示。
@@ -197,9 +197,9 @@ hermes plugins adopt agy-acp-spike
 | `HERMES_AGY_PREWARM` | 控制网关启动后是否后台预热空闲 `agy acp` 进程（仅在 `sandbox=false` 时生效） | 网关中当 `sandbox=false` 时开启 |
 | `HERMES_AGY_SESSION_POOL` | 启用/禁用按会话复用的 ACP 进程池（`true`/`false`） | 随 `pool_idle_ttl_seconds > 0` 自动启用 |
 | `HERMES_AGY_POOL_IDLE_TTL` | 进程池空闲进程回收 TTL（秒），设为 `0` 关闭进程池 | `300` |
-| `HERMES_AGY_IDLE_TIMEOUT` | 单轮 ACP 无活跃工具时的流式空闲超时（秒，下限 `5`） | `240` |
-| `HERMES_AGY_TOOL_IDLE_TIMEOUT` | `agy` 自身长耗时/后台工具执行期间的空闲超时（秒，不小于空闲超时且受硬上限封顶） | `600` |
-| `HERMES_AGY_MAX_TURN_TIMEOUT` | 单轮 ACP 最长运行硬上限（秒） | `1800` |
+| `HERMES_AGY_IDLE_TIMEOUT` | 单轮 ACP 无活跃工具时的流式空闲超时（秒，下限 `5`；传 `0`/`none` 关闭） | 无上限 |
+| `HERMES_AGY_TOOL_IDLE_TIMEOUT` | `agy` 自身长耗时/后台工具执行期间的空闲超时（秒，仅在启用空闲超时时生效） | 无上限 |
+| `HERMES_AGY_MAX_TURN_TIMEOUT` | 单轮 ACP 最长运行硬上限（秒；传 `0`/`none` 关闭） | 无上限 |
 | `HERMES_AGY_CLOUD_CODE_URL` | 自定义 Cloud Code 端点（未设置时依次回退 `CLOUD_CODE_URL` 与 macOS `launchctl getenv CLOUD_CODE_URL`） | 空 |
 | `HERMES_AGY_THOUGHT_TRANSLATE` | 覆盖配置开关思维链翻译（`true`/`false`） | `false` |
 | `HERMES_AGY_THOUGHT_TRANSLATE_ENGINE` | 翻译引擎（默认单引擎 `google`，可选 `edge`、`google-gtx`、`google-html` 或显式组合 `google/edge`） | `google` |

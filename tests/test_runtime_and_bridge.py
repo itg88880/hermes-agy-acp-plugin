@@ -2190,6 +2190,92 @@ class TestTimeoutToolIdlePoolAndTranscriptFixes(unittest.TestCase):
         self.assertEqual([r["role"] for r in rows], ["assistant", "tool", "user", "assistant", "tool"])
         self.assertEqual(rows[2]["content"], "我说的是网络流量加密")
 
+    def test_unbounded_turn_timeouts_by_default_and_explicit_zero_disable(self):
+        import math
+        with patch.dict(os.environ, {}, clear=False):
+            for k in ("HERMES_AGY_IDLE_TIMEOUT", "HERMES_AGY_TOOL_IDLE_TIMEOUT", "HERMES_AGY_MAX_TURN_TIMEOUT"):
+                os.environ.pop(k, None)
+            with patch("hermes_cli.config.load_config_readonly", return_value={"plugins": {"entries": {"agy-acp-spike": {}}}}):
+                cfg = acp_client.runtime_settings()
+            self.assertIsNone(cfg["idle_timeout_seconds"])
+            self.assertIsNone(cfg["tool_idle_timeout_seconds"])
+            self.assertIsNone(cfg["max_turn_seconds"])
+            self.assertIsNone(acp_client.turn_timeout_seconds())
+            self.assertEqual(host_tools._turn_ttl(), math.inf)
+            self.assertEqual(delegation_bridge._turn_ttl(), math.inf)
+
+            with patch(
+                "hermes_cli.config.load_config_readonly",
+                return_value={"plugins": {"entries": {"agy-acp-spike": {
+                    "idle_timeout_seconds": 0,
+                    "tool_idle_timeout_seconds": "none",
+                    "max_turn_seconds": "off",
+                }}}},
+            ):
+                cfg_zero = acp_client.runtime_settings()
+            self.assertIsNone(cfg_zero["idle_timeout_seconds"])
+            self.assertIsNone(cfg_zero["tool_idle_timeout_seconds"])
+            self.assertIsNone(cfg_zero["max_turn_seconds"])
+
+        # Unbounded session/prompt waits cleanly past 1000s without raising PromptTimedOut.
+        with tempfile.TemporaryDirectory() as tmp:
+            conn = acp_client.Connection(tmp, sandbox=False)
+            conn.proc = SimpleNamespace(stdin=io.BytesIO(), stdout=io.BytesIO(), pid=os.getpid(), poll=lambda: None, wait=lambda timeout=None: 0)
+            conn.send = lambda obj: None
+            clock = _FakeClock(10.0)
+            events = acp_client._Events(conn, None, None, None, on_activity=lambda _r: None)
+            events.sid = "s-unbounded"
+
+            def fake_receive(timeout=0.04):
+                if clock.t < 2000.0:
+                    clock.advance(400.0)
+                    return None
+                return {"id": 1, "result": {"stopReason": "end_turn"}}
+
+            conn.receive = fake_receive
+            with patch.object(acp_client.time, "monotonic", side_effect=clock):
+                stop = events.prompt("wait for subagents", lambda: False, None, max_timeout=None, tool_idle_timeout=None)
+            self.assertEqual(stop, "end_turn")
+
+            # Explicit user cancel still breaks out within CANCEL_GRACE even when unbounded.
+            clock2 = _FakeClock(10.0)
+            cancel_flag = [False]
+
+            def fake_receive_cancel(timeout=0.04):
+                cancel_flag[0] = True
+                clock2.advance(5.0)
+                return None
+
+            conn.receive = fake_receive_cancel
+            with patch.object(acp_client.time, "monotonic", side_effect=clock2):
+                with self.assertRaises(acp_client.PromptInterrupted):
+                    events.prompt("cancel me", lambda: cancel_flag[0], None, max_timeout=None, tool_idle_timeout=None)
+
+    def test_subagent_watcher_keeps_parent_activity_and_host_wait_without_leak(self):
+        subagent_watch = importlib.import_module(f"{_PKG_NAME}.subagents.subagent_watch")
+        touched: list[str] = []
+        emitted: list[str] = []
+        fake_agent = SimpleNamespace(
+            session_id="sess-watch-keepalive",
+            model="gemini-4-hydrogen",
+            _session_db=None,
+            _touch_activity=lambda note: touched.append(str(note)),
+            tool_progress_callback=lambda ev, *_a, **_kw: emitted.append(str(ev)),
+        )
+        watcher = subagent_watch.AgySubagentWatcher(
+            fake_agent,
+            parent_hermes_sid="sess-watch-keepalive",
+        )
+        try:
+            self.assertFalse(approval_timer.host_wait_active("sess-watch-keepalive"))
+            watcher.register("call_sub_1", goal="inspect apk", role="APK Verifier")
+            self.assertTrue(approval_timer.host_wait_active("sess-watch-keepalive"))
+            self.assertTrue(any("subagent.start" in x for x in touched))
+            self.assertIn("subagent.start", emitted)
+        finally:
+            watcher.finish_turn(cancelled=False)
+        self.assertFalse(approval_timer.host_wait_active("sess-watch-keepalive"))
+
 
 if __name__ == "__main__":
     unittest.main()

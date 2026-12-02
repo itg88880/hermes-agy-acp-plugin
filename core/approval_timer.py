@@ -26,6 +26,7 @@ from __future__ import annotations
 
 from contextlib import contextmanager
 import contextvars
+import math
 import threading
 
 #: Used only when ``approvals.timeout`` cannot be read (and for ``0``/negative values).
@@ -113,7 +114,7 @@ class Permits:
 
     def __init__(
         self,
-        timeout: float,
+        timeout: float | None = None,
         *,
         now,
         allowance: float | None = None,
@@ -125,21 +126,51 @@ class Permits:
     ):
         self._lock = threading.RLock()
         self._now = now
-        self.idle_window = float(timeout)
-        self.tool_idle_window = (
-            max(self.idle_window, float(tool_idle_window))
-            if tool_idle_window is not None
-            else self.idle_window
-        )
+        idle_val: float | None = None
+        if timeout is not None:
+            t_f = float(timeout)
+            if math.isfinite(t_f) and t_f > 0:
+                idle_val = t_f
+        self.idle_window = idle_val
+
+        hard_val: float | None = None
+        if max_timeout is not None:
+            m_f = float(max_timeout)
+            hard_val = m_f if (math.isfinite(m_f) and m_f > 0) else math.inf
+
         started_at = now()
         self._last_progress_at = started_at
-        self.deadline = started_at + self.idle_window
-        self._sliding = max_timeout is not None
-        self.hard_deadline = (
-            started_at + max(float(max_timeout), self.idle_window)
-            if self._sliding
-            else self.deadline
-        )
+        if self.idle_window is None:
+            self._sliding = False
+            self.tool_idle_window: float | None = None
+            self.hard_deadline = (
+                started_at + hard_val
+                if (hard_val is not None and math.isfinite(hard_val))
+                else math.inf
+            )
+            self.deadline = self.hard_deadline
+        else:
+            self.deadline = started_at + self.idle_window
+            if hard_val is None:
+                self._sliding = False
+                self.hard_deadline = self.deadline
+                self.tool_idle_window = self.idle_window
+            else:
+                self._sliding = True
+                self.hard_deadline = (
+                    started_at + max(hard_val, self.idle_window)
+                    if math.isfinite(hard_val)
+                    else math.inf
+                )
+                if tool_idle_window is not None:
+                    ti_f = float(tool_idle_window)
+                    self.tool_idle_window = (
+                        max(self.idle_window, ti_f)
+                        if (math.isfinite(ti_f) and ti_f > 0)
+                        else self.idle_window
+                    )
+                else:
+                    self.tool_idle_window = self.idle_window
         self.allowance = min(window(), MAX_CREDIT_S) if allowance is None else allowance
         self.spent = 0.0
         self.waiting_since: float | None = None
@@ -163,12 +194,22 @@ class Permits:
     def touch(self) -> None:
         """Slide the idle deadline forward on live upstream progress, up to ``hard_deadline``."""
         with self._lock:
-            if not self._sliding or self.late or self._sealed or self.waiting_since is not None:
+            if (
+                not self._sliding
+                or self.idle_window is None
+                or self.late
+                or self._sealed
+                or self.waiting_since is not None
+            ):
                 return
             current = self._now()
             self._last_progress_at = current
             if current < self.hard_deadline:
-                if self.tool_idle_window > self.idle_window and self.is_tool_active():
+                if (
+                    self.tool_idle_window is not None
+                    and self.tool_idle_window > self.idle_window
+                    and self.is_tool_active()
+                ):
                     self._active_tool_extended = True
                     self.deadline = min(
                         self.hard_deadline,
@@ -189,7 +230,12 @@ class Permits:
     def suspend_idle(self) -> bool:
         """Keep the idle window alive while a host tool or active ACP tool call is executing, capped by ``hard_deadline``."""
         with self._lock:
-            if self.late or self._sealed or self.waiting_since is not None:
+            if (
+                self.late
+                or self._sealed
+                or self.waiting_since is not None
+                or self.idle_window is None
+            ):
                 return False
             if self.is_host_wait_active():
                 if self._sliding:
@@ -198,7 +244,12 @@ class Permits:
                         self._last_progress_at = current
                         self.deadline = min(self.hard_deadline, max(self.deadline, current + self.idle_window))
                 return True
-            if self._sliding and self.tool_idle_window > self.idle_window and self.is_tool_active():
+            if (
+                self._sliding
+                and self.tool_idle_window is not None
+                and self.tool_idle_window > self.idle_window
+                and self.is_tool_active()
+            ):
                 self._active_tool_extended = True
                 target = min(self.hard_deadline, self._last_progress_at + self.tool_idle_window)
                 if target > self.deadline:
@@ -245,8 +296,16 @@ class Permits:
             self.hard_deadline += credit
             if not stopped and within_allowance and answered < self.deadline:
                 self._last_progress_at = answered
-                if self._sliding and answered < self.hard_deadline:
-                    win = self.tool_idle_window if (self.tool_idle_window > self.idle_window and self.is_tool_active()) else self.idle_window
+                if self._sliding and self.idle_window is not None and answered < self.hard_deadline:
+                    win = (
+                        self.tool_idle_window
+                        if (
+                            self.tool_idle_window is not None
+                            and self.tool_idle_window > self.idle_window
+                            and self.is_tool_active()
+                        )
+                        else self.idle_window
+                    )
                     self.deadline = min(self.hard_deadline, max(self.deadline, answered + win))
                 return True
             self.late = True

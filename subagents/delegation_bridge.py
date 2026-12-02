@@ -26,6 +26,7 @@ from dataclasses import dataclass
 import hashlib
 import json
 import logging
+import math
 import os
 import re
 import secrets
@@ -198,7 +199,10 @@ def _is_full_access(agent) -> bool:
 def _turn_ttl() -> float:
     try:
         from ..core.acp_client import turn_timeout_seconds
-        return max(float(_TURN_TTL), float(turn_timeout_seconds()))
+        val = turn_timeout_seconds()
+        if val is None:
+            return math.inf
+        return max(float(_TURN_TTL), float(val))
     except Exception:
         return float(_TURN_TTL)
 

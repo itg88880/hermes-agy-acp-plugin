@@ -91,6 +91,7 @@ import hashlib
 import inspect
 import json
 import logging
+import math
 import re
 import secrets
 from collections.abc import Mapping
@@ -115,7 +116,10 @@ _TURN_TTL = 600
 def _turn_ttl() -> float:
     try:
         from .acp_client import turn_timeout_seconds
-        return max(float(_TURN_TTL), float(turn_timeout_seconds()))
+        val = turn_timeout_seconds()
+        if val is None:
+            return math.inf
+        return max(float(_TURN_TTL), float(val))
     except Exception:
         return float(_TURN_TTL)
 #: One result larger than this is trimmed for the ACP frame, with a marker (the full text stays in

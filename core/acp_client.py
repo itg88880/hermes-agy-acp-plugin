@@ -5,6 +5,7 @@ from collections.abc import Mapping
 import importlib
 import json
 import logging
+import math
 import os
 import re
 from pathlib import Path
@@ -28,9 +29,9 @@ logger = logging.getLogger(__name__)
 _PERMISSION = 'session/request_permission'
 _ELICITATION = 'elicitation/create'
 
-DEFAULT_IDLE_TIMEOUT = 240.0
-DEFAULT_TOOL_IDLE_TIMEOUT = 600.0
-DEFAULT_TURN_TIMEOUT = 1800.0
+DEFAULT_IDLE_TIMEOUT = None
+DEFAULT_TOOL_IDLE_TIMEOUT = None
+DEFAULT_TURN_TIMEOUT = None
 DEFAULT_POOL_IDLE_TTL = 300.0
 CANCEL_GRACE = 8.0
 _MAX_POOL_ENTRIES = 8
@@ -198,6 +199,27 @@ def _sibling(name):
     return importlib.import_module(f'{subpkg}.{name}')
 
 
+def _optional_timeout(raw, default, *, floor=1.0):
+    """Parse an optional timeout in seconds; ``0``, negative, ``inf``, or ``none``/``off`` disables the cap."""
+    if raw is None:
+        return default
+    if isinstance(raw, bool):
+        return None if raw is False else default
+    if isinstance(raw, str):
+        folded = raw.strip().lower()
+        if not folded:
+            return default
+        if folded in ('0', 'none', 'off', 'false', 'unlimited', 'inf', 'infinite'):
+            return None
+    try:
+        val = float(raw)
+    except (TypeError, ValueError):
+        return default
+    if not math.isfinite(val) or val <= 0:
+        return None
+    return max(float(floor), val)
+
+
 def _positive_float(raw, default, *, floor=1.0):
     if raw is None or isinstance(raw, bool):
         return float(default)
@@ -262,17 +284,20 @@ def runtime_settings():
         entry = {}
 
     idle_raw = os.environ.get('HERMES_AGY_IDLE_TIMEOUT', entry.get('idle_timeout_seconds'))
-    idle_timeout = _positive_float(idle_raw, DEFAULT_IDLE_TIMEOUT, floor=5.0)
+    idle_timeout = _optional_timeout(idle_raw, DEFAULT_IDLE_TIMEOUT, floor=5.0)
 
     max_raw = os.environ.get('HERMES_AGY_MAX_TURN_TIMEOUT', entry.get('max_turn_seconds'))
-    max_turn = max(idle_timeout, _positive_float(max_raw, DEFAULT_TURN_TIMEOUT, floor=idle_timeout))
+    max_turn = _optional_timeout(max_raw, DEFAULT_TURN_TIMEOUT, floor=idle_timeout or 5.0)
+    if idle_timeout is not None and max_turn is not None and max_turn < idle_timeout:
+        max_turn = idle_timeout
 
     tool_idle_raw = os.environ.get('HERMES_AGY_TOOL_IDLE_TIMEOUT', entry.get('tool_idle_timeout_seconds'))
-    tool_idle_default = min(max_turn, max(idle_timeout, DEFAULT_TOOL_IDLE_TIMEOUT))
-    tool_idle_timeout = min(
-        max_turn,
-        max(idle_timeout, _positive_float(tool_idle_raw, tool_idle_default, floor=idle_timeout)),
-    )
+    if idle_timeout is None:
+        tool_idle_timeout = None
+    else:
+        tool_idle_timeout = _optional_timeout(tool_idle_raw, DEFAULT_TOOL_IDLE_TIMEOUT, floor=idle_timeout)
+        if tool_idle_timeout is not None and max_turn is not None:
+            tool_idle_timeout = min(max_turn, tool_idle_timeout)
 
     pool_env = _optional_bool(os.environ.get('HERMES_AGY_SESSION_POOL'))
     pool_cfg = _optional_bool(entry.get('session_pool'))
@@ -757,7 +782,7 @@ class Connection:
                     if offset > 0:
                         self.close()
                     raise PromptInterrupted('cancelled during send' if offset > 0 else 'cancelled before send', cancel_acked=False)
-                if deadline is not None:
+                if deadline is not None and math.isfinite(deadline):
                     rem = deadline - time.monotonic()
                     if rem <= 0:
                         if offset > 0:
@@ -1023,7 +1048,8 @@ class Connection:
             if primary is None:
                 ca = _cancel_timestamp()
                 if ca is not None:
-                    dl = max(dl, ca + CANCEL_GRACE)
+                    cancel_dl = ca + CANCEL_GRACE
+                    dl = cancel_dl if not math.isfinite(dl) else max(dl, cancel_dl)
             return dl
 
         try:
@@ -1132,12 +1158,20 @@ class Connection:
                 raise PromptInterrupted('agy did not acknowledge cancellation', cancel_acked=False)
             if permits.late:
                 raise TimeoutError(f'{method}: the permission card was answered too late to use')
-            if max_timeout is not None and time.monotonic() >= permits.hard_deadline:
-                raise TimeoutError(f'{method}: ACP max turn deadline exceeded ({int(max_timeout)}s)')
-            if max_timeout is not None:
-                if getattr(permits, '_active_tool_extended', False) and permits.tool_idle_window > permits.idle_window:
+            if math.isfinite(permits.hard_deadline) and time.monotonic() >= permits.hard_deadline:
+                if max_timeout is not None and math.isfinite(float(max_timeout)):
+                    raise TimeoutError(f'{method}: ACP max turn deadline exceeded ({int(max_timeout)}s)')
+                raise TimeoutError(f'{method}: ACP deadline exceeded')
+            if permits._sliding:
+                if (
+                    getattr(permits, '_active_tool_extended', False)
+                    and permits.tool_idle_window is not None
+                    and permits.idle_window is not None
+                    and permits.tool_idle_window > permits.idle_window
+                ):
                     raise TimeoutError(f'{method}: ACP active-tool idle deadline exceeded ({int(permits.tool_idle_window)}s)')
-                raise TimeoutError(f'{method}: ACP idle deadline exceeded ({int(timeout)}s)')
+                if permits.idle_window is not None:
+                    raise TimeoutError(f'{method}: ACP idle deadline exceeded ({int(permits.idle_window)}s)')
             raise TimeoutError(f'{method}: ACP deadline exceeded')
         if 'error' in primary:
             raise RpcFailure(method, primary['error'])
@@ -1686,6 +1720,8 @@ class _Events:
             req_kw = {'steering': steering} if steering else {}
             if max_timeout is not None:
                 req_kw['max_timeout'] = max_timeout
+            elif timeout is not None:
+                req_kw['max_timeout'] = math.inf
             if tool_idle_timeout is not None:
                 req_kw['tool_idle_timeout'] = tool_idle_timeout
             if cancelled is not None:
@@ -2872,8 +2908,8 @@ def compact_session(*, cwd, session_id, full_access=False, on_usage=None, cancel
         raise ValueError('no active agy session to compact')
     evict_pooled_session(session_id)
     cfg = runtime_settings()
-    compact_idle = max(150.0, cfg['idle_timeout_seconds'])
-    compact_max = max(300.0, cfg['max_turn_seconds'])
+    compact_idle = None if cfg['idle_timeout_seconds'] is None else max(150.0, cfg['idle_timeout_seconds'])
+    compact_max = None if cfg['max_turn_seconds'] is None else max(300.0, cfg['max_turn_seconds'])
     with Connection(cwd, full_access=full_access, managed_home=managed_home) as client:
         events = _Events(client, on_usage, None, None)
         _open(client, events, session_id)
