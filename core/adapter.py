@@ -920,6 +920,32 @@ def _build_projected_tool_messages(recorded: list[dict[str, Any]]) -> list[dict[
     return out
 
 
+def _append_projected_assistant_row(out: list[dict[str, Any]], row: dict[str, Any]) -> None:
+    """Append an assistant row, coalescing consecutive tool-less assistant rows to prevent alternation violations."""
+    if out and out[-1].get("role") == "assistant" and not out[-1].get("tool_calls"):
+        prev = out[-1]
+        prev_content = str(prev.get("content") or "").strip()
+        next_content = str(row.get("content") or "").strip()
+        if prev_content and next_content:
+            merged_content = f"{prev_content}\n\n{next_content}"
+        else:
+            merged_content = prev_content or next_content
+        prev_reasoning = str(prev.get("reasoning") or prev.get("reasoning_content") or "").strip()
+        next_reasoning = str(row.get("reasoning") or row.get("reasoning_content") or "").strip()
+        if prev_reasoning and next_reasoning:
+            merged_reasoning = f"{prev_reasoning}\n\n{next_reasoning}"
+        else:
+            merged_reasoning = prev_reasoning or next_reasoning
+        merged = dict(row)
+        merged["content"] = merged_content
+        if merged_reasoning:
+            merged["reasoning"] = merged_reasoning
+            merged["reasoning_content"] = merged_reasoning
+        out[-1] = merged
+        return
+    out.append(row)
+
+
 def _build_projected_step_messages(
     step_groups: list[dict[str, Any]],
     recorded_tools: dict[str, dict[str, Any]],
@@ -974,7 +1000,7 @@ def _build_projected_step_messages(
                 if reasoning:
                     solo_row["reasoning"] = reasoning
                     solo_row["reasoning_content"] = reasoning
-                out.append(solo_row)
+                _append_projected_assistant_row(out, solo_row)
             continue
         asst_row: dict[str, Any] = {
             "role": "assistant",
@@ -985,14 +1011,18 @@ def _build_projected_step_messages(
         if reasoning:
             asst_row["reasoning"] = reasoning
             asst_row["reasoning_content"] = reasoning
-        out.append(asst_row)
+        _append_projected_assistant_row(out, asst_row)
         out.extend(tool_rows)
     # Append any ungrouped tool records as a safety net.
     leftover = [v for k, v in recorded_tools.items() if k not in seen_ids]
     if leftover:
-        out.extend(_build_projected_tool_messages(leftover))
+        for row in _build_projected_tool_messages(leftover):
+            if row.get("role") == "assistant":
+                _append_projected_assistant_row(out, row)
+            else:
+                out.append(row)
     if dropped_tool_count > 0:
-        out.append({
+        _append_projected_assistant_row(out, {
             "role": "assistant",
             "content": (
                 f"[{dropped_tool_count} additional tool call(s) omitted from persisted history "
@@ -1592,6 +1622,10 @@ def _run_turn_inner(agent: Any, request: Any) -> dict[str, Any]:
             stopped["partial_streamed"] = True
             with suppress(Exception):
                 agent._agy_partial_interrupted = (str(getattr(request, "session_id", "") or ""), partial)
+        if pending_commentary:
+            tail_commentary = _consume_pending_commentary()
+            if tail_commentary:
+                step_groups.append({"reasoning": "", "commentary": tail_commentary, "call_ids": []})
         projected = _build_projected_step_messages(
             step_groups, recorded_tools, dropped_tool_count=dropped_tools[0],
         )
@@ -1616,7 +1650,8 @@ def _run_turn_inner(agent: Any, request: Any) -> dict[str, Any]:
             with suppress(Exception):
                 subagent_watcher.finish_turn(cancelled=True)
             subagent_watcher = None
-        _close_bridges()
+        if not getattr(exc, "pooled_after", False):
+            _close_bridges()
         _flush_pending_usage()
         logger.warning("agy acp: turn failed: %s", type(exc).__name__, exc_info=True)
         written = bool(delivery.get("prompt_sent"))
@@ -1668,6 +1703,10 @@ def _run_turn_inner(agent: Any, request: Any) -> dict[str, Any]:
         partial = _with_partial(note)
         if partial:
             payload["final_response"] = partial
+        if pending_commentary:
+            tail_commentary = _consume_pending_commentary()
+            if tail_commentary:
+                step_groups.append({"reasoning": "", "commentary": tail_commentary, "call_ids": []})
         projected = _build_projected_step_messages(
             step_groups, recorded_tools, dropped_tool_count=dropped_tools[0],
         )
@@ -1864,6 +1903,10 @@ def _run_turn_inner(agent: Any, request: Any) -> dict[str, Any]:
     ):
         if steer[bucket]:
             outcome[key] = "\n".join(steer[bucket])
+    if pending_commentary:
+        tail_commentary = _consume_pending_commentary()
+        if tail_commentary and tail_commentary != visible_final.strip():
+            step_groups.append({"reasoning": "", "commentary": tail_commentary, "call_ids": []})
     projected = _build_projected_step_messages(
         step_groups, recorded_tools, dropped_tool_count=dropped_tools[0],
     )

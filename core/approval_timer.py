@@ -120,11 +120,19 @@ class Permits:
         max_timeout: float | None = None,
         host_wait_key: str | None = None,
         host_wait_probe=None,
+        tool_idle_window: float | None = None,
+        active_tool_probe=None,
     ):
         self._lock = threading.RLock()
         self._now = now
         self.idle_window = float(timeout)
+        self.tool_idle_window = (
+            max(self.idle_window, float(tool_idle_window))
+            if tool_idle_window is not None
+            else self.idle_window
+        )
         started_at = now()
+        self._last_progress_at = started_at
         self.deadline = started_at + self.idle_window
         self._sliding = max_timeout is not None
         self.hard_deadline = (
@@ -137,10 +145,20 @@ class Permits:
         self.waiting_since: float | None = None
         self.late = False
         self._sealed = False
+        self._active_tool_extended = False
         self._host_wait_key = str(
             current_host_wait_scope() if host_wait_key is None else host_wait_key
         )
         self._host_wait_probe = host_wait_probe
+        self._active_tool_probe = active_tool_probe
+
+    def is_tool_active(self) -> bool:
+        if callable(self._active_tool_probe):
+            try:
+                return bool(self._active_tool_probe())
+            except Exception:
+                return False
+        return False
 
     def touch(self) -> None:
         """Slide the idle deadline forward on live upstream progress, up to ``hard_deadline``."""
@@ -148,8 +166,17 @@ class Permits:
             if not self._sliding or self.late or self._sealed or self.waiting_since is not None:
                 return
             current = self._now()
+            self._last_progress_at = current
             if current < self.hard_deadline:
-                self.deadline = min(self.hard_deadline, max(self.deadline, current + self.idle_window))
+                if self.tool_idle_window > self.idle_window and self.is_tool_active():
+                    self._active_tool_extended = True
+                    self.deadline = min(
+                        self.hard_deadline,
+                        max(self.deadline, current + self.tool_idle_window),
+                    )
+                else:
+                    self._active_tool_extended = False
+                    self.deadline = min(self.hard_deadline, current + self.idle_window)
 
     def is_host_wait_active(self) -> bool:
         if callable(self._host_wait_probe):
@@ -160,17 +187,24 @@ class Permits:
         return host_wait_active(self._host_wait_key)
 
     def suspend_idle(self) -> bool:
-        """Keep the idle window alive while a host tool call is executing, capped by ``hard_deadline``."""
+        """Keep the idle window alive while a host tool or active ACP tool call is executing, capped by ``hard_deadline``."""
         with self._lock:
             if self.late or self._sealed or self.waiting_since is not None:
                 return False
-            if not self.is_host_wait_active():
-                return False
-            if self._sliding:
-                current = self._now()
-                if current < self.hard_deadline:
-                    self.deadline = min(self.hard_deadline, max(self.deadline, current + self.idle_window))
-            return True
+            if self.is_host_wait_active():
+                if self._sliding:
+                    current = self._now()
+                    if current < self.hard_deadline:
+                        self._last_progress_at = current
+                        self.deadline = min(self.hard_deadline, max(self.deadline, current + self.idle_window))
+                return True
+            if self._sliding and self.tool_idle_window > self.idle_window and self.is_tool_active():
+                self._active_tool_extended = True
+                target = min(self.hard_deadline, self._last_progress_at + self.tool_idle_window)
+                if target > self.deadline:
+                    self.deadline = target
+                return True
+            return False
 
     def seal_primary(self, grace_s: float = 3.0) -> None:
         """Seal the primary turn deadline once the primary reply has arrived."""
@@ -210,8 +244,10 @@ class Permits:
             self.deadline += credit
             self.hard_deadline += credit
             if not stopped and within_allowance and answered < self.deadline:
+                self._last_progress_at = answered
                 if self._sliding and answered < self.hard_deadline:
-                    self.deadline = min(self.hard_deadline, max(self.deadline, answered + self.idle_window))
+                    win = self.tool_idle_window if (self.tool_idle_window > self.idle_window and self.is_tool_active()) else self.idle_window
+                    self.deadline = min(self.hard_deadline, max(self.deadline, answered + win))
                 return True
             self.late = True
             self.deadline = max(self.deadline, answered + LATE_GRACE_S)

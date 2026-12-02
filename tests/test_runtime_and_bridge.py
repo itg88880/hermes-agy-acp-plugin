@@ -43,6 +43,7 @@ host_context = importlib.import_module(f"{_PKG_NAME}.core.host_context")
 host_tools = importlib.import_module(f"{_PKG_NAME}.core.host_tools")
 host_tools_transport = importlib.import_module(f"{_PKG_NAME}.core.host_tools_transport")
 native_usage = importlib.import_module(f"{_PKG_NAME}.core.native_usage")
+delegation_bridge = importlib.import_module(f"{_PKG_NAME}.subagents.delegation_bridge")
 account_runtime = importlib.import_module(f"{_PKG_NAME}.accounts.account_runtime")
 
 
@@ -1803,6 +1804,240 @@ class TestTurnCoreAuditRegressions(unittest.TestCase):
             self.assertEqual(u_big["input_tokens"], 120)
             self.assertEqual(u_big["output_tokens"], 30)
             self.assertEqual(compacted_big, [501])
+
+
+class TestTimeoutToolIdlePoolAndTranscriptFixes(unittest.TestCase):
+    def test_active_tool_extends_idle_window_resets_on_finish_and_reports_active_tool(self):
+        clock = _FakeClock(100.0)
+        tool_active = [True]
+        permits = approval_timer.Permits(
+            5.0,
+            now=clock,
+            max_timeout=50.0,
+            tool_idle_window=20.0,
+            active_tool_probe=lambda: tool_active[0],
+        )
+        # While active tool is running, idle deadline extends to last_progress + 20s (not 5s, not infinite).
+        clock.advance(6.0)
+        self.assertTrue(permits.suspend_idle())
+        self.assertAlmostEqual(permits.deadline, 120.0)
+        self.assertTrue(permits._active_tool_extended)
+        # Advancing further without new upstream progress does NOT slide past last_progress + 20s.
+        clock.advance(10.0)  # t=116
+        self.assertTrue(permits.suspend_idle())
+        self.assertAlmostEqual(permits.deadline, 120.0)
+        # Once tool completes and upstream touches, idle window resets back to 5s.
+        tool_active[0] = False
+        permits.touch()
+        self.assertAlmostEqual(permits.deadline, 121.0)
+        self.assertFalse(permits._active_tool_extended)
+
+        # End-to-end Connection.request reports active-tool deadline and active tool hint.
+        with tempfile.TemporaryDirectory() as tmp:
+            conn = acp_client.Connection(tmp, sandbox=False)
+            conn.proc = SimpleNamespace(stdin=io.BytesIO(), stdout=io.BytesIO(), pid=os.getpid(), poll=lambda: None, wait=lambda timeout=None: 0)
+            conn.send = lambda obj: None
+            clock2 = _FakeClock(10.0)
+            events = acp_client._Events(conn, None, None, None, on_activity=lambda _r: None)
+            events.sid = "s-tool-idle"
+            events.in_prompt = True
+            started_frame = {
+                "jsonrpc": "2.0",
+                "method": "session/update",
+                "params": {
+                    "sessionId": "s-tool-idle",
+                    "update": {
+                        "sessionUpdate": "tool_call",
+                        "toolCallId": "call_bg_1",
+                        "kind": "execute",
+                        "name": "run_command",
+                        "title": "ssh router bench",
+                        "status": "in_progress",
+                        "rawInput": {"CommandLine": "ssh root@192.168.100.1 bench"},
+                    },
+                },
+            }
+            cancel_reply = {"id": 1, "result": {"stopReason": "cancelled"}}
+            sent_first = [False]
+
+            def fake_receive(timeout=0.04):
+                if not sent_first[0]:
+                    sent_first[0] = True
+                    return started_frame
+                if clock2.t < 31.0:
+                    clock2.advance(7.0)  # steps past idle=5s (17, 24, 31 > 10+20)
+                    return None
+                return cancel_reply
+
+            conn.receive = fake_receive
+            with patch.object(acp_client.time, "monotonic", side_effect=clock2):
+                with self.assertRaises(acp_client.PromptTimedOut) as ctx:
+                    conn.request(
+                        "session/prompt",
+                        {"sessionId": "s-tool-idle", "prompt": []},
+                        handle=events.handle,
+                        timeout=5.0,
+                        tool_idle_timeout=20.0,
+                        max_timeout=60.0,
+                    )
+            self.assertTrue(ctx.exception.cancel_acked)
+            self.assertIn("ACP active-tool idle deadline exceeded (20s)", str(ctx.exception))
+            self.assertIn("Active tool(s): terminal", str(ctx.exception))
+            self.assertTrue(ctx.exception.active_tools)
+
+    def test_tool_call_update_never_chops_prose_or_wipes_active_tools_or_partial_on_cancel(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            conn = acp_client.Connection(tmp, sandbox=False)
+            segments: list[str] = []
+            chunks: list[str] = []
+            events = acp_client._Events(
+                conn, None, chunks.append, None,
+                on_activity=lambda _r: None,
+                on_segment_end=segments.append,
+            )
+            events.sid = "s-seg"
+            events.in_prompt = True
+
+            # Start two background tools t0 and t1
+            events.handle({"method": "session/update", "params": {"sessionId": "s-seg", "update": {
+                "sessionUpdate": "tool_call", "toolCallId": "t0", "kind": "execute", "status": "in_progress"}}})
+            events.handle({"method": "session/update", "params": {"sessionId": "s-seg", "update": {
+                "sessionUpdate": "tool_call", "toolCallId": "t1", "kind": "execute", "status": "in_progress"}}})
+            self.assertEqual(events._active_tools, {"t0", "t1"})
+
+            # Model streams prose with backticks while t0 completes mid-sentence
+            events.handle({"method": "session/update", "params": {"sessionId": "s-seg", "update": {
+                "sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "实测 `ss -ulnmp"}}}})
+            # t1 MUST remain active even after agent_message_chunk arrived!
+            self.assertEqual(events._active_tools, {"t0", "t1"})
+            events.handle({"method": "session/update", "params": {"sessionId": "s-seg", "update": {
+                "sessionUpdate": "tool_call_update", "toolCallId": "t0", "kind": "execute", "status": "completed"}}})
+            events.handle({"method": "session/update", "params": {"sessionId": "s-seg", "update": {
+                "sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "` 已确认"}}}})
+
+            # Mid-sentence tool_call_update must NOT have closed a segment
+            self.assertEqual(segments, [])
+            self.assertEqual("".join(events.pieces), "实测 `ss -ulnmp` 已确认")
+            self.assertEqual(events._active_tools, {"t1"})
+
+            # During cancel cleanup, a failed/new tool update must also NOT close segment
+            events._in_cancel_cleanup = True
+            events.handle({"method": "session/update", "params": {"sessionId": "s-seg", "update": {
+                "sessionUpdate": "tool_call_update", "toolCallId": "t1", "kind": "execute", "status": "failed"}}})
+            events._in_cancel_cleanup = False
+            self.assertEqual(segments, [])
+            self.assertEqual(events._active_tools, set())
+
+            # Starting a brand-new tool t2 DOES close the prior text segment cleanly
+            events.handle({"method": "session/update", "params": {"sessionId": "s-seg", "update": {
+                "sessionUpdate": "tool_call", "toolCallId": "t2", "kind": "execute", "status": "in_progress"}}})
+            self.assertEqual(segments, ["实测 `ss -ulnmp` 已确认"])
+
+    def test_timeout_acked_keeps_warm_pool_and_skips_closing_bridges(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            acp_client.evict_all_pooled_sessions()
+            try:
+                fake_conn = SimpleNamespace(
+                    cwd=str(Path(tmp).resolve()),
+                    alive=lambda: True,
+                    close=lambda: None,
+                    drain_idle=lambda _h: True,
+                    _last_exchange_dirty_steer=False,
+                )
+                hello = {"protocolVersion": 1, "agentInfo": {"name": "Antigravity ACP Server", "version": "1.5.20"}, "agentCapabilities": {}}
+                seed_ev = acp_client._Events(fake_conn, None, None, None)
+                seed_ev.sid = "s-warm-to"
+                rs = dict(
+                    idle_timeout_seconds=10.0,
+                    tool_idle_timeout_seconds=30.0,
+                    max_turn_seconds=60.0,
+                    session_pool=True,
+                    pool_idle_ttl_seconds=300.0,
+                    sandbox=False,
+                    include_default_customizations=False,
+                    cloud_code_url="",
+                )
+                entry = acp_client._PooledSession(
+                    sid="s-warm-to",
+                    client=fake_conn,
+                    exe=str(Path.home() / ".gemini/bin/agy"),
+                    cwd=str(Path(tmp).resolve()),
+                    full_access=False,
+                    managed_home=None,
+                    mcp_signature=acp_client._mcp_signature(None),
+                    hello=hello,
+                    append_meta=None,
+                    elicitation_advertised=False,
+                    events=seed_ev,
+                    idle_deadline=time.monotonic() + 300.0,
+                    applied_model="m1",
+                    applied_thought=None,
+                    sandbox=False,
+                    cloud_code_url="",
+                    proxy_sig=acp_client._proxy_signature(),
+                    generation=acp_client._POOL.generation(),
+                    include_default_customizations=False,
+                )
+                self.assertTrue(acp_client._POOL.checkin(entry))
+
+                # 1. Clean cancelled_acked timeout keeps the warm process in _POOL
+                with patch.object(acp_client, "runtime_settings", return_value=rs), \
+                     patch.object(
+                         acp_client._Events,
+                         "prompt",
+                         side_effect=acp_client.PromptTimedOut("timed out", cancel_acked=True, late_outcome="cancelled_acked"),
+                     ):
+                    with self.assertRaises(acp_client.PromptTimedOut) as ctx:
+                        acp_client.chat_turn(text="hi", cwd=tmp, session_id="s-warm-to", model="m1")
+                self.assertTrue(ctx.exception.pooled_after)
+                self.assertTrue(acp_client.has_pooled_session("s-warm-to"))
+
+                # 2. Adapter does NOT close MCP bridges when exc.pooled_after is True
+                closed_bridges: list[str] = []
+                agent = SimpleNamespace(
+                    _session_db=None, provider="agy-acp", session_id="hs-warm",
+                    _interrupt_requested=False, _fire_stream_delta=lambda _t: None,
+                )
+                req = SimpleNamespace(text="go", cwd=tmp, session_id="hs-warm", model="m1", has_prior_assistant_turns=False)
+
+                def fake_chat_pooled_to(**kwargs):
+                    kwargs["delivery"]["prompt_sent"] = True
+                    kwargs["on_text"]("阶段汇报仍在运行")
+                    raise acp_client.PromptTimedOut("timed out", cancel_acked=True, late_outcome="cancelled_acked", pooled_after=True)
+
+                with patch.dict(os.environ, {"HERMES_HOME": tmp}), \
+                     patch.object(adapter, "_resolve_binary", return_value="/bin/agy"), \
+                     patch.object(account_runtime, "route_for_turn", return_value=("system", None)), \
+                     patch.object(host_tools, "_settings", return_value=(None, {}, False)), \
+                     patch.object(host_tools, "host_tools_mcp", lambda a, r, **_k: nullcontext([])), \
+                     patch.object(host_tools, "close_session_mcp", side_effect=lambda sid: closed_bridges.append(sid)), \
+                     patch.object(delegation_bridge, "close_session_mcp", side_effect=lambda sid: closed_bridges.append(sid)), \
+                     patch.object(host_context, "prepare", return_value=host_context.Plan(append=None, current_row_id="r1", watermark={})), \
+                     patch.object(acp_client, "chat_turn", side_effect=fake_chat_pooled_to):
+                    out = adapter.run_turn(agent, req)
+                self.assertEqual(closed_bridges, [])
+                self.assertIn("阶段汇报仍在运行", out["final_response"])
+                self.assertEqual(out["delivery_state"], "cancelled_acked")
+            finally:
+                acp_client.evict_all_pooled_sessions()
+
+    def test_projected_step_messages_coalesce_consecutive_assistant_rows_and_keep_pending_commentary(self):
+        recorded = {
+            "c1": {"call_id": "c1", "name": "terminal", "args": {"command": "ls"}, "result": "ok", "closed": True},
+            "c2": {"call_id": "c2", "name": "terminal", "args": {"command": "pwd"}, "result": "/tmp", "closed": True},
+        }
+        step_groups = [
+            {"reasoning": "r0", "commentary": "", "call_ids": ["c1"]},
+            {"reasoning": "", "commentary": "正在跑后台对照测试", "call_ids": []},
+            {"reasoning": "r2", "commentary": "准备下一步", "call_ids": ["c2"]},
+        ]
+        rows = adapter._build_projected_step_messages(step_groups, recorded)
+        # Must be strict alternation: assistant(c1) -> tool(c1) -> assistant(merged commentary + c2) -> tool(c2)
+        self.assertEqual([r["role"] for r in rows], ["assistant", "tool", "assistant", "tool"])
+        self.assertIn("正在跑后台对照测试", rows[2]["content"])
+        self.assertIn("准备下一步", rows[2]["content"])
+        self.assertEqual(rows[2]["reasoning"], "r2")
+        self.assertEqual(rows[2]["finish_reason"], "tool_calls")
 
 
 if __name__ == "__main__":

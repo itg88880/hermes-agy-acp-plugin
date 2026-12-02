@@ -28,8 +28,9 @@ logger = logging.getLogger(__name__)
 _PERMISSION = 'session/request_permission'
 _ELICITATION = 'elicitation/create'
 
-DEFAULT_IDLE_TIMEOUT = 120.0
-DEFAULT_TURN_TIMEOUT = 600.0
+DEFAULT_IDLE_TIMEOUT = 240.0
+DEFAULT_TOOL_IDLE_TIMEOUT = 600.0
+DEFAULT_TURN_TIMEOUT = 1800.0
 DEFAULT_POOL_IDLE_TTL = 300.0
 CANCEL_GRACE = 3.0
 _MAX_POOL_ENTRIES = 4
@@ -266,6 +267,13 @@ def runtime_settings():
     max_raw = os.environ.get('HERMES_AGY_MAX_TURN_TIMEOUT', entry.get('max_turn_seconds'))
     max_turn = max(idle_timeout, _positive_float(max_raw, DEFAULT_TURN_TIMEOUT, floor=idle_timeout))
 
+    tool_idle_raw = os.environ.get('HERMES_AGY_TOOL_IDLE_TIMEOUT', entry.get('tool_idle_timeout_seconds'))
+    tool_idle_default = min(max_turn, max(idle_timeout, DEFAULT_TOOL_IDLE_TIMEOUT))
+    tool_idle_timeout = min(
+        max_turn,
+        max(idle_timeout, _positive_float(tool_idle_raw, tool_idle_default, floor=idle_timeout)),
+    )
+
     pool_env = _optional_bool(os.environ.get('HERMES_AGY_SESSION_POOL'))
     pool_cfg = _optional_bool(entry.get('session_pool'))
     session_pool = pool_env if pool_env is not None else pool_cfg
@@ -298,6 +306,7 @@ def runtime_settings():
 
     return {
         'idle_timeout_seconds': idle_timeout,
+        'tool_idle_timeout_seconds': tool_idle_timeout,
         'max_turn_seconds': max_turn,
         'session_pool': session_pool,
         'pool_idle_ttl_seconds': pool_idle_ttl,
@@ -429,7 +438,7 @@ class PromptTimedOut(PromptOutcomeUnknown):
     ``late_outcome`` distinguishes ``cancelled_acked`` / ``completed_late`` / ``rpc_error`` / ``unknown``.
     """
 
-    def __init__(self, message, *, cancel_acked=False, late_outcome=None):
+    def __init__(self, message, *, cancel_acked=False, late_outcome=None, pooled_after=False, active_tools=()):
         super().__init__(message)
         self.cancel_acked = bool(cancel_acked)
         if late_outcome is not None:
@@ -437,6 +446,8 @@ class PromptTimedOut(PromptOutcomeUnknown):
         else:
             self.late_outcome = 'cancelled_acked' if self.cancel_acked else 'unknown'
         self.cancel_outcome = 'cancelled' if self.late_outcome == 'cancelled_acked' else self.late_outcome
+        self.pooled_after = bool(pooled_after)
+        self.active_tools = tuple(active_tools or ())
 
 
 class PromptInterrupted(InterruptedError):
@@ -842,11 +853,11 @@ class Connection:
         return key
 
     def request(self, method, params, *, handle=None, tick=None, timeout=25, max_timeout=None,
-                steering=None, should_cancel=None, on_sending=None):
+                tool_idle_timeout=None, steering=None, should_cancel=None, on_sending=None):
         try:
             result = self._exchange(method, params, handle=handle, tick=tick, timeout=timeout,
-                                    max_timeout=max_timeout, steering=steering,
-                                    should_cancel=should_cancel, on_sending=on_sending)
+                                    max_timeout=max_timeout, tool_idle_timeout=tool_idle_timeout,
+                                    steering=steering, should_cancel=should_cancel, on_sending=on_sending)
             if method == 'session/prompt' and (not isinstance(result, dict) or not isinstance(result.get('stopReason'), str)):
                 raise ValueError('no prompt completion receipt')
             return result
@@ -867,6 +878,12 @@ class Connection:
                     cancel_acked=False,
                     late_outcome='unknown',
                 ) from None
+            owner = getattr(handle, '__self__', None)
+            active_tool_hints = (
+                owner.active_tool_summaries()
+                if (owner is not None and hasattr(owner, 'active_tool_summaries'))
+                else ()
+            )
             acked = self._cancel_after_timeout(params, handle)
             late_outcome = getattr(self, '_last_cancel_outcome', 'cancelled_acked' if acked else 'unknown')
             if acked:
@@ -877,10 +894,12 @@ class Connection:
                 confirm = 'agy returned an error instead of confirming cancellation'
             else:
                 confirm = 'agy did not confirm the stop'
+            tool_note = f" Active tool(s): {'; '.join(active_tool_hints[:2])}." if active_tool_hints else ''
             raise PromptTimedOut(
-                f'AGY turn timed out ({exc}); Hermes sent session/cancel and {confirm}. Not replayed.',
+                f'AGY turn timed out ({exc}); Hermes sent session/cancel and {confirm}.{tool_note} Not replayed.',
                 cancel_acked=acked,
                 late_outcome=late_outcome,
+                active_tools=active_tool_hints,
             ) from None
         except (EOFError, OSError, ValueError, KeyError, TypeError) as exc:
             if method != 'session/prompt':
@@ -903,6 +922,8 @@ class Connection:
         if key is None or not sid:
             return False
         owner = getattr(handle, '__self__', None)
+        if owner is not None:
+            owner._in_cancel_cleanup = True
         try:
             self.send({'method': 'session/cancel', 'params': {'sessionId': sid}})
             deadline = time.monotonic() + wait
@@ -939,6 +960,8 @@ class Connection:
         except (EOFError, OSError, ValueError):
             return False
         finally:
+            if owner is not None:
+                owner._in_cancel_cleanup = False
             if owner is not None and hasattr(owner, 'flush_burst'):
                 try:
                     owner.flush_burst()
@@ -961,12 +984,20 @@ class Connection:
         permits.settle()
         return handled
 
-    def _exchange(self, method, params, *, handle, tick, timeout, max_timeout=None, steering=None,
-                  should_cancel=None, on_sending=None):
+    def _exchange(self, method, params, *, handle, tick, timeout, max_timeout=None, tool_idle_timeout=None,
+                  steering=None, should_cancel=None, on_sending=None):
         self._exchange_sent_started = False
         self._exchange_send_finished = False
-        permits = _sibling('approval_timer').Permits(timeout, now=time.monotonic, max_timeout=max_timeout)
+        self._last_exchange_dirty_steer = False
         owner = getattr(handle, '__self__', None)  # the ``_Events`` that writes permission answers
+        tool_probe = (lambda: bool(owner._active_tools)) if owner is not None else None
+        permits = _sibling('approval_timer').Permits(
+            timeout,
+            now=time.monotonic,
+            max_timeout=max_timeout,
+            tool_idle_window=tool_idle_timeout,
+            active_tool_probe=tool_probe,
+        )
         if owner is not None:
             owner.permits = permits
 
@@ -1066,6 +1097,7 @@ class Connection:
                 # close the dirty connection so it is never returned to the session pool.
                 self.close()
         finally:
+            self._last_exchange_dirty_steer = bool(steering and steering.pending)
             if steering:
                 steering.finish()
             if owner is not None:
@@ -1082,6 +1114,8 @@ class Connection:
             if max_timeout is not None and time.monotonic() >= permits.hard_deadline:
                 raise TimeoutError(f'{method}: ACP max turn deadline exceeded ({int(max_timeout)}s)')
             if max_timeout is not None:
+                if getattr(permits, '_active_tool_extended', False) and permits.tool_idle_window > permits.idle_window:
+                    raise TimeoutError(f'{method}: ACP active-tool idle deadline exceeded ({int(permits.tool_idle_window)}s)')
                 raise TimeoutError(f'{method}: ACP idle deadline exceeded ({int(timeout)}s)')
             raise TimeoutError(f'{method}: ACP deadline exceeded')
         if 'error' in primary:
@@ -1232,6 +1266,8 @@ class _Events:
         self._text_chars = 0
         self._primary_sealed = False
         self._cancel_at = None
+        self._in_cancel_cleanup = False
+        self._last_chunk_mono = None
 
     def seal_primary(self):
         self.flush_burst()
@@ -1245,6 +1281,43 @@ class _Events:
         if self._gen_started_mono is not None:
             self._gen_accum_s += max(0.0, time.monotonic() - self._gen_started_mono)
             self._gen_started_mono = None
+
+    def _note_chunk_gen_clock(self):
+        now = time.monotonic()
+        if not self._active_tools:
+            self._last_chunk_mono = now
+            self._resume_gen_clock()
+            return
+        # While a background tool is running, only count active streaming intervals (<=4s),
+        # never minutes of tool-wait silence following a progress commentary update.
+        self._pause_gen_clock()
+        prev = self._last_chunk_mono
+        if prev is not None:
+            dt = now - prev
+            if 0.0 < dt <= 4.0:
+                self._gen_accum_s += dt
+        self._last_chunk_mono = now
+
+    def active_tool_summaries(self):
+        if not self._active_tools:
+            return ()
+        out = []
+        calls = getattr(self.activity, 'calls', None)
+        if isinstance(calls, dict):
+            for st in calls.values():
+                if not isinstance(st, dict) or st.get('closed'):
+                    continue
+                name = str(st.get('name') or 'tool').strip()
+                preview = str(st.get('preview') or '').strip()
+                if len(preview) > 80:
+                    preview = preview[:79].rstrip() + '…'
+                label = f'{name} ({preview})' if preview and preview != name else name
+                if label and label not in out:
+                    out.append(label)
+        if not out:
+            for tc_id in sorted(self._active_tools):
+                out.append(str(tc_id)[:40])
+        return tuple(out)
 
     def flush_burst(self):
         if self._primary_sealed:
@@ -1385,12 +1458,18 @@ class _Events:
                 return True
             if self.in_prompt and kind in ('tool_call', 'tool_call_update', 'plan'):
                 if kind in ('tool_call', 'tool_call_update'):
-                    self._close_segment_before_tool()
                     tc_id = str(u.get('toolCallId') or '')
-                    tc_status = str(u.get('status') or '')
+                    tc_status = str(u.get('status') or '').strip().lower()
+                    is_terminal = tc_status in ('completed', 'failed', 'cancelled')
+                    is_new_tool = (
+                        (kind == 'tool_call' and (not tc_id or tc_id not in self._tool_calls_seen))
+                        or (kind == 'tool_call_update' and bool(tc_id) and tc_id not in self._tool_calls_seen and not is_terminal)
+                    )
+                    if is_new_tool and not self._in_cancel_cleanup:
+                        self._close_segment_before_tool()
                     if tc_id:
                         self._tool_calls_seen.add(tc_id)
-                    if tc_status in ('completed', 'failed', 'cancelled'):
+                    if is_terminal:
                         if tc_id:
                             self._active_tools.discard(tc_id)
                         self._resume_gen_clock()
@@ -1409,8 +1488,7 @@ class _Events:
                 if content.get('type') == 'text' and isinstance(content.get('text'), str):
                     txt = content['text']
                     if txt:
-                        self._active_tools.clear()
-                        self._resume_gen_clock()
+                        self._note_chunk_gen_clock()
                         if self._first_chunk_epoch is None:
                             self._first_chunk_epoch = time.time()
                         self._text_chars += len(txt)
@@ -1419,8 +1497,7 @@ class _Events:
                 content = u.get('content') or {}
                 if content.get('type') == 'text' and isinstance(content.get('text'), str) and content['text']:
                     txt = content['text']
-                    self._active_tools.clear()
-                    self._resume_gen_clock()
+                    self._note_chunk_gen_clock()
                     if self._first_chunk_epoch is None:
                         self._first_chunk_epoch = time.time()
                     self._thought_chars += len(txt)
@@ -1531,8 +1608,8 @@ class _Events:
                 self.client.send({'id': msg['id'], 'error': {'code': -32601, 'message': 'Unsupported ACP client method'}})
         return 'compact' in (self.commands or ())
 
-    def prompt(self, prompt_blocks, cancelled, timeout, *, max_timeout=None, take_steer=None,
-               on_steer_failure=None, mark_sent=None):
+    def prompt(self, prompt_blocks, cancelled, timeout, *, max_timeout=None, tool_idle_timeout=None,
+               take_steer=None, on_steer_failure=None, mark_sent=None):
         """Run the turn. ``prompt_blocks`` is the ready content list (text first) — a plain string
         keeps the exact text-only payload it always had.
 
@@ -1573,6 +1650,8 @@ class _Events:
             req_kw = {'steering': steering} if steering else {}
             if max_timeout is not None:
                 req_kw['max_timeout'] = max_timeout
+            if tool_idle_timeout is not None:
+                req_kw['tool_idle_timeout'] = tool_idle_timeout
             if cancelled is not None:
                 req_kw['should_cancel'] = cancelled
             if mark_sent:
@@ -2246,6 +2325,7 @@ def _chat_turn_impl(*, text, cwd, session_id=None, on_text=None, on_permission=N
 
     cfg = runtime_settings()
     idle_timeout = cfg['idle_timeout_seconds']
+    tool_idle_timeout = cfg.get('tool_idle_timeout_seconds')
     max_timeout = cfg['max_turn_seconds']
     pool_ttl = cfg['pool_idle_ttl_seconds']
     pool_flag = cfg['session_pool']
@@ -2336,6 +2416,7 @@ def _chat_turn_impl(*, text, cwd, session_id=None, on_text=None, on_permission=N
             _LAST_TURN_DIAG.model = current
             before_step = _before_prompt_watermark(sid)
             stop = events.prompt(prepared['blocks'], cancelled, idle_timeout, max_timeout=max_timeout,
+                                 tool_idle_timeout=tool_idle_timeout,
                                  take_steer=take_steer, on_steer_failure=on_steer_failure, mark_sent=mark_sent)
             result, _ = finish_turn(sid, current, stop, events, pooled=False, before_step=before_step)
             return result
@@ -2409,8 +2490,26 @@ def _chat_turn_impl(*, text, cwd, session_id=None, on_text=None, on_permission=N
             _LAST_TURN_DIAG.model = current
             before_step = _before_prompt_watermark(entry.sid)
             stop = events.prompt(prepared['blocks'], cancelled, idle_timeout, max_timeout=max_timeout,
+                                 tool_idle_timeout=tool_idle_timeout,
                                  take_steer=take_steer, on_steer_failure=on_steer_failure, mark_sent=mark_sent)
             result, official_error = finish_turn(entry.sid, current, stop, events, pooled=True, before_step=before_step)
+        except PromptTimedOut as exc:
+            can_keep = (
+                exc.cancel_acked
+                and exc.late_outcome == 'cancelled_acked'
+                and not getattr(entry.client, '_last_exchange_dirty_steer', False)
+                and entry.client.alive()
+            )
+            if can_keep:
+                entry.sync_from(events, time.monotonic() + pool_ttl,
+                                applied_model=current, applied_thought=thought_level)
+                if _POOL.checkin(entry):
+                    exc.pooled_after = True
+                    _LAST_TURN_DIAG.pooled_after = True
+                    raise
+            _POOL.release_checked_out(entry.sid)
+            _close_entries_async([entry])
+            raise
         except BaseException:
             _POOL.release_checked_out(entry.sid)
             _close_entries_async([entry])
@@ -2454,6 +2553,9 @@ def _chat_turn_impl(*, text, cwd, session_id=None, on_text=None, on_permission=N
         client.__enter__()
 
     tracked_sid = None
+    hello = None
+    current = None
+    events = None
 
     def _on_session_tracked(bound_sid):
         nonlocal tracked_sid
@@ -2474,9 +2576,51 @@ def _chat_turn_impl(*, text, cwd, session_id=None, on_text=None, on_permission=N
         _LAST_TURN_DIAG.model = current
         before_step = _before_prompt_watermark(sid)
         stop = events.prompt(prepared['blocks'], cancelled, idle_timeout, max_timeout=max_timeout,
+                             tool_idle_timeout=tool_idle_timeout,
                              take_steer=take_steer, on_steer_failure=on_steer_failure, mark_sent=mark_sent)
         keep_warm = _is_poolable_peer(hello, pool_flag) and client.alive()
         result, official_error = finish_turn(sid, current, stop, events, pooled=keep_warm, before_step=before_step)
+    except PromptTimedOut as exc:
+        can_keep = (
+            exc.cancel_acked
+            and exc.late_outcome == 'cancelled_acked'
+            and not getattr(client, '_last_exchange_dirty_steer', False)
+            and client.alive()
+            and bool(tracked_sid)
+            and events is not None
+            and _is_poolable_peer(hello, pool_flag)
+        )
+        if can_keep:
+            warm = _PooledSession(
+                sid=tracked_sid,
+                client=client,
+                exe=exe_str,
+                cwd=resolved_cwd,
+                full_access=full_access is True,
+                managed_home=norm_home,
+                mcp_signature=mcp_sig,
+                hello=hello,
+                append_meta=prepared.get('append_meta'),
+                elicitation_advertised=elicitation_adv,
+                events=events,
+                idle_deadline=time.monotonic() + pool_ttl,
+                pool_scope=scope_id,
+                on_evict=on_pool_evict,
+                applied_model=current,
+                applied_thought=thought_level,
+                sandbox=sandbox_flag,
+                cloud_code_url=cc_url,
+                proxy_sig=proxy_sig,
+                generation=turn_generation,
+                include_default_customizations=inc_cust_flag,
+            )
+            if _POOL.checkin(warm):
+                exc.pooled_after = True
+                _LAST_TURN_DIAG.pooled_after = True
+                raise
+        _POOL.release_checked_out(tracked_sid or session_id)
+        client.close()
+        raise
     except BaseException:
         _POOL.release_checked_out(tracked_sid or session_id)
         client.close()
@@ -2532,6 +2676,7 @@ def chat_turn(**kwargs):
     _LAST_TURN_DIAG.pool_hit = False
     _LAST_TURN_DIAG.prewarm_hit = False
     _LAST_TURN_DIAG.prompt_sent = False
+    _LAST_TURN_DIAG.pooled_after = False
     sid = kwargs.get('session_id')
     try:
         was_pooled = bool(sid and sid in pooled_session_ids())
@@ -2565,11 +2710,13 @@ def chat_turn(**kwargs):
             diag_model = getattr(_LAST_TURN_DIAG, 'model', None)
             pool_hit = bool(getattr(_LAST_TURN_DIAG, 'pool_hit', False))
             prewarm_hit = bool(getattr(_LAST_TURN_DIAG, 'prewarm_hit', False))
+            pooled_after_diag = bool(getattr(_LAST_TURN_DIAG, 'pooled_after', False))
             _LAST_TURN_DIAG.events = None
             _LAST_TURN_DIAG.model = None
             _LAST_TURN_DIAG.pool_hit = False
             _LAST_TURN_DIAG.prewarm_hit = False
             _LAST_TURN_DIAG.prompt_sent = False
+            _LAST_TURN_DIAG.pooled_after = False
             if pool_hit:
                 pool = 'hit'
             elif prewarm_hit:
@@ -2599,7 +2746,7 @@ def chat_turn(**kwargs):
                 _ms(t0, time.time()), _ms(t0, started), _ms(started, first),
                 f'{float(gen):.2f}' if isinstance(gen, (int, float)) else '-',
                 usage.get('output_tokens', '-'), usage.get('tool_calls', '-'),
-                bool((result or {}).get('pooled')),
+                bool((result or {}).get('pooled') or pooled_after_diag),
             )
         except Exception:
             pass
