@@ -123,11 +123,11 @@ flowchart LR
 # 推荐：追踪 main 分支（桌面端「插件」页会自动检测新提交并提示一键升级）
 hermes plugins install itg88880/hermes-agy-acp-plugin
 
-# 可选：锁定到指定稳定提交（Hermes v0.23.5 起 --ref 必须传入 40 位完整 commit SHA，传标签如 v0.4.5 会校验报错退出 1）
+# 可选：锁定到指定稳定提交（Hermes v0.23.5 起 --ref 必须传入 40 位完整 commit SHA，传标签如 v0.4.6 会校验报错退出 1）
 hermes plugins install itg88880/hermes-agy-acp-plugin --ref <40位完整commit_SHA>
 
-# 查看指定版本（如 0.4.5）或 main 分支对应的 40 位 commit SHA：
-git ls-remote https://github.com/itg88880/hermes-agy-acp-plugin.git refs/tags/v0.4.5^{} refs/heads/main
+# 查看指定版本（如 0.4.6）或 main 分支对应的 40 位 commit SHA：
+git ls-remote https://github.com/itg88880/hermes-agy-acp-plugin.git refs/tags/v0.4.6^{} refs/heads/main
 ```
 
 ### 升级与检查更新
