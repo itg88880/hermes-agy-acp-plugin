@@ -163,9 +163,29 @@ const shortAccountTag = (email, label) => {
 const POLL_BACKOFF_MS = [1_500, 3_000, 6_000, 12_000, 30_000]
 const MAX_FAST_POLLS = 12
 const MAX_LOGIN_POLL_ERRORS = 10
+const MAX_RESET_WAIT_MS = 6 * 60 * 60_000
 const pollState = new WeakMap()
+const liveQuotaScopes = new Set()
+const liveRosterScopes = new Set()
+const markLiveQuota = (connection, profile) => liveQuotaScopes.add(scopeKey(connection, profile))
+const markLiveRoster = (connection, profile) => liveRosterScopes.add(scopeKey(connection, profile))
 
-const pendingBackoffInterval = (query, isPendingData, normalInterval = FIVE_MIN) => {
+const nextResetDelayMs = (groups, nowMs = Date.now()) => {
+  if (!Array.isArray(groups) || !groups.length) return false
+  let earliest = Infinity
+  for (const g of groups) {
+    for (const w of g?.windows || []) {
+      if (!w || (typeof w.remaining === 'number' && w.remaining >= 1)) continue
+      const t = w.reset_at ? Date.parse(w.reset_at) : NaN
+      if (Number.isFinite(t) && t < earliest) earliest = t
+    }
+  }
+  if (!Number.isFinite(earliest)) return false
+  const delta = earliest - nowMs + 3_000
+  return Math.max(5_000, Math.min(MAX_RESET_WAIT_MS, delta))
+}
+
+const pendingBackoffInterval = (query, isPendingData, normalInterval = false) => {
   if (!isPendingData) {
     pollState.delete(query)
     return normalInterval
@@ -183,21 +203,27 @@ const pendingBackoffInterval = (query, isPendingData, normalInterval = FIVE_MIN)
   return POLL_BACKOFF_MS[Math.min(entry.polls, POLL_BACKOFF_MS.length - 1)]
 }
 
-const rosterQueryOptions = (ctx, connection, profile, enabled = true) => ({
-  queryKey: ['agy-acp-spike', 'accounts', connection, profile],
-  queryFn: () => ctx.rest('/accounts', {timeoutMs: 25_000}),
-  enabled,
-  staleTime: FIVE_MIN,
-  gcTime: FIVE_MIN,
-  refetchInterval: q => {
-    const list = q.state.data?.accounts
-    const pending = Array.isArray(list) && list.some(a => a.status === 'pending' || a.status === 'stale')
-    return pendingBackoffInterval(q, pending, FIVE_MIN)
-  },
-  refetchIntervalInBackground: false,
-  retry: false,
-  refetchOnWindowFocus: true
-})
+const rosterQueryOptions = (ctx, connection, profile, enabled = true) => {
+  const scope = scopeKey(connection, profile)
+  return {
+    queryKey: ['agy-acp-spike', 'accounts', connection, profile],
+    queryFn: () => {
+      const live = liveRosterScopes.delete(scope)
+      return ctx.rest(live ? '/accounts' : '/accounts?cached=1', {timeoutMs: 25_000})
+    },
+    enabled,
+    staleTime: Infinity,
+    gcTime: FIVE_MIN,
+    refetchInterval: q => {
+      const list = q.state.data?.accounts
+      const pending = Array.isArray(list) && list.some(a => a.status === 'pending' || a.status === 'stale')
+      return pendingBackoffInterval(q, pending, false)
+    },
+    refetchIntervalInBackground: false,
+    retry: false,
+    refetchOnWindowFocus: false
+  }
+}
 
 const isClientHttpError = error => {
   const status = Number(error?.status ?? error?.statusCode ?? error?.response?.status)
@@ -505,16 +531,22 @@ function Chip({ctx, connection, profile, sessionId, runtimeId}) {
   const [selected, select] = React.useState(() => ctx.storage.get('quotaGroup', 'Gemini Models'))
   const [usageScope, setUsageScope] = React.useState(() => ctx.storage.get('usageScope', 'all'))
   const titleId = React.useId()
+  const scope = scopeKey(connection, profile)
   const query = useQuery({
     queryKey: ['agy-acp-spike', 'plan-quota', connection, profile],
-    queryFn: () => ctx.rest('/quota', {timeoutMs: 20_000}),
-    staleTime: FIVE_MIN,
+    queryFn: () => {
+      const live = liveQuotaScopes.delete(scope)
+      return ctx.rest(live ? '/quota' : '/quota?cached=1', {timeoutMs: 20_000})
+    },
+    staleTime: Infinity,
     refetchInterval: q => {
       const st = q.state.data?.status
-      return pendingBackoffInterval(q, st === 'pending' || st === 'stale', FIVE_MIN)
+      if (st === 'pending' || st === 'stale') return pendingBackoffInterval(q, true, false)
+      pollState.delete(q)
+      return nextResetDelayMs(q.state.data?.groups)
     },
     refetchIntervalInBackground: false,
-    retry: false, refetchOnWindowFocus: true
+    retry: false, refetchOnWindowFocus: false
   })
   // The default route answers /quota. A conversation that already ran on an
   // account keeps it, so the chip's numbers must come from the binding below.
@@ -557,6 +589,8 @@ function Chip({ctx, connection, profile, sessionId, runtimeId}) {
     const off = state.busy.listen((busy, wasBusy) => {
       if (busy || !wasBusy || !matches()) return
       // Refresh per-account usage counters and this session's binding + cache heat after every turn.
+      markLiveRoster(connection, profile)
+      markLiveQuota(connection, profile)
       queryClient.invalidateQueries({queryKey: ['agy-acp-spike', 'accounts', connection, profile], exact: true})
       queryClient.invalidateQueries({queryKey: ['agy-acp-spike', 'plan-quota', connection, profile], exact: true})
       const filter = {queryKey: bindingKey, exact: true}
@@ -671,7 +705,15 @@ function Chip({ctx, connection, profile, sessionId, runtimeId}) {
           jsx('button', {
             type: 'button',
             'data-agy-quota-retry': '',
-            onClick: e => { e.stopPropagation(); query.refetch(); if (bound) roster.refetch() },
+            onClick: e => {
+              e.stopPropagation()
+              markLiveQuota(connection, profile)
+              query.refetch()
+              if (bound) {
+                markLiveRoster(connection, profile)
+                roster.refetch()
+              }
+            },
             style: {flexShrink: 0, textDecoration: 'underline', cursor: 'pointer', color: 'var(--ui-text-primary)', background: 'transparent', border: 'none', padding: 0, fontSize: '10.5px'},
             children: '重试'
           }, 'qerr-r')
@@ -744,7 +786,10 @@ function Chip({ctx, connection, profile, sessionId, runtimeId}) {
       ]}, 'r-foot')
     ]
   })
-  const invalidateQuota = () => queryClient.invalidateQueries({queryKey: ['agy-acp-spike', 'plan-quota', connection, profile]})
+  const invalidateQuota = () => {
+    markLiveQuota(connection, profile)
+    return queryClient.invalidateQueries({queryKey: ['agy-acp-spike', 'plan-quota', connection, profile]})
+  }
   const scoped = vars =>
     host.state?.connectionId?.get?.() === vars.connection &&
     host.state?.profile?.get?.() === vars.profile &&
@@ -788,6 +833,8 @@ function Chip({ctx, connection, profile, sessionId, runtimeId}) {
           accounts: nextAccounts
         }
       })
+      markLiveRoster(vars.connection, vars.profile)
+      markLiveQuota(vars.connection, vars.profile)
       queryClient.invalidateQueries({queryKey: ['agy-acp-spike', 'accounts', vars.connection, vars.profile]})
       queryClient.invalidateQueries({queryKey: ['agy-acp-spike', 'plan-quota', vars.connection, vars.profile]})
       if (data?.handoff?.changed) applyBoundAccountCache(vars, data.handoff.account_id || vars.accountId, data.handoff.label || vars.label)
@@ -821,6 +868,8 @@ function Chip({ctx, connection, profile, sessionId, runtimeId}) {
       const targetSid = vars.handoffSessionId || vars.expectedSessionId
       if (detail?.error === 'handoff_failed_after_select' || detail?.select?.applied === true) {
         setConflictLock(null)
+        markLiveRoster(vars.connection, vars.profile)
+        markLiveQuota(vars.connection, vars.profile)
         queryClient.invalidateQueries({queryKey: ['agy-acp-spike', 'accounts', vars.connection, vars.profile]})
         queryClient.invalidateQueries({queryKey: ['agy-acp-spike', 'plan-quota', vars.connection, vars.profile]})
         if (targetSid) {
@@ -844,6 +893,8 @@ function Chip({ctx, connection, profile, sessionId, runtimeId}) {
       }
       if (conflictOf(error)) {
         setConflictLock({connection: vars.connection, profile: vars.profile, revision: vars.revision})
+        markLiveRoster(vars.connection, vars.profile)
+        markLiveQuota(vars.connection, vars.profile)
         queryClient.invalidateQueries({queryKey: ['agy-acp-spike', 'accounts', vars.connection, vars.profile]})
         queryClient.invalidateQueries({queryKey: ['agy-acp-spike', 'plan-quota', vars.connection, vars.profile]})
         if (targetSid) {
@@ -873,6 +924,8 @@ function Chip({ctx, connection, profile, sessionId, runtimeId}) {
         body: {session_id: vars.handoffSessionId, account_id: vars.accountId}
       })
       if (data?.changed) applyBoundAccountCache(vars, data.account_id || vars.accountId, data.label || vars.label)
+      markLiveRoster(vars.connection, vars.profile)
+      markLiveQuota(vars.connection, vars.profile)
       queryClient.invalidateQueries({queryKey: ['agy-acp-spike', 'accounts', vars.connection, vars.profile]})
       queryClient.invalidateQueries({queryKey: ['agy-acp-spike', 'plan-quota', vars.connection, vars.profile]})
       if (data?.changed) invalidateDefaultModelOptions(queryClient, vars)
@@ -894,6 +947,8 @@ function Chip({ctx, connection, profile, sessionId, runtimeId}) {
         if (vars.handoffSessionId) {
           applyBoundAccountCache(vars, detail.account_id || vars.accountId, vars.label)
         }
+        markLiveRoster(vars.connection, vars.profile)
+        markLiveQuota(vars.connection, vars.profile)
         queryClient.invalidateQueries({queryKey: ['agy-acp-spike', 'accounts', vars.connection, vars.profile]})
         queryClient.invalidateQueries({queryKey: ['agy-acp-spike', 'plan-quota', vars.connection, vars.profile]})
         invalidateDefaultModelOptions(queryClient, vars)
@@ -996,6 +1051,8 @@ function AccountPopover({ctx, connection, profile, titleId, groups, selected, on
     setRefreshPending(true)
     try {
       await ctx.rest('/accounts/refresh', {method: 'POST', body: {}, timeoutMs: 25_000})
+      markLiveRoster(connection, profile)
+      markLiveQuota(connection, profile)
       await Promise.allSettled([roster.refetch(), onChanged()])
     } catch (error) {
       setNotice({kind: 'error', text: `刷新失败：${errorText(error)}`})
@@ -1031,6 +1088,8 @@ function AccountPopover({ctx, connection, profile, titleId, groups, selected, on
     onSuccess: (data, nextIso) => {
       const enabled = typeof data?.managed_only === 'boolean' ? data.managed_only : !!nextIso
       setStagedId(null)
+      markLiveRoster(connection, profile)
+      markLiveQuota(connection, profile)
       queryClient.invalidateQueries({queryKey: ['agy-acp-spike', 'accounts', connection, profile]})
       queryClient.invalidateQueries({queryKey: ['agy-acp-spike', 'plan-quota', connection, profile]})
       setNotice({

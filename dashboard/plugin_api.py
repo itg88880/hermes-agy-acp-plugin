@@ -48,6 +48,7 @@ from __future__ import annotations
 from concurrent.futures import Future, TimeoutError as FutureTimeout
 import contextlib
 from contextvars import copy_context
+from datetime import datetime, timezone
 import fcntl
 import importlib
 import importlib.util
@@ -745,6 +746,46 @@ def _system_auth_fingerprint() -> str:
     return "|".join(parts)
 
 
+def _parse_reset_ts(raw) -> float | None:
+    if raw is None or raw == "":
+        return None
+    if isinstance(raw, (int, float)):
+        val = float(raw)
+        return val / 1000.0 if val > 1e12 else val
+    if isinstance(raw, str):
+        s = raw.strip()
+        if not s:
+            return None
+        try:
+            dt = datetime.fromisoformat(s.replace("Z", "+00:00"))
+            if dt.tzinfo is None:
+                dt = dt.replace(tzinfo=timezone.utc)
+            return dt.timestamp()
+        except ValueError:
+            return None
+    return None
+
+
+def _snapshot_crossed_reset(groups, now_ts: float | None = None) -> bool:
+    """True when any non-full window in *groups* has a ``reset_at`` at or before *now_ts*."""
+    if not isinstance(groups, list) or not groups:
+        return True
+    ref = time.time() if now_ts is None else float(now_ts)
+    for group in groups:
+        if not isinstance(group, dict):
+            continue
+        for w in group.get("windows") or ():
+            if not isinstance(w, dict):
+                continue
+            rem = w.get("remaining")
+            if isinstance(rem, (int, float)) and float(rem) >= 1.0:
+                continue
+            rts = _parse_reset_ts(w.get("reset_at"))
+            if rts is not None and rts <= ref:
+                return True
+    return False
+
+
 def _read_disk_snapshot(profile: str, account_key: str) -> dict | None:
     """Best-effort read of the last good quota snapshot for cold-boot display."""
     path = _disk_cache_path(profile)
@@ -1058,9 +1099,11 @@ def _empty_account_usage(bundle: dict) -> dict:
 
 
 @router.get('/quota', dependencies=[Depends(_private_response)])
-def quota(request: Request = None):
+def quota(request: Request = None, cached: bool = False):
     """The active route and its quota. Never switches the route.
 
+    When ``cached=1``, serves valid in-memory or disk-persisted snapshots without spawning
+    ``agy -p /usage`` as long as no non-full quota window has crossed its ``reset_at`` time.
     In a launcher-isolated (``managed-only``) profile with nothing selected there is no
     fallback login: the answer is an empty ``unavailable`` and no system probe runs.
     """
@@ -1088,25 +1131,58 @@ def quota(request: Request = None):
     key = _key(profile, account)
     with _state_lock:
         mem_entry = _cache.get(key)
+        sys_recent = _system_recent.get(profile) if account is None else None
     disk_snap = None
     if mem_entry is None or _now() >= mem_entry[0]:
         disk_snap = _read_disk_snapshot(profile, key[1])
-    if account is None:
-        pending = _start_probe(profile, None)
-        payload = dict(_system_result(pending, SYSTEM_WAIT_S))
-        if payload.get('status') == 'pending' and disk_snap is not None:
-            payload = dict(disk_snap)
-        email = payload.pop('email', None)
-        payload.pop('version', None)
-    else:
-        pending = _start_probe(profile, account)
-        if disk_snap is not None and not pending.done():
-            payload, email = dict(disk_snap), None
+    served_from_cache = False
+    payload: dict = {}
+    email = None
+    if cached:
+        now_wall = time.time()
+        if account is None:
+            if (
+                sys_recent is not None
+                and sys_recent[2].get('status') == 'ok'
+                and not _snapshot_crossed_reset(sys_recent[2].get('groups'), now_wall)
+            ):
+                payload = dict(sys_recent[2])
+                payload['cached_snapshot'] = True
+                email = payload.pop('email', None)
+                payload.pop('version', None)
+                served_from_cache = True
+            elif disk_snap is not None and not _snapshot_crossed_reset(disk_snap.get('groups'), now_wall):
+                payload = dict(disk_snap, status='ok', cached_snapshot=True)
+                email = payload.pop('email', None)
+                served_from_cache = True
         else:
-            try:
-                payload, email = dict(pending.result(timeout=ACCOUNTS_WAIT_S)), None
-            except FutureTimeout:
-                payload, email = {'status': 'pending', 'groups': []}, None
+            if (
+                mem_entry is not None
+                and mem_entry[2].get('status') == 'ok'
+                and not _snapshot_crossed_reset(mem_entry[2].get('groups'), now_wall)
+            ):
+                payload = dict(mem_entry[2], cached_snapshot=True)
+                served_from_cache = True
+            elif disk_snap is not None and not _snapshot_crossed_reset(disk_snap.get('groups'), now_wall):
+                payload = dict(disk_snap, status='ok', cached_snapshot=True)
+                served_from_cache = True
+    if not served_from_cache:
+        if account is None:
+            pending = _start_probe(profile, None)
+            payload = dict(_system_result(pending, SYSTEM_WAIT_S))
+            if payload.get('status') == 'pending' and disk_snap is not None:
+                payload = dict(disk_snap)
+            email = payload.pop('email', None)
+            payload.pop('version', None)
+        else:
+            pending = _start_probe(profile, account)
+            if disk_snap is not None and not pending.done() and not _snapshot_crossed_reset(disk_snap.get('groups')):
+                payload, email = dict(disk_snap), None
+            else:
+                try:
+                    payload, email = dict(pending.result(timeout=ACCOUNTS_WAIT_S)), None
+                except FutureTimeout:
+                    payload, email = (dict(disk_snap), None) if disk_snap is not None else ({'status': 'pending', 'groups': []}, None)
     account_info = _account(store, account, system_email=email)
     usage_bundle = _accounts_usage_bundle(profile, store)
     aid = account or 'system'
@@ -1156,11 +1232,13 @@ def quota(request: Request = None):
 
 
 @router.get('/accounts', dependencies=[Depends(_private_response)])
-def accounts(request: Request = None):
+def accounts(request: Request = None, cached: bool = False):
     """Roster with per-account quota status/version rows; login availability for the UI.
 
-    Nothing here switches the route. Missing rows are started in the background and reported
-    as ``pending`` after :data:`ACCOUNTS_WAIT_S`, so the list stays responsive as it grows.
+    Nothing here switches the route. When ``cached=1``, valid memory/disk snapshots whose
+    windows have not crossed ``reset_at`` are served directly without spawning CLI probes.
+    Missing rows are started in the background and reported as ``pending`` after
+    :data:`ACCOUNTS_WAIT_S`, so the list stays responsive as it grows.
     """
     _require_account_owner(request)
     profile = _profile()
@@ -1195,12 +1273,20 @@ def accounts(request: Request = None):
     by_account = usage_bundle.get('by_account') or {}
 
     started = _now()
+    now_wall = time.time()
     system_recent_data = None
     if not managed_only:
         with _state_lock:
             rec = _system_recent.get(profile)
-            if rec is not None and _now() < rec[0]:
+            if rec is not None and (
+                _now() < rec[0]
+                or (cached and rec[2].get('status') == 'ok' and not _snapshot_crossed_reset(rec[2].get('groups'), now_wall))
+            ):
                 system_recent_data = dict(rec[2], version=rec[1])
+        if cached and system_recent_data is None:
+            sys_disk_cached = _read_disk_snapshot(profile, 'system')
+            if sys_disk_cached is not None and not _snapshot_crossed_reset(sys_disk_cached.get('groups'), now_wall):
+                system_recent_data = dict(sys_disk_cached, status='ok', version=0, cached_snapshot=True)
     system = None if (managed_only or system_recent_data is not None) else _start_probe(profile, None)
     deadline = started + ACCOUNTS_WAIT_S
     rows = []
@@ -1211,25 +1297,30 @@ def accounts(request: Request = None):
             entry = _cache.get(key)
         if entry is not None and _now() < entry[0]:
             _, version, data = entry
+        elif cached and entry is not None and entry[2].get('status') == 'ok' and not _snapshot_crossed_reset(entry[2].get('groups'), now_wall):
+            version, data = entry[1], dict(entry[2], status='ok', cached_snapshot=True)
         elif entry is not None:
             _start_probe(profile, account_id)
             version, data = entry[1], dict(entry[2], status='stale')
         else:
             disk_snap = _read_disk_snapshot(profile, account_id)
-            pending = _start_probe(profile, account_id)
-            if disk_snap is not None and not pending.done():
-                version, data = 0, dict(disk_snap, status='stale')
+            if cached and disk_snap is not None and not _snapshot_crossed_reset(disk_snap.get('groups'), now_wall):
+                version, data = 0, dict(disk_snap, status='ok', cached_snapshot=True)
             else:
-                try:
-                    pending.result(timeout=max(0.0, deadline - _now()))
-                except FutureTimeout:
-                    pass
-                with _state_lock:
-                    entry = _cache.get(key)
-                if entry is None:
-                    version, data = (0, dict(disk_snap, status='stale')) if disk_snap is not None else (0, {'status': 'pending', 'groups': []})
+                pending = _start_probe(profile, account_id)
+                if disk_snap is not None and not pending.done():
+                    version, data = 0, dict(disk_snap, status='stale')
                 else:
-                    _, version, data = entry
+                    try:
+                        pending.result(timeout=max(0.0, deadline - _now()))
+                    except FutureTimeout:
+                        pass
+                    with _state_lock:
+                        entry = _cache.get(key)
+                    if entry is None:
+                        version, data = (0, dict(disk_snap, status='stale')) if disk_snap is not None else (0, {'status': 'pending', 'groups': []})
+                    else:
+                        _, version, data = entry
         rows.append({
             'id': account_id,
             'label': account['label'],

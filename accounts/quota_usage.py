@@ -168,6 +168,53 @@ def _system_auth_fingerprint() -> str:
     return "|".join(parts)
 
 
+def _disk_groups_if_fresh(profile: str, account_id: str, *, is_system: bool) -> Optional[list[dict[str, Any]]]:
+    """Read shared ``<profile>/cache/agy-quota-cache.json`` if valid and no non-full window crossed reset."""
+    if not profile:
+        return None
+    path = Path(profile) / "cache" / "agy-quota-cache.json"
+    try:
+        if not path.is_file():
+            return None
+        raw = json.loads(path.read_text(encoding="utf-8"))
+        if not isinstance(raw, dict):
+            return None
+        entry = raw.get("system" if is_system else account_id)
+        if not isinstance(entry, dict):
+            return None
+        groups = entry.get("groups")
+        checked_at = entry.get("checked_at")
+        if not isinstance(groups, list) or not groups:
+            return None
+        now_ts = time.time()
+        if not isinstance(checked_at, (int, float)) or (now_ts - float(checked_at)) > 7 * 86400:
+            return None
+        if is_system and entry.get("auth_fp") != _system_auth_fingerprint():
+            return None
+        for group in groups:
+            if not isinstance(group, dict):
+                continue
+            for w in group.get("windows") or ():
+                if not isinstance(w, dict):
+                    continue
+                rem = w.get("remaining")
+                if isinstance(rem, (int, float)) and float(rem) >= 1.0:
+                    continue
+                raw_reset = w.get("reset_at")
+                if isinstance(raw_reset, str) and raw_reset.strip():
+                    try:
+                        dt = datetime.fromisoformat(raw_reset.strip().replace("Z", "+00:00"))
+                        if dt.tzinfo is None:
+                            dt = dt.replace(tzinfo=UTC)
+                        if dt.timestamp() <= now_ts:
+                            return None
+                    except ValueError:
+                        pass
+        return groups
+    except Exception:
+        return None
+
+
 def fetch_account_usage():
     """Return a cached or freshly probed ``AccountUsageSnapshot`` for the active default route."""
     from . import account_runtime, account_store, catalog
@@ -209,7 +256,10 @@ def fetch_account_usage():
 
     try:
         try:
-            if home is not None:
+            disk_groups = _disk_groups_if_fresh(profile, account_id, is_system=(home is None))
+            if disk_groups is not None:
+                groups = disk_groups
+            elif home is not None:
                 groups = _probe_managed_groups(Path(home))
             else:
                 groups = _probe_system_groups(binary)

@@ -1982,6 +1982,64 @@ class TestAuditRegressionFixes(unittest.TestCase):
                 self.assertEqual(s2["groups"][0]["windows"][0]["remaining"], 0.95)
                 self.assertEqual(fetch_calls, 1)
 
+    def test_cached_query_reuses_disk_snapshot_and_only_probes_after_reset(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            pdir = Path(td).resolve()
+            store = self.store_mod.get_store(pdir)
+            acct = "c" * 32
+            store.new_home(acct)
+            store.add_verified(acct, "CachedAcct", "cached@example.com")
+            store.select(acct, 0)
+            client = self._make_authed_client(pdir)
+
+            future_reset = "2099-01-01T00:00:00Z"
+            past_reset = "2020-01-01T00:00:00Z"
+            self.plugin_api._write_disk_snapshot(
+                str(pdir), acct,
+                {
+                    "status": "ok",
+                    "groups": [{"name": "Gemini", "windows": [{"window": "5h", "remaining": 0.7, "reset_at": future_reset}]}],
+                    "checked_at": int(time.time()) - 600,
+                },
+            )
+            probe_calls = 0
+
+            def _counting_read_quota(_aid, _st):
+                nonlocal probe_calls
+                probe_calls += 1
+                return [{"name": "Gemini", "windows": [{"window": "5h", "remaining": 1.0, "reset_at": future_reset}]}]
+
+            runtime_mod = self.plugin_api._load("account_runtime", self.plugin_api._PLUGIN_DIR)
+            with mock.patch.object(self.plugin_api, "get_hermes_home", return_value=pdir), \
+                 mock.patch.object(self.store_mod, "get_hermes_home", return_value=pdir), \
+                 mock.patch("hermes_constants.get_hermes_home", return_value=pdir), \
+                 mock.patch.object(runtime_mod, "read_quota", side_effect=_counting_read_quota):
+                r_cached = client.get("/quota?cached=1").json()
+                self.assertEqual(r_cached["status"], "ok")
+                self.assertTrue(r_cached.get("cached_snapshot"))
+                self.assertEqual(r_cached["groups"][0]["windows"][0]["remaining"], 0.7)
+                self.assertEqual(probe_calls, 0)
+
+                a_cached = client.get("/accounts?cached=1").json()
+                row = next(r for r in a_cached["accounts"] if r["id"] == acct)
+                self.assertEqual(row["status"], "ok")
+                self.assertEqual(probe_calls, 0)
+
+                # Crossing reset_at forces one live CLI probe even with cached=1
+                self.plugin_api._write_disk_snapshot(
+                    str(pdir), acct,
+                    {
+                        "status": "ok",
+                        "groups": [{"name": "Gemini", "windows": [{"window": "5h", "remaining": 0.4, "reset_at": past_reset}]}],
+                        "checked_at": int(time.time()),
+                    },
+                    generation=1,
+                )
+                r_reset = client.get("/quota?cached=1").json()
+                self.assertEqual(r_reset["status"], "ok")
+                self.assertEqual(r_reset["groups"][0]["windows"][0]["remaining"], 1.0)
+                self.assertEqual(probe_calls, 1)
+
 
 if __name__ == "__main__":
     unittest.main()
