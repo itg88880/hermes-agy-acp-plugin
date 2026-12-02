@@ -909,6 +909,9 @@ class DesktopAndMetadataTests(unittest.TestCase):
             "MAX_LOGIN_POLL_ERRORS = 10",
             "rosterQueryOptions",
             "host.state?.focusedStoredSessionId?.get?.()",
+            "/quota?cached=1",
+            "/accounts?cached=1",
+            "nextResetDelayMs",
         ):
             self.assertIn(token, js)
         # Confirm button must not bind roster.isFetching
@@ -916,11 +919,11 @@ class DesktopAndMetadataTests(unittest.TestCase):
 
     def test_version_and_docs(self):
         yaml_txt = (PLUGIN_DIR / "plugin.yaml").read_text(encoding="utf-8")
-        self.assertIn("version: 0.4.4", yaml_txt)
+        self.assertIn("version: 0.4.5", yaml_txt)
         readme = (PLUGIN_DIR / "README.md").read_text(encoding="utf-8")
-        self.assertIn("refs/tags/v0.4.4", readme)
+        self.assertIn("refs/tags/v0.4.5", readme)
         self.assertIn("40 位完整 commit SHA", readme)
-        self.assertNotIn("--ref v0.4.4", readme)
+        self.assertNotIn("--ref v0.4.5", readme)
         self.assertNotIn("cp ~/.hermes/plugins/agy-acp-spike/desktop/plugin.js", readme)
         self.assertNotIn("HERMES_AGY_DELEGATION_BRIDGE", readme)
         for env_var in (
@@ -929,6 +932,7 @@ class DesktopAndMetadataTests(unittest.TestCase):
             "HERMES_AGY_POOL_IDLE_TTL",
             "HERMES_AGY_SESSION_POOL",
             "HERMES_AGY_IDLE_TIMEOUT",
+            "HERMES_AGY_TOOL_IDLE_TIMEOUT",
             "HERMES_AGY_MAX_TURN_TIMEOUT",
             "HERMES_AGY_CLOUD_CODE_URL",
         ):

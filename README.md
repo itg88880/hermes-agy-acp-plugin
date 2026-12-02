@@ -123,11 +123,11 @@ flowchart LR
 # 推荐：追踪 main 分支（桌面端「插件」页会自动检测新提交并提示一键升级）
 hermes plugins install itg88880/hermes-agy-acp-plugin
 
-# 可选：锁定到指定稳定提交（Hermes v0.23.5 起 --ref 必须传入 40 位完整 commit SHA，传标签如 v0.4.4 会校验报错退出 1）
+# 可选：锁定到指定稳定提交（Hermes v0.23.5 起 --ref 必须传入 40 位完整 commit SHA，传标签如 v0.4.5 会校验报错退出 1）
 hermes plugins install itg88880/hermes-agy-acp-plugin --ref <40位完整commit_SHA>
 
-# 查看指定版本（如 0.4.4）或 main 分支对应的 40 位 commit SHA：
-git ls-remote https://github.com/itg88880/hermes-agy-acp-plugin.git refs/tags/v0.4.4^{} refs/heads/main
+# 查看指定版本（如 0.4.5）或 main 分支对应的 40 位 commit SHA：
+git ls-remote https://github.com/itg88880/hermes-agy-acp-plugin.git refs/tags/v0.4.5^{} refs/heads/main
 ```
 
 ### 升级与检查更新
@@ -197,8 +197,9 @@ hermes plugins adopt agy-acp-spike
 | `HERMES_AGY_PREWARM` | 控制网关启动后是否后台预热空闲 `agy acp` 进程（仅在 `sandbox=false` 时生效） | 网关中当 `sandbox=false` 时开启 |
 | `HERMES_AGY_SESSION_POOL` | 启用/禁用按会话复用的 ACP 进程池（`true`/`false`） | 随 `pool_idle_ttl_seconds > 0` 自动启用 |
 | `HERMES_AGY_POOL_IDLE_TTL` | 进程池空闲进程回收 TTL（秒），设为 `0` 关闭进程池 | `300` |
-| `HERMES_AGY_IDLE_TIMEOUT` | 单轮 ACP 流式空闲超时（秒，下限 `5`） | `120` |
-| `HERMES_AGY_MAX_TURN_TIMEOUT` | 单轮 ACP 最长运行硬上限（秒） | `600` |
+| `HERMES_AGY_IDLE_TIMEOUT` | 单轮 ACP 无活跃工具时的流式空闲超时（秒，下限 `5`） | `240` |
+| `HERMES_AGY_TOOL_IDLE_TIMEOUT` | `agy` 自身长耗时/后台工具执行期间的空闲超时（秒，不小于空闲超时且受硬上限封顶） | `600` |
+| `HERMES_AGY_MAX_TURN_TIMEOUT` | 单轮 ACP 最长运行硬上限（秒） | `1800` |
 | `HERMES_AGY_CLOUD_CODE_URL` | 自定义 Cloud Code 端点（未设置时依次回退 `CLOUD_CODE_URL` 与 macOS `launchctl getenv CLOUD_CODE_URL`） | 空 |
 | `HERMES_AGY_THOUGHT_TRANSLATE` | 覆盖配置开关思维链翻译（`true`/`false`） | `false` |
 | `HERMES_AGY_THOUGHT_TRANSLATE_ENGINE` | 翻译引擎（默认单引擎 `google`，可选 `edge`、`google-gtx`、`google-html` 或显式组合 `google/edge`） | `google` |
