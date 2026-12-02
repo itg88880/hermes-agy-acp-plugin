@@ -329,38 +329,84 @@ class TestExchangeSteerAndTimers(unittest.TestCase):
 
     def test_unbound_steer_closing_window_and_sent_unverified_and_dirty_close(self):
         with tempfile.TemporaryDirectory() as tmp:
-            # Case A: unbound steer gets bare RPC reply -> reported as sent_unverified
+            # Case A1: real agy 1.5.x native steer handover: primary id=1 finishes with end_turn
+            # while steer id=2 is in flight -> promotes id=2 as primary, keeps streaming chunks past 3s,
+            # records accepted steer, and finishes cleanly when id=2 completes.
             conn = acp_client.Connection(tmp, sandbox=False)
             conn.proc = SimpleNamespace(stdin=io.BytesIO(), stdout=io.BytesIO(), pid=os.getpid(), poll=lambda: None, wait=lambda timeout=None: 0)
             conn.send = lambda obj: None
             conn.alive = lambda: not conn._closed
 
+            clock_ho = _FakeClock(50.0)
             frames = [
                 None,
                 {"id": 1, "result": {"stopReason": "end_turn"}},
+                {"method": "session/update", "params": {"sessionId": "s1", "update": {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "BANANA"}}}},
                 {"id": 2, "result": {"stopReason": "end_turn"}},
             ]
-            conn.receive = lambda timeout=0.04: frames.pop(0) if frames else None
+
+            def recv_ho(timeout=0.04):
+                item = frames.pop(0) if frames else None
+                if item and item.get("method") == "session/update":
+                    clock_ho.advance(5.0)  # past old 3s closing window!
+                return item
+
+            conn.receive = recv_ho
             steer_queue = ["extra note"]
             failures: list[tuple[str, str]] = []
-            events = acp_client._Events(conn, None, None, None)
+            accepted: list[str] = []
+            chunks: list[str] = []
+            events = acp_client._Events(conn, None, chunks.append, None)
             events.sid = "s1"
             events.native_prompt_steering = True
             events.turn_bound_steering = False
 
-            stop = events.prompt(
+            with patch.object(acp_client.time, "monotonic", side_effect=clock_ho):
+                stop = events.prompt(
+                    "hi",
+                    lambda: False,
+                    timeout=30.0,
+                    max_timeout=120.0,
+                    take_steer=lambda: steer_queue.pop(0) if steer_queue else None,
+                    on_steer_failure=lambda text, st: failures.append((text, st)),
+                    on_steer_accepted=accepted.append,
+                )
+            self.assertEqual(stop, "end_turn")
+            self.assertEqual(accepted, ["extra note"])
+            self.assertEqual(failures, [])
+            self.assertEqual("".join(chunks), "BANANA")
+            self.assertFalse(conn._closed)
+
+            # Case A2: unbound steer replies BEFORE primary -> bare RPC reply reported as sent_unverified
+            conn_sv = acp_client.Connection(tmp, sandbox=False)
+            conn_sv.proc = SimpleNamespace(stdin=io.BytesIO(), stdout=io.BytesIO(), pid=os.getpid(), poll=lambda: None, wait=lambda timeout=None: 0)
+            conn_sv.send = lambda obj: None
+            conn_sv.alive = lambda: not conn_sv._closed
+            frames_sv = [
+                None,
+                {"id": 2, "result": {"stopReason": "end_turn"}},
+                {"id": 1, "result": {"stopReason": "end_turn"}},
+            ]
+            conn_sv.receive = lambda timeout=0.04: frames_sv.pop(0) if frames_sv else None
+            steer_sv = ["early ack"]
+            failures_sv: list[tuple[str, str]] = []
+            events_sv = acp_client._Events(conn_sv, None, None, None)
+            events_sv.sid = "s1"
+            events_sv.native_prompt_steering = True
+            events_sv.turn_bound_steering = False
+            stop_sv = events_sv.prompt(
                 "hi",
                 lambda: False,
                 timeout=30.0,
                 max_timeout=120.0,
-                take_steer=lambda: steer_queue.pop(0) if steer_queue else None,
-                on_steer_failure=lambda text, st: failures.append((text, st)),
+                take_steer=lambda: steer_sv.pop(0) if steer_sv else None,
+                on_steer_failure=lambda text, st: failures_sv.append((text, st)),
             )
-            self.assertEqual(stop, "end_turn")
-            self.assertEqual(failures, [("extra note", "sent_unverified")])
-            self.assertFalse(conn._closed)
+            self.assertEqual(stop_sv, "end_turn")
+            self.assertEqual(failures_sv, [("early ack", "sent_unverified")])
+            self.assertFalse(conn_sv._closed)
 
-            # Case B: unbound steer times out during <=3s closing window -> closes dirty connection
+            # Case B: bound steer times out during <=3s closing window -> closes dirty connection
             conn2 = acp_client.Connection(tmp, sandbox=False)
             closed_calls = []
             conn2.proc = SimpleNamespace(stdin=io.BytesIO(), stdout=io.BytesIO(), pid=os.getpid(), poll=lambda: None, wait=lambda timeout=None: 0)
@@ -382,8 +428,8 @@ class TestExchangeSteerAndTimers(unittest.TestCase):
             failures2: list[tuple[str, str]] = []
             events2 = acp_client._Events(conn2, None, None, None)
             events2.sid = "s1"
-            events2.native_prompt_steering = True
-            events2.turn_bound_steering = False
+            events2.native_prompt_steering = False
+            events2.turn_bound_steering = True
 
             with patch.object(acp_client.time, "monotonic", side_effect=clock):
                 stop2 = events2.prompt(
@@ -577,6 +623,53 @@ class TestPoolAndBridgeLifecycle(unittest.TestCase):
             slot._slot = (c3, {}, True, True, True, False, "", (), False, time.monotonic() - 1.0)
             self.assertTrue(slot.reap_expired())
             self.assertIn("c3", closed)
+
+    def test_prewarm_slot_matches_and_isolates_managed_home(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            work_dir = Path(tmp) / "work"
+            home_a = Path(tmp) / "home-a"
+            home_b = Path(tmp) / "home-b"
+            work_dir.mkdir()
+            home_a.mkdir()
+            home_b.mkdir()
+
+            slot = acp_client._PrewarmSlot()
+            closed = []
+            c_a = SimpleNamespace(alive=lambda: True, close=lambda: closed.append("c_a"), cwd="/tmp")
+            slot._slot = (
+                c_a, {"ok": "a"}, True, True, True, False, "", (), False,
+                acp_client._norm_home(str(home_a)), time.monotonic() + 60.0,
+            )
+
+            # Different managed_home must NOT receive home_a's process and must NOT destroy home_a's healthy slot
+            got_b, _ = slot.take(
+                cwd=str(work_dir), full_access=True, http_mcp=True, want_elicitation=True,
+                sandbox=False, proxy_sig=(), managed_home=str(home_b),
+            )
+            self.assertIsNone(got_b)
+            self.assertIsNotNone(slot._slot)
+            self.assertEqual(closed, [])
+
+            # Matching managed_home hits and takes the prewarmed process
+            got_a, got_ha = slot.take(
+                cwd=str(work_dir), full_access=True, http_mcp=True, want_elicitation=True,
+                sandbox=False, proxy_sig=(), managed_home=str(home_a),
+            )
+            self.assertIs(got_a, c_a)
+            self.assertEqual(got_ha, {"ok": "a"})
+            self.assertEqual(c_a.cwd, os.path.realpath(str(work_dir)))
+            self.assertIsNone(slot._slot)
+
+            # close_if_home only closes matching account's slot
+            c_a2 = SimpleNamespace(alive=lambda: True, close=lambda: closed.append("c_a2"), cwd="/tmp")
+            slot._slot = (
+                c_a2, {}, True, True, True, False, "", (), False,
+                acp_client._norm_home(str(home_a)), time.monotonic() + 60.0,
+            )
+            self.assertFalse(slot.close_if_home(str(home_b)))
+            self.assertEqual(closed, [])
+            self.assertTrue(slot.close_if_home(str(home_a)))
+            self.assertEqual(closed, ["c_a2"])
 
     def test_host_tools_relay_server_name_bearer_rotation_active_scopes_and_failsoft(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -2038,6 +2131,64 @@ class TestTimeoutToolIdlePoolAndTranscriptFixes(unittest.TestCase):
         self.assertIn("准备下一步", rows[2]["content"])
         self.assertEqual(rows[2]["reasoning"], "r2")
         self.assertEqual(rows[2]["finish_reason"], "tool_calls")
+
+    def test_memory_block_strips_turn_context_marker_and_cancelled_acked_skips_own_rows(self):
+        # 1. Leading \n\n<<<HERMES_TURN_CONTEXT>>>\n\n with empty Hindsight recall must never leak marker
+        block = host_context._memory_block("\n\n<<<HERMES_TURN_CONTEXT>>>\n\nSkills changed (+1/-0).")
+        self.assertNotIn("<<<HERMES_TURN_CONTEXT>>>", block)
+        self.assertNotIn("# Memory recalled", block)
+        self.assertIn("# Surface context for this turn", block)
+        self.assertIn("Skills changed (+1/-0).", block)
+
+        # 2. cancelled_acked watermark skips AGY's own assistant rows after the anchored user row
+        hist = (
+            {"role": "user", "content": "开始修复", "row_id": "289031"},
+            {"role": "assistant", "content": "第一批安全修补已下发"},
+            {"role": "assistant", "content": "正在跑 4 节点对照测试"},
+        )
+        wm = {
+            "last_row_id": "289031",
+            "last_row_hash": host_context._row_hash(hist[0]),
+            "last_assistant_hash": "",
+            "own_assistant_pending": False,
+            "outcome_state": "cancelled_acked",
+        }
+        delta, truncated, lost = host_context._window(hist, wm)
+        self.assertEqual(delta, [])
+        self.assertFalse(truncated)
+        self.assertFalse(lost)
+
+        # 3. Anchor advances past an in-turn user steer row when assistant_hash matches final reply
+        steered_hist = (
+            {"role": "user", "content": "做加密防护", "row_id": "100"},
+            {"role": "assistant", "content": "先检查 Nginx"},
+            {"role": "user", "content": "我说的是网络加密"},
+            {"role": "assistant", "content": "收到，改为代理加密方案"},
+        )
+        wm_steer = {
+            "last_row_id": "100",
+            "last_row_hash": host_context._row_hash(steered_hist[0]),
+            "last_assistant_hash": host_context._row_hash(steered_hist[3]),
+            "own_assistant_pending": True,
+            "outcome_state": "delivered",
+        }
+        delta2, _, lost2 = host_context._window(steered_hist, wm_steer)
+        self.assertEqual(delta2, [])
+        self.assertFalse(lost2)
+
+    def test_mid_turn_steer_persists_user_row_in_projected_messages(self):
+        recorded = {
+            "c1": {"call_id": "c1", "name": "terminal", "args": {"command": "ls"}, "result": "ok", "closed": True},
+            "c2": {"call_id": "c2", "name": "terminal", "args": {"command": "id"}, "result": "uid=501", "closed": True},
+        }
+        step_groups = [
+            {"reasoning": "", "commentary": "检查 Nginx", "call_ids": ["c1"]},
+            {"user_steer": "我说的是网络流量加密"},
+            {"reasoning": "", "commentary": "切换到代理排查", "call_ids": ["c2"]},
+        ]
+        rows = adapter._build_projected_step_messages(step_groups, recorded)
+        self.assertEqual([r["role"] for r in rows], ["assistant", "tool", "user", "assistant", "tool"])
+        self.assertEqual(rows[2]["content"], "我说的是网络流量加密")
 
 
 if __name__ == "__main__":

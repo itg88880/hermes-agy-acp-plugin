@@ -1132,12 +1132,27 @@ def _finish_whole_turn(conv_mod: Any, agent: Any, s: Any, outcome: WholeTurnOutc
 
         if outcome.projected_messages:
             for projected_msg in outcome.projected_messages:
-                if isinstance(projected_msg, dict) and projected_msg.get("role") in ("assistant", "tool"):
+                if isinstance(projected_msg, dict) and projected_msg.get("role") in ("user", "assistant", "tool"):
                     _push(dict(projected_msg))
 
         if s.interrupted and outcome.partial_streamed and s.final_response:
             tail = msgs[-1] if msgs else None
-            if not isinstance(tail, dict) or tail.get("role") != "assistant":
+            if isinstance(tail, dict) and tail.get("role") == "assistant" and not tail.get("tool_calls"):
+                tail_content = str(tail.get("content") or "").strip()
+                fin_content = str(s.final_response or "").strip()
+                if fin_content and tail_content != fin_content:
+                    if tail_content and not fin_content.startswith(tail_content):
+                        tail["content"] = f"{tail_content}\n\n{fin_content}"
+                    else:
+                        tail["content"] = fin_content
+                tail["display_metadata"] = {"interrupted": True}
+                if outcome.reasoning:
+                    prev_r = str(tail.get("reasoning") or tail.get("reasoning_content") or "").strip()
+                    next_r = str(outcome.reasoning).strip()
+                    merged_r = f"{prev_r}\n\n{next_r}" if (prev_r and next_r and prev_r != next_r) else (prev_r or next_r)
+                    tail["reasoning"] = merged_r
+                    tail["reasoning_content"] = merged_r
+            elif not isinstance(tail, dict) or tail.get("role") != "assistant":
                 row_int: dict[str, Any] = {
                     "role": "assistant",
                     "content": s.final_response,

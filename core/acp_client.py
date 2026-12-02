@@ -32,8 +32,8 @@ DEFAULT_IDLE_TIMEOUT = 240.0
 DEFAULT_TOOL_IDLE_TIMEOUT = 600.0
 DEFAULT_TURN_TIMEOUT = 1800.0
 DEFAULT_POOL_IDLE_TTL = 300.0
-CANCEL_GRACE = 3.0
-_MAX_POOL_ENTRIES = 4
+CANCEL_GRACE = 8.0
+_MAX_POOL_ENTRIES = 8
 _REAPER_POLL_S = 15.0
 
 # Exact full-reply failure notices returned by Antigravity ACP dialect.
@@ -910,7 +910,7 @@ class Connection:
                 f'AGY turn outcome is unknown{detail}; not replayed. Check the workspace and tool activity before retrying.'
             ) from None
 
-    def _cancel_after_timeout(self, params, handle, wait=2.0):
+    def _cancel_after_timeout(self, params, handle, wait=5.0):
         """Ask agy to stop the timed-out prompt and wait briefly for its receipt.
 
         Without this the process is killed while the upstream model may still be generating.
@@ -1070,6 +1070,27 @@ class Connection:
                             owner.flush_burst()
                         self.send({'id': msg['id'], 'error': {'code': -32601, 'message': 'Unsupported ACP client method'}})
                 elif msg and msg.get('id') == key:
+                    msg_res = msg.get('result') if isinstance(msg.get('result'), dict) else None
+                    msg_stop = msg_res.get('stopReason') if isinstance(msg_res, dict) else None
+                    is_native_steer_handover = (
+                        primary is None
+                        and steering is not None
+                        and not steering.bound
+                        and steering.pending is not None
+                        and 'error' not in msg
+                        and msg_stop != 'cancelled'
+                        and _cancel_timestamp() is None
+                    )
+                    if is_native_steer_handover:
+                        if owner is not None:
+                            owner._close_segment_before_tool()
+                        taken = steering.takeover()
+                        if taken is not None:
+                            steer_id, _steer_text = taken
+                            key = steer_id
+                            self._last_key = key
+                            permits.touch()
+                            continue
                     if owner is not None:
                         if hasattr(owner, 'seal_primary'):
                             owner.seal_primary()
@@ -1079,7 +1100,7 @@ class Connection:
                     if not (steering and steering.pending):
                         break
                     # A missing secondary receipt must not hold a terminal reply indefinitely
-                    # (applies to both bound and unbound steering).
+                    # (applies to bound steering or cancelled primary).
                     permits.seal_primary(3.0)
                 elif msg and steering:
                     if owner is not None:
@@ -1137,10 +1158,24 @@ _DEFAULT_CONNECTION = Connection
 
 
 class _Steering:
-    def __init__(self, sid, take, report_failure, *, bound=True):
+    def __init__(self, sid, take, report_failure, *, bound=True, on_accepted=None):
         self.sid, self.take, self.report_failure = sid, take, report_failure
         self.bound = bound
+        self.on_accepted = on_accepted
         self.pending = None
+
+    def takeover(self):
+        """Promote an in-flight unbound steer to the new active primary request."""
+        if not self.pending:
+            return None
+        steer_id, text = self.pending
+        self.pending = None
+        if callable(self.on_accepted):
+            try:
+                self.on_accepted(text)
+            except Exception:
+                pass
+        return steer_id, text
 
     def poll(self, client, prompt_id, *, deadline=None, should_cancel=None):
         if self.pending:
@@ -1465,7 +1500,7 @@ class _Events:
                         (kind == 'tool_call' and (not tc_id or tc_id not in self._tool_calls_seen))
                         or (kind == 'tool_call_update' and bool(tc_id) and tc_id not in self._tool_calls_seen and not is_terminal)
                     )
-                    if is_new_tool and not self._in_cancel_cleanup:
+                    if is_new_tool and not self._in_cancel_cleanup and self._cancel_at is None:
                         self._close_segment_before_tool()
                     if tc_id:
                         self._tool_calls_seen.add(tc_id)
@@ -1609,7 +1644,7 @@ class _Events:
         return 'compact' in (self.commands or ())
 
     def prompt(self, prompt_blocks, cancelled, timeout, *, max_timeout=None, tool_idle_timeout=None,
-               take_steer=None, on_steer_failure=None, mark_sent=None):
+               take_steer=None, on_steer_failure=None, on_steer_accepted=None, mark_sent=None):
         """Run the turn. ``prompt_blocks`` is the ready content list (text first) — a plain string
         keeps the exact text-only payload it always had.
 
@@ -1638,7 +1673,8 @@ class _Events:
         self.in_prompt = True
         # A card open on the human blocks the loop, so the permission branch calls this itself.
         self.stop = tick
-        steering = (_Steering(self.sid, take_steer, on_steer_failure, bound=self.turn_bound_steering)
+        steering = (_Steering(self.sid, take_steer, on_steer_failure, bound=self.turn_bound_steering,
+                              on_accepted=on_steer_accepted)
                     if (self.turn_bound_steering or self.native_prompt_steering) and take_steer and on_steer_failure else None)
         blocks = ([{'type': 'text', 'text': prompt_blocks}] if isinstance(prompt_blocks, str)
                   else list(prompt_blocks))
@@ -2132,12 +2168,30 @@ def _prewarm_enabled():
     return bool(env_flag is True or (in_gateway and cfg_flag is not False))
 
 
+_PREWARM_HOME_UNSET = object()
+
+
+def _default_prewarm_managed_home():
+    """Resolve the active default account's managed_home (or None for system login).
+
+    Raises ValueError when an explicit managed-only / drift policy blocks launching the
+    default route so prewarm skips cleanly instead of spawning an unusable process.
+    """
+    try:
+        from ..accounts.account_runtime import route_for_turn
+    except Exception:
+        return None
+    _, home = route_for_turn({})
+    return home
+
+
 class _PrewarmSlot:
     """Single pre-initialized idle `agy acp` process to eliminate ~2.4s cold first-turn startup."""
 
     def __init__(self):
         self._lock = threading.Lock()
-        self._slot = None  # (client, hello, full_access, http_mcp, want_elicitation, sandbox, cc_url, proxy_sig, inc_cust, expires_at)
+        # (client, hello, full_access, http_mcp, want_elicitation, sandbox, cc_url, proxy_sig, inc_cust, managed_home, expires_at)
+        self._slot = None
         self._warming = False
 
     def next_deadline(self):
@@ -2153,6 +2207,24 @@ class _PrewarmSlot:
                 slot[0].close()
             except Exception:
                 pass
+
+    def close_if_home(self, managed_home):
+        target = _norm_home(managed_home)
+        stale = None
+        with self._lock:
+            slot = self._slot
+            if slot is not None:
+                s_home = slot[9] if len(slot) >= 11 else None
+                if s_home == target:
+                    self._slot = None
+                    stale = slot[0]
+        if stale is not None:
+            try:
+                stale.close()
+            except Exception:
+                pass
+            return True
+        return False
 
     def reap_expired(self, now=None):
         ts = time.monotonic() if now is None else now
@@ -2173,17 +2245,23 @@ class _PrewarmSlot:
         return False
 
     def take(self, *, cwd, full_access, http_mcp, want_elicitation, sandbox=False,
-             cloud_code_url='', proxy_sig=None, include_default_customizations=False):
+             cloud_code_url='', proxy_sig=None, include_default_customizations=False,
+             managed_home=None):
         now = time.monotonic()
         stale = None
         req_proxy = _proxy_signature() if proxy_sig is None else tuple(proxy_sig)
         req_cc = str(cloud_code_url or '')
         req_cust = bool(include_default_customizations)
+        req_home = _norm_home(managed_home)
         with self._lock:
             slot = self._slot
             if slot is None:
                 return None, None
-            client, hello, s_fa, s_http, s_elic, s_sbx, s_cc, s_proxy, s_cust, exp = slot
+            if len(slot) >= 11:
+                client, hello, s_fa, s_http, s_elic, s_sbx, s_cc, s_proxy, s_cust, s_home, exp = slot
+            else:
+                client, hello, s_fa, s_http, s_elic, s_sbx, s_cc, s_proxy, s_cust, exp = slot
+                s_home = None
             if not client.alive() or now >= exp:
                 self._slot = None
                 stale = client
@@ -2193,6 +2271,8 @@ class _PrewarmSlot:
                   and s_cc == req_cc
                   and s_proxy == req_proxy
                   and s_cust == req_cust):
+                if s_home != req_home:
+                    return None, None
                 self._slot = None
                 client.cwd = os.path.realpath(cwd)
                 return client, hello
@@ -2203,14 +2283,19 @@ class _PrewarmSlot:
             threading.Thread(target=stale.close, daemon=True).start()
         return None, None
 
-    def warm_async(self, *, delay_s=2.0, full_access=True, http_mcp=True, want_elicitation=True):
+    def warm_async(self, *, delay_s=2.0, full_access=True, http_mcp=True, want_elicitation=True,
+                   managed_home=_PREWARM_HOME_UNSET):
         if not _prewarm_enabled():
             return
         with self._lock:
             if self._warming:
                 return
             if self._slot is not None and self._slot[0].alive() and time.monotonic() < self._slot[-1]:
-                return
+                if managed_home is _PREWARM_HOME_UNSET:
+                    return
+                s_home = self._slot[9] if len(self._slot) >= 11 else None
+                if s_home == _norm_home(managed_home):
+                    return
             self._warming = True
 
         def _worker():
@@ -2223,11 +2308,26 @@ class _PrewarmSlot:
                 pool_ttl = float(rt.get('pool_idle_ttl_seconds') or 0.0)
                 if pool_ttl <= 0:
                     return
+                if managed_home is _PREWARM_HOME_UNSET:
+                    try:
+                        target_home = _default_prewarm_managed_home()
+                    except Exception as exc:
+                        logger.debug('agy acp: pre-warm skipped (account route unavailable): %s', exc)
+                        return
+                else:
+                    target_home = managed_home
+                target_home_norm = _norm_home(target_home)
+                with self._lock:
+                    cur = self._slot
+                    if cur is not None and cur[0].alive() and time.monotonic() < cur[-1]:
+                        cur_home = cur[9] if len(cur) >= 11 else None
+                        if cur_home == target_home_norm:
+                            return
                 cc_url = _reachable_cloud_code_url(rt.get('cloud_code_url')) or ''
                 proxy_sig = _proxy_signature()
                 inc_cust = bool(rt.get('include_default_customizations', False))
                 home_cwd = os.path.expanduser('~')
-                client = Connection(home_cwd, full_access=full_access, managed_home=None,
+                client = Connection(home_cwd, full_access=full_access, managed_home=target_home,
                                     http_mcp=http_mcp, sandbox=False,
                                     include_default_customizations=inc_cust)
                 client.__enter__()
@@ -2244,7 +2344,7 @@ class _PrewarmSlot:
                         old = self._slot[0]
                     self._slot = (
                         client, hello, bool(full_access), bool(http_mcp), bool(want_elicitation),
-                        False, cc_url, proxy_sig, inc_cust, exp,
+                        False, cc_url, proxy_sig, inc_cust, target_home_norm, exp,
                     )
                 if old is not None:
                     try:
@@ -2252,7 +2352,10 @@ class _PrewarmSlot:
                     except Exception:
                         pass
                 _POOL.ensure_reaper()
-                logger.info('agy acp: pre-warmed spare ACP process ready (ttl=%.0fs)', pool_ttl)
+                logger.info(
+                    'agy acp: pre-warmed spare ACP process ready (ttl=%.0fs, managed=%s)',
+                    pool_ttl, bool(target_home_norm),
+                )
             except Exception as exc:
                 logger.debug('agy acp: pre-warm skipped: %s', exc)
             finally:
@@ -2277,7 +2380,8 @@ def evict_pooled_session(session_id, *, close_bridges=True):
 
 
 def evict_all_pooled_sessions():
-    """Evict and terminate all idle pooled `agy acp` sessions."""
+    """Evict and terminate all idle pooled `agy acp` sessions (including any pre-warmed slot)."""
+    _PREWARM.close()
     return _POOL.evict_all()
 
 
@@ -2291,7 +2395,7 @@ def has_pooled_session(session_id):
     return _POOL.has_idle(session_id)
 
 
-def _chat_turn_impl(*, text, cwd, session_id=None, on_text=None, on_permission=None, cancelled=None, on_session=None, on_usage=None, full_access=False, model=None, managed_home=None, mcp_servers=None, take_steer=None, on_steer_failure=None, connection_factory=None, media=None, on_activity=None, on_thought=None, thought_level=None, on_elicitation=None, on_unsupported_elicitation=None, session_instructions=None, roots=None, system_prompt_append=None, repeat_rules=False, delivery=None, pool_scope=None, on_pool_evict=None, on_segment_end=None):
+def _chat_turn_impl(*, text, cwd, session_id=None, on_text=None, on_permission=None, cancelled=None, on_session=None, on_usage=None, full_access=False, model=None, managed_home=None, mcp_servers=None, take_steer=None, on_steer_failure=None, on_steer_accepted=None, connection_factory=None, media=None, on_activity=None, on_thought=None, thought_level=None, on_elicitation=None, on_unsupported_elicitation=None, session_instructions=None, roots=None, system_prompt_append=None, repeat_rules=False, delivery=None, pool_scope=None, on_pool_evict=None, on_segment_end=None):
     """One whole turn, reusing a live per-session `agy acp` process when eligible."""
     media_mod, rules = _sibling('media'), _sibling('session_instructions')
     instructions = system_prompt_append or session_instructions
@@ -2417,7 +2521,8 @@ def _chat_turn_impl(*, text, cwd, session_id=None, on_text=None, on_permission=N
             before_step = _before_prompt_watermark(sid)
             stop = events.prompt(prepared['blocks'], cancelled, idle_timeout, max_timeout=max_timeout,
                                  tool_idle_timeout=tool_idle_timeout,
-                                 take_steer=take_steer, on_steer_failure=on_steer_failure, mark_sent=mark_sent)
+                                 take_steer=take_steer, on_steer_failure=on_steer_failure,
+                                 on_steer_accepted=on_steer_accepted, mark_sent=mark_sent)
             result, _ = finish_turn(sid, current, stop, events, pooled=False, before_step=before_step)
             return result
 
@@ -2491,7 +2596,8 @@ def _chat_turn_impl(*, text, cwd, session_id=None, on_text=None, on_permission=N
             before_step = _before_prompt_watermark(entry.sid)
             stop = events.prompt(prepared['blocks'], cancelled, idle_timeout, max_timeout=max_timeout,
                                  tool_idle_timeout=tool_idle_timeout,
-                                 take_steer=take_steer, on_steer_failure=on_steer_failure, mark_sent=mark_sent)
+                                 take_steer=take_steer, on_steer_failure=on_steer_failure,
+                                 on_steer_accepted=on_steer_accepted, mark_sent=mark_sent)
             result, official_error = finish_turn(entry.sid, current, stop, events, pooled=True, before_step=before_step)
         except PromptTimedOut as exc:
             can_keep = (
@@ -2525,18 +2631,17 @@ def _chat_turn_impl(*, text, cwd, session_id=None, on_text=None, on_permission=N
             result['pooled'] = False
         return result
 
-    prewarm_client, prewarm_hello = (None, None)
-    if managed_home is None:
-        prewarm_client, prewarm_hello = _PREWARM.take(
-            cwd=cwd,
-            full_access=full_access is True,
-            http_mcp=_needs_http(mcp_servers),
-            want_elicitation=on_elicitation is not None,
-            sandbox=sandbox_flag,
-            cloud_code_url=cc_url,
-            proxy_sig=proxy_sig,
-            include_default_customizations=inc_cust_flag,
-        )
+    prewarm_client, prewarm_hello = _PREWARM.take(
+        cwd=cwd,
+        full_access=full_access is True,
+        http_mcp=_needs_http(mcp_servers),
+        want_elicitation=on_elicitation is not None,
+        sandbox=sandbox_flag,
+        cloud_code_url=cc_url,
+        proxy_sig=proxy_sig,
+        include_default_customizations=inc_cust_flag,
+        managed_home=managed_home,
+    )
     if prewarm_client is not None:
         client = prewarm_client
         _LAST_TURN_DIAG.prewarm_hit = True
@@ -2545,12 +2650,20 @@ def _chat_turn_impl(*, text, cwd, session_id=None, on_text=None, on_permission=N
             full_access=full_access is True,
             http_mcp=_needs_http(mcp_servers),
             want_elicitation=on_elicitation is not None,
+            managed_home=managed_home,
         )
     else:
         client = Connection(cwd, full_access=full_access, managed_home=managed_home,
                             include_default_customizations=inc_cust_flag,
                             **({'http_mcp': True} if _needs_http(mcp_servers) else {}))
         client.__enter__()
+        _PREWARM.warm_async(
+            delay_s=3.0,
+            full_access=full_access is True,
+            http_mcp=_needs_http(mcp_servers),
+            want_elicitation=on_elicitation is not None,
+            managed_home=managed_home,
+        )
 
     tracked_sid = None
     hello = None
@@ -2577,7 +2690,8 @@ def _chat_turn_impl(*, text, cwd, session_id=None, on_text=None, on_permission=N
         before_step = _before_prompt_watermark(sid)
         stop = events.prompt(prepared['blocks'], cancelled, idle_timeout, max_timeout=max_timeout,
                              tool_idle_timeout=tool_idle_timeout,
-                             take_steer=take_steer, on_steer_failure=on_steer_failure, mark_sent=mark_sent)
+                             take_steer=take_steer, on_steer_failure=on_steer_failure,
+                             on_steer_accepted=on_steer_accepted, mark_sent=mark_sent)
         keep_warm = _is_poolable_peer(hello, pool_flag) and client.alive()
         result, official_error = finish_turn(sid, current, stop, events, pooled=keep_warm, before_step=before_step)
     except PromptTimedOut as exc:

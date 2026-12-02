@@ -545,16 +545,14 @@ def _find_anchor(rows: tuple[dict[str, Any], ...], watermark: dict[str, Any]) ->
         if rows[idx].get("role") == "user":
             nxt = idx + 1
             if assistant_hash:
-                matched_pos: int | None = None
-                scan = nxt
-                while scan < len(rows) and rows[scan].get("role") == "assistant":
-                    if _row_hash(rows[scan]) == assistant_hash or _row_hash_stripped(rows[scan]) == assistant_hash:
-                        matched_pos = scan
-                        break
-                    scan += 1
-                if matched_pos is not None:
-                    return matched_pos
-            if own_assistant or legacy_hash_anchor:
+                for scan in range(len(rows) - 1, idx, -1):
+                    if rows[scan].get("role") == "assistant" and (
+                        _row_hash(rows[scan]) == assistant_hash
+                        or _row_hash_stripped(rows[scan]) == assistant_hash
+                    ):
+                        return scan
+            outcome_state = str(watermark.get("outcome_state") or "").strip().lower()
+            if own_assistant or legacy_hash_anchor or outcome_state == "cancelled_acked":
                 while nxt < len(rows) and rows[nxt].get("role") == "assistant":
                     idx = nxt
                     nxt += 1
@@ -663,15 +661,16 @@ def _render_rows(rows: list[dict], *, truncated: bool) -> str:
     return "\n".join(lines)
 
 
-_TURN_CONTEXT_SEP = "\n\n<<<HERMES_TURN_CONTEXT>>>\n\n"
+_TURN_CONTEXT_MARKER = "<<<HERMES_TURN_CONTEXT>>>"
+_TURN_CONTEXT_SEP = f"\n\n{_TURN_CONTEXT_MARKER}\n\n"
 
 
 def _memory_block(turn_memory: str) -> str:
     raw = (turn_memory or "").strip()
     if not raw:
         return ""
-    if _TURN_CONTEXT_SEP in raw:
-        mem_part, ctx_part = raw.split(_TURN_CONTEXT_SEP, 1)
+    if _TURN_CONTEXT_MARKER in raw:
+        mem_part, ctx_part = raw.split(_TURN_CONTEXT_MARKER, 1)
     else:
         # Detect standalone surface/reaction context so it is not mislabeled as recalled memory.
         low = raw.lower()

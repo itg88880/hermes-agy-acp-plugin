@@ -502,6 +502,9 @@ class AccountStore:
                         ]
                     for sid in sids:
                         acp_client.evict_pooled_session(sid, close_bridges=True)
+                    prewarm = getattr(acp_client, "_PREWARM", None)
+                    if prewarm is not None and hasattr(prewarm, "close_if_home"):
+                        prewarm.close_if_home(old_home)
                 else:
                     acp_client.evict_all_pooled_sessions()
             except Exception:

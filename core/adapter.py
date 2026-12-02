@@ -956,6 +956,10 @@ def _build_projected_step_messages(
     out: list[dict[str, Any]] = []
     seen_ids: set[str] = set()
     for group in step_groups:
+        user_steer = str(group.get("user_steer") or "").strip()
+        if user_steer:
+            out.append({"role": "user", "content": user_steer})
+            continue
         tool_calls: list[dict[str, Any]] = []
         tool_rows: list[dict[str, Any]] = []
         for raw_cid in group.get("call_ids") or ():
@@ -1494,7 +1498,24 @@ def _run_turn_inner(agent: Any, request: Any) -> dict[str, Any]:
         text = _normalize_file_links("".join(streamed).rstrip())
         return f"{text}\n\n[{note}]" if text else ""
 
+    def _on_steer_accepted(steer_text: str) -> None:
+        _flush_thoughts(wait=True)
+        _flush_stream_hold()
+        if current_group[0] is not None:
+            current_group[0] = None
+        if pending_commentary:
+            pre_steer = _consume_pending_commentary()
+            if pre_steer:
+                step_groups.append({"reasoning": _consume_pending_thought(), "commentary": pre_steer, "call_ids": []})
+        clean_steer = str(steer_text or "").strip()
+        if clean_steer:
+            step_groups.append({"user_steer": clean_steer})
+            with suppress(Exception):
+                agent._touch_activity(f"steer accepted: {clean_steer[:80]}")
+
     extra["on_segment_end"] = _on_segment_end
+    if getattr(agent, "_drain_pending_steer", None):
+        extra["on_steer_accepted"] = _on_steer_accepted
 
     turn_routing_notes: list[str] = []
     if subagent_mode == "hermes":
@@ -1601,17 +1622,6 @@ def _run_turn_inner(agent: Any, request: Any) -> dict[str, Any]:
         written = bool(delivery.get("prompt_sent"))
         sid_for_wm = str(pending_state.get("session_id") or _read_state(agent, request.session_id).get("session_id") or "")
         cancel_acked, _ = _extract_cancel_ack(exc)
-        if written and not _binding_epoch_changed(agent, hsid_start, start_epoch):
-            _persist_turn_watermark(
-                agent,
-                request,
-                plan,
-                applied=True,
-                session_handle=sid_for_wm,
-                assistant_text="",
-                outcome_state="cancelled_acked" if cancel_acked else "unknown",
-                own_assistant=False,
-            )
         stopped = _unknown_delivery(sid_for_wm, written=written)
         if written and cancel_acked:
             stopped["outcome_unknown"] = False
@@ -1629,6 +1639,18 @@ def _run_turn_inner(agent: Any, request: Any) -> dict[str, Any]:
         projected = _build_projected_step_messages(
             step_groups, recorded_tools, dropped_tool_count=dropped_tools[0],
         )
+        if written and not _binding_epoch_changed(agent, hsid_start, start_epoch):
+            has_own_asst = bool(cancel_acked and (partial or any(m.get("role") == "assistant" for m in projected)))
+            _persist_turn_watermark(
+                agent,
+                request,
+                plan,
+                applied=True,
+                session_handle=sid_for_wm,
+                assistant_text=partial if (cancel_acked and partial) else "",
+                outcome_state="cancelled_acked" if cancel_acked else "unknown",
+                own_assistant=has_own_asst,
+            )
         if projected and (written or projected):
             stopped["projected_messages"] = projected
         if dropped_tools[0] > 0:
@@ -1659,17 +1681,6 @@ def _run_turn_inner(agent: Any, request: Any) -> dict[str, Any]:
         is_outcome_unknown = isinstance(exc, getattr(_client(), "PromptOutcomeUnknown", ()))
         cancel_acked, cancel_outcome = _extract_cancel_ack(exc)
         effective_cancel_acked = bool((is_timed_out or is_outcome_unknown) and cancel_acked)
-        if written and not _binding_epoch_changed(agent, hsid_start, start_epoch):
-            _persist_turn_watermark(
-                agent,
-                request,
-                plan,
-                applied=True,
-                session_handle=str(pending_state.get("session_id") or _read_state(agent, request.session_id).get("session_id") or ""),
-                assistant_text="",
-                outcome_state="cancelled_acked" if effective_cancel_acked else "unknown",
-                own_assistant=False,
-            )
         payload: dict[str, Any] = {"final_response": "", "error": _explain(exc),
                                    "delivery_state": "unknown" if written else "not_sent"}
         if is_timed_out:
@@ -1710,6 +1721,18 @@ def _run_turn_inner(agent: Any, request: Any) -> dict[str, Any]:
         projected = _build_projected_step_messages(
             step_groups, recorded_tools, dropped_tool_count=dropped_tools[0],
         )
+        if written and not _binding_epoch_changed(agent, hsid_start, start_epoch):
+            has_own_asst = bool(effective_cancel_acked and (partial or any(m.get("role") == "assistant" for m in projected)))
+            _persist_turn_watermark(
+                agent,
+                request,
+                plan,
+                applied=True,
+                session_handle=str(pending_state.get("session_id") or _read_state(agent, request.session_id).get("session_id") or ""),
+                assistant_text=partial if (effective_cancel_acked and partial) else "",
+                outcome_state="cancelled_acked" if effective_cancel_acked else "unknown",
+                own_assistant=has_own_asst,
+            )
         if projected:
             payload["projected_messages"] = projected
         if dropped_tools[0] > 0:
