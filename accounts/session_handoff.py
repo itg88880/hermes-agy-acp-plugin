@@ -544,28 +544,34 @@ def _parse_agy_binding(raw_cfg: Any) -> tuple[dict[str, Any], dict[str, Any], st
     return mc, agy_state, agy_sid, src_key
 
 
+def _effective_profile_sandbox_mode(profile_path: Path | None) -> str:
+    """Resolve effective 3-tier sandbox mode matching startup (including managed overlays & --ignore-user-config)."""
+    from .account_runtime import resolve_profile_sandbox_mode
+
+    use_active_runtime = profile_path is None
+    if not use_active_runtime:
+        with contextlib.suppress(Exception):
+            from hermes_cli.config import get_config_path
+            active_cfg = Path(get_config_path()).resolve()
+            if active_cfg == (Path(profile_path) / "config.yaml").resolve():
+                use_active_runtime = True
+    if use_active_runtime:
+        with contextlib.suppress(Exception):
+            from ..core import acp_client as _acp
+            rt = _acp.runtime_settings()
+            if isinstance(rt, dict) and rt.get("sandbox_mode") is not None:
+                return str(rt["sandbox_mode"])
+    return resolve_profile_sandbox_mode(profile_path=profile_path, default="strict")
+
+
 def _profile_sandbox_enabled(profile_path: Path | None) -> bool:
-    raw_env = os.environ.get("HERMES_AGY_SANDBOX")
-    if isinstance(raw_env, str) and raw_env.strip():
-        low = raw_env.strip().lower()
-        if low in ("1", "true", "yes", "on"):
-            return True
-        if low in ("0", "false", "no", "off"):
-            return False
-    if profile_path is not None:
-        cfg_file = Path(profile_path) / "config.yaml"
-        if cfg_file.is_file():
-            with contextlib.suppress(Exception):
-                import yaml
-                data = yaml.safe_load(cfg_file.read_text(encoding="utf-8", errors="replace")) or {}
-                entry = ((data.get("plugins") or {}).get("entries") or {}).get("agy-acp-spike")
-                if isinstance(entry, dict) and isinstance(entry.get("sandbox"), bool):
-                    return entry["sandbox"]
-    return True
+    return _effective_profile_sandbox_mode(profile_path) == "strict"
 
 
 def _validate_managed_workspace(dst_base: Path, raw_cwd: str, *, profile_path: Path | None = None) -> None:
-    """Enforce ``account_runtime.command`` workspace rules BEFORE migrating files or state.db."""
+    """Enforce ``account_runtime.validate_managed_workspace`` BEFORE migrating files or state.db."""
+    from .account_runtime import validate_managed_workspace
+
     cwd_text = str(raw_cwd or "").strip()
     if not cwd_text:
         return
@@ -578,57 +584,20 @@ def _validate_managed_workspace(dst_base: Path, raw_cwd: str, *, profile_path: P
             "当前会话工作目录无效或不可访问，无法迁入受管账号；请切换到独立项目目录后新建会话。",
             status_code=400,
         ) from None
-    restrict_workspace = _profile_sandbox_enabled(profile_path)
-    userhomes = {Path.home().resolve()}
-    with contextlib.suppress(Exception):
-        import pwd
-        userhomes.add(Path(pwd.getpwuid(os.getuid()).pw_dir).resolve())
-    accounts_root = dst_base.parent.parent.resolve()
-    if not restrict_workspace:
-        for userhome in userhomes:
-            cred_dirs = (
-                accounts_root,
-                userhome / ".gemini",
-                userhome / "Library" / "Keychains",
-                Path("/Library/Keychains"),
-            )
-            if (
-                not work.is_dir()
-                or "agy-accounts" in work.parts
-                or any(work == p or p in work.parents for p in cred_dirs)
-            ):
-                raise HandoffError(
-                    "当前会话工作目录位于凭据或受管账号目录内，无法迁入；请在普通目录中新建会话后再切换账号。",
-                    status_code=400,
-                )
-        return
-    for userhome in userhomes:
-        private = [
-            accounts_root,
-            userhome / ".gemini",
-            userhome / ".hermes",
-            userhome / "Library",
-            userhome / ".ssh",
-            userhome / ".config",
-            userhome / ".aws",
-            userhome / ".gnupg",
-            userhome / ".kube",
-            userhome / ".docker",
-            userhome / ".netrc",
-            userhome / ".npmrc",
-            userhome / ".pypirc",
-            Path("/Library/Keychains"),
-        ]
-        if (
-            not work.is_dir()
-            or "agy-accounts" in work.parts
-            or any(work == p or work in p.parents or p in work.parents for p in private)
-        ):
+    mode = _effective_profile_sandbox_mode(profile_path)
+    try:
+        validate_managed_workspace(dst_base, work, sandbox_mode=mode)
+    except ValueError:
+        if mode != "strict":
             raise HandoffError(
-                "当前会话工作目录（如 HOME、根目录或凭据/配置目录）受受管账号沙箱限制，无法迁入；"
-                "请先在独立项目目录中新建会话后再切换账号。",
+                "当前会话工作目录位于凭据或受管账号目录内，无法迁入；请在普通目录中新建会话后再切换账号。",
                 status_code=400,
-            )
+            ) from None
+        raise HandoffError(
+            "当前会话工作目录（如 HOME、根目录或凭据/配置目录）受受管账号沙箱限制，无法迁入；"
+            "请先在独立项目目录中新建会话后再切换账号。",
+            status_code=400,
+        ) from None
 
 
 def _iter_loaded_plugin_modules(suffix: str) -> list[Any]:

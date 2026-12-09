@@ -1081,6 +1081,375 @@ class TestSeatbeltMacOS(unittest.TestCase):
             self.assertLess(elapsed, 2.0, msg=f"security write stalled ({elapsed:.2f}s): {res.stderr}")
             self.assertEqual(res.returncode, 152, msg=f"unexpected rc={res.returncode}: {res.stderr}")
 
+    def test_sandbox_mode_parser_and_fail_closed_resolution(self) -> None:
+        from _hermes_agy_acp_spike_runtime.accounts import session_handoff
+
+        norm = self.runtime.normalize_sandbox_mode
+        res = self.runtime.resolve_sandbox_mode
+        self.assertEqual(norm(None), "strict")
+        self.assertEqual(norm(True), "strict")
+        self.assertEqual(norm(1), "strict")
+        self.assertEqual(norm("strict"), "strict")
+        self.assertEqual(norm("TRUE"), "strict")
+        self.assertEqual(norm("identity"), "identity")
+        self.assertEqual(norm("identity-only"), "identity")
+        self.assertEqual(norm("identity_only"), "identity")
+        self.assertEqual(norm(False), "off")
+        self.assertEqual(norm(0), "off")
+        self.assertEqual(norm("off"), "off")
+        self.assertEqual(norm("false"), "off")
+        self.assertEqual(norm("disabled"), "off")
+        # Unknown/typo/YAML-1.1 shorthand values must fail closed to strict
+        self.assertEqual(norm("n"), "strict")
+        self.assertEqual(norm("y"), "strict")
+        self.assertEqual(norm("stict"), "strict")
+        self.assertEqual(norm(123), "strict")
+        # Env typo must NOT fall through to config sandbox: false
+        self.assertEqual(res("stict", False), "strict")
+        self.assertEqual(res("  ", "identity"), "identity")
+        self.assertEqual(res(None, "identiy"), "strict")
+        self.assertEqual(res("off", True), "off")
+        self.assertEqual(res(None, False), "off")
+
+        # Raw YAML scalar parsing: startup and handoff must agree on every case including YAML 1.1 `n`,
+        # unquoted `0`/`1`, and malformed YAML.
+        with tempfile.TemporaryDirectory() as td:
+            prof = Path(td)
+            cases = (
+                ("sandbox: n", "strict", True),
+                ("sandbox: y", "strict", True),
+                ("sandbox: 0", "off", False),
+                ("sandbox: 1", "strict", True),
+                ("sandbox: false", "off", False),
+                ("sandbox: off", "off", False),
+                ("sandbox: identity", "identity", False),
+                ("sandbox: strict", "strict", True),
+                ("sandbox: [not, scalar]", "strict", True),
+                ("sandbox: !custom off", "strict", True),
+                ("sandbox: {{{broken", "strict", True),
+            )
+            for snippet, expected_mode, expected_strict in cases:
+                if "broken" in snippet:
+                    (prof / "config.yaml").write_text("plugins:\n  entries: {{{broken\n", encoding="utf-8")
+                else:
+                    (prof / "config.yaml").write_text(
+                        f"plugins:\n  entries:\n    agy-acp-spike:\n      {snippet}\n",
+                        encoding="utf-8",
+                    )
+                with mock.patch.dict(os.environ, {}, clear=False):
+                    os.environ.pop("HERMES_AGY_SANDBOX", None)
+                    got_mode = self.runtime.resolve_profile_sandbox_mode(profile_path=prof)
+                    self.assertEqual(got_mode, expected_mode, msg=f"snippet={snippet!r}")
+                    self.assertIs(session_handoff._profile_sandbox_enabled(prof), expected_strict, msg=f"snippet={snippet!r}")
+            # Invalid UTF-8 bytes must fail closed cleanly (never raise UnicodeDecodeError)
+            (prof / "config.yaml").write_bytes(b"\xff\xfe\x00invalid-utf8")
+            with mock.patch.dict(os.environ, {}, clear=False):
+                os.environ.pop("HERMES_AGY_SANDBOX", None)
+                self.assertEqual(self.runtime.resolve_profile_sandbox_mode(profile_path=prof), "strict")
+                self.assertIs(session_handoff._profile_sandbox_enabled(prof), True)
+
+            # YAML `<<` merge key inheriting `sandbox: n` must fail closed to strict (NOT slip past raw scan)
+            (prof / "config.yaml").write_text(
+                "_base: &base\n  sandbox: n\nplugins:\n  entries:\n    agy-acp-spike:\n      <<: *base\n",
+                encoding="utf-8",
+            )
+            with mock.patch.dict(os.environ, {}, clear=False):
+                os.environ.pop("HERMES_AGY_SANDBOX", None)
+                self.assertEqual(self.runtime.resolve_profile_sandbox_mode(profile_path=prof), "strict")
+                self.assertIs(session_handoff._profile_sandbox_enabled(prof), True)
+
+    def test_identity_mode_blocks_all_host_homes_and_has_no_unsandboxed_exec(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            td_p = Path(td).resolve()
+            home = td_p / "agy-accounts" / "homes" / ("d" * 32)
+            home.mkdir(parents=True, mode=0o700)
+            os.chmod(home, 0o700)
+            alt_home = td_p / "alt-home"
+            alt_gemini = alt_home / ".gemini"
+            alt_bin = alt_gemini / "bin"
+            alt_bin.mkdir(parents=True)
+            alt_agy = alt_bin / "agy"
+            alt_agy.write_bytes(b"#!/bin/sh\nexit 0\n")
+            os.chmod(alt_agy, 0o755)
+            alt_secret = alt_gemini / "secret.txt"
+            alt_secret.write_text("host-gemini-secret", encoding="utf-8")
+            work = td_p / "work"
+            work.mkdir()
+
+            with mock.patch.dict(os.environ, {"HOME": str(alt_home), "PATH": "/usr/bin:/bin"}, clear=True), \
+                 mock.patch.object(self.runtime, "supported", return_value=True):
+                cmd, env = self.runtime.command(
+                    home,
+                    ["acp", "--disable-telemetry"],
+                    workspace=work,
+                    sandbox_mode="identity",
+                )
+            self.assertEqual(cmd[0], "/usr/bin/sandbox-exec")
+            self.assertNotIn("AGY_CLI_FORCE_FILE_TOKEN_STORAGE", env)
+            p_idx = cmd.index("-p")
+            profile = cmd[p_idx + 1]
+            # Zero `(with no-sandbox)` escapes and NO EXE_DIR widening in identity Seatbelt
+            self.assertNotIn("no-sandbox", profile)
+            self.assertNotIn("EXE_DIR", profile)
+            self.assertNotIn('"/usr/bin/top"', profile)
+            self.assertNotIn('"/bin/ps"', profile)
+            # Cross-profile agy-accounts regex deny must be present
+            self.assertIn('[Aa][Gg][Yy]-[Aa][Cc][Cc][Oo][Uu][Nn][Tt][Ss]', profile)
+            # Both inherited HOME and pwd home .gemini + Keychains must be parameterized and denied
+            d_params = {cmd[i + 1].split("=", 1)[0]: cmd[i + 1].split("=", 1)[1] for i in range(len(cmd) - 1) if cmd[i] == "-D"}
+            denied_paths = [v for k, v in d_params.items() if k.startswith("DENY_PATH_")]
+            self.assertIn(str(alt_gemini.resolve()), denied_paths)
+            self.assertIn(str(alt_home / "Library" / "Keychains"), denied_paths)
+            import pwd
+            real_pw_home = Path(pwd.getpwuid(os.getuid()).pw_dir).resolve()
+            self.assertIn(str(real_pw_home / ".gemini"), denied_paths)
+
+            # Live macOS Seatbelt enforcement check: blocks inherited HOME/.gemini AND other-profile agy-accounts
+            other_prof_acc = td_p / "other-profile" / "agy-accounts" / "homes" / ("c" * 32)
+            other_prof_acc.mkdir(parents=True, mode=0o700)
+            other_prof_tok = other_prof_acc / "token.json"
+            other_prof_tok.write_text("other-profile-secret", encoding="utf-8")
+            if sys.platform == "darwin" and self.runtime.supported():
+                sb_prefix = cmd[: p_idx + 2]
+                for target_secret in (alt_secret, other_prof_tok):
+                    res = subprocess.run(
+                        [*sb_prefix, sys.executable, "-I", "-c", f"open({str(target_secret)!r}, 'rb').read(1)"],
+                        env=env,
+                        cwd=str(work),
+                        capture_output=True,
+                        text=True,
+                        timeout=5,
+                    )
+                    self.assertNotEqual(res.returncode, 0)
+                    self.assertIn("PermissionError", res.stderr)
+
+    def test_off_mode_pins_0500_binary_guards_symlinks_and_fails_closed(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            td_p = Path(td).resolve()
+            accounts_root = td_p / "agy-accounts"
+            home = accounts_root / "homes" / ("e" * 32)
+            sibling = accounts_root / "homes" / ("f" * 32)
+            home.mkdir(parents=True, mode=0o700)
+            sibling.mkdir(parents=True, mode=0o700)
+            os.chmod(home, 0o700)
+            os.chmod(sibling, 0o700)
+            work = td_p / "work"
+            work.mkdir()
+            fake_userhome = td_p / "userhome"
+            fake_agy = fake_userhome / ".gemini" / "bin" / "agy"
+            fake_agy.parent.mkdir(parents=True)
+            marked_payload = b"#!/bin/sh\n# AGY_CLI_FORCE_FILE_TOKEN_STORAGE\nexit 0\n"
+            fake_agy.write_bytes(marked_payload)
+            os.chmod(fake_agy, 0o755)
+            orig_st = fake_agy.stat()
+            fake_env = {
+                "HOME": str(fake_userhome),
+                "PATH": "/opt/homebrew/bin:/usr/bin:/bin",
+                "AGY_CLI_FORCE_FILE_TOKEN_STORAGE": "false",
+            }
+            with mock.patch.dict(os.environ, fake_env, clear=True), \
+                 mock.patch.object(self.runtime, "supported", return_value=True):
+                # 0. Unsigned script with marker comment MUST be rejected when signature check is active
+                unsigned_cmd, unsigned_env = self.runtime.command(
+                    home,
+                    ["acp", "--disable-telemetry"],
+                    workspace=work,
+                    sandbox_mode="off",
+                )
+                self.assertEqual(unsigned_cmd[0], "/usr/bin/sandbox-exec")
+                self.assertNotIn("AGY_CLI_FORCE_FILE_TOKEN_STORAGE", unsigned_env)
+
+            with mock.patch.dict(os.environ, fake_env, clear=True), \
+                 mock.patch.object(self.runtime, "supported", return_value=True), \
+                 mock.patch.object(self.runtime, "_verify_official_binary_signature", return_value=True):
+                # 1. Verified official binary -> executes immutable 0500 pinned clone in launcher-only
+                #    `accounts_root/.verified-bins` (OUTSIDE worker ROOT0!), env forced to 'true'
+                cmd, env, actual_mode, actual_fp = self.runtime.resolve_command(
+                    home,
+                    ["acp", "--disable-telemetry"],
+                    workspace=work,
+                    sandbox_mode="off",
+                    path_env="/opt/homebrew/bin:/usr/bin:/bin",
+                )
+                self.assertEqual(actual_mode, "off")
+                self.assertTrue(bool(actual_fp))
+                self.assertNotEqual(cmd[0], "/usr/bin/sandbox-exec")
+                self.assertNotEqual(cmd[0], str(fake_agy.resolve()))
+                pinned_path = Path(cmd[0])
+                self.assertEqual(pinned_path.parent, (accounts_root / ".verified-bins").resolve())
+                self.assertNotIn(home.resolve(), pinned_path.parents)
+                self.assertEqual(pinned_path.stat().st_mode & 0o777, 0o500)
+                self.assertEqual(cmd[1:], ["acp", "--disable-telemetry"])
+                self.assertEqual(env["AGY_CLI_FORCE_FILE_TOKEN_STORAGE"], "true")
+                self.assertEqual(env["HOME"], str(home))
+                self.assertEqual(env["CFFIXED_USER_HOME"], str(home))
+                self.assertIn("/opt/homebrew/bin", env["PATH"])
+
+                # 2. Replacing source in-place with SAME SIZE & RESTORED MTIME cannot alter pinned binary
+                #    and invalidates cache via st_ctime_ns -> next call fails closed to identity Seatbelt!
+                unmarked_same_len = b"#!/bin/sh\n# XXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXX\nexit 0\n"
+                self.assertEqual(len(unmarked_same_len), len(marked_payload))
+                with open(fake_agy, "r+b") as fh:
+                    fh.seek(0)
+                    fh.write(unmarked_same_len)
+                os.utime(fake_agy, ns=(orig_st.st_atime_ns, orig_st.st_mtime_ns))
+                self.assertEqual(pinned_path.read_bytes(), marked_payload)
+                self.assertFalse(self.runtime.supports_force_file_token_storage(fake_agy))
+
+                fb_cmd, fb_env, fb_mode, _ = self.runtime.resolve_command(
+                    home,
+                    ["acp", "--disable-telemetry"],
+                    workspace=work,
+                    sandbox_mode="off",
+                )
+                self.assertEqual(fb_mode, "identity")
+                self.assertEqual(fb_cmd[0], "/usr/bin/sandbox-exec")
+                self.assertIn("(allow default)", fb_cmd[fb_cmd.index("-p") + 1])
+                self.assertNotIn("no-sandbox", fb_cmd[fb_cmd.index("-p") + 1])
+                self.assertNotIn("AGY_CLI_FORCE_FILE_TOKEN_STORAGE", fb_env)
+
+                # 3. Restore valid marker -> off works again
+                fake_agy.write_bytes(marked_payload)
+                os.chmod(fake_agy, 0o755)
+                self.assertTrue(self.runtime.supports_force_file_token_storage(fake_agy))
+
+                # 4. Credential directories (including uppercase APFS spelling on macOS) rejected in off mode
+                with self.assertRaises(ValueError):
+                    self.runtime.command(home, ["acp"], workspace=accounts_root, sandbox_mode="off")
+                with self.assertRaises(ValueError):
+                    self.runtime.command(home, ["acp"], workspace=fake_userhome / ".gemini", sandbox_mode="off")
+                if sys.platform == "darwin":
+                    with self.assertRaises(ValueError):
+                        self.runtime.command(home, ["acp"], workspace=fake_userhome / ".GEMINI", sandbox_mode="off")
+
+                # 5. Probes without workspace MUST remain strict Seatbelt even if sandbox_mode='off',
+                #    and strict Seatbelt denies cross-profile agy-accounts inside workspaces
+                probe_cmd, probe_env = self.runtime.command(home, ["models"], workspace=None, sandbox_mode="off")
+                self.assertEqual(probe_cmd[0], "/usr/bin/sandbox-exec")
+                strict_prof = probe_cmd[probe_cmd.index("-p") + 1]
+                self.assertIn("(deny default)", strict_prof)
+                self.assertIn('[Aa][Gg][Yy]-[Aa][Cc][Cc][Oo][Uu][Nn][Tt][Ss]', strict_prof)
+                self.assertNotIn("AGY_CLI_FORCE_FILE_TOKEN_STORAGE", probe_env)
+
+                # 6. Symlink OR hardlink inside managed credential path -> MUST refuse launch with ValueError
+                #    (even identity/strict ROOT0 must never read a hardlinked sibling token!)
+                sib_token = sibling / "stolen-token"
+                sib_token.write_text('{"access_token":"secret"}', encoding="utf-8")
+                os.chmod(sib_token, 0o600)
+                cli_dir = home / ".gemini" / "antigravity-cli"
+                cli_dir.mkdir(parents=True, mode=0o700)
+                tok_target = cli_dir / "antigravity-oauth-token"
+                tok_target.symlink_to(sib_token)
+                with self.assertRaises(ValueError):
+                    self.runtime.command(home, ["acp"], workspace=work, sandbox_mode="off")
+                with self.assertRaises(ValueError):
+                    self.runtime.command(home, ["acp"], workspace=work, sandbox_mode="identity")
+                tok_target.unlink()
+
+                # Hardlink (st_nlink == 2) MUST also refuse launch!
+                os.link(sib_token, tok_target)
+                with self.assertRaises(ValueError):
+                    self.runtime.command(home, ["acp"], workspace=work, sandbox_mode="off")
+                with self.assertRaises(ValueError):
+                    self.runtime.command(home, ["acp"], workspace=work, sandbox_mode="identity")
+                # effective_sandbox_state MUST also raise ValueError across ALL managed modes
+                # rather than downgrading off -> identity on credential compromise
+                for compromised_mode in ("off", "identity", "strict"):
+                    with self.assertRaises(ValueError):
+                        self.runtime.effective_sandbox_state(
+                            compromised_mode, managed_home=home, workspace=work, exe=fake_agy
+                        )
+                tok_target.unlink()
+
+                # 7. Loose (0755) OR inaccessible (0000) .verified-bins MUST fail closed to identity AND
+                #    match effective_sandbox_state prediction cleanly (not raise)
+                pin_dir = accounts_root / ".verified-bins"
+                for bad_mode in (0o755, 0o000):
+                    os.chmod(pin_dir, bad_mode)
+                    try:
+                        pred_mode, _ = self.runtime.effective_sandbox_state("off", managed_home=home, workspace=work, exe=fake_agy)
+                        self.assertEqual(pred_mode, "identity")
+                        bad_perm_cmd, bad_perm_env, bad_perm_mode, _ = self.runtime.resolve_command(
+                            home, ["acp"], workspace=work, sandbox_mode="off"
+                        )
+                        self.assertEqual(bad_perm_mode, "identity")
+                        self.assertEqual(bad_perm_cmd[0], "/usr/bin/sandbox-exec")
+                        self.assertNotIn("AGY_CLI_FORCE_FILE_TOKEN_STORAGE", bad_perm_env)
+                    finally:
+                        os.chmod(pin_dir, 0o700)
+
+                # Restoring valid perms re-enables off mode + hold_pin_lease returns open LOCK_SH fd
+                ok_cmd, ok_env, ok_mode, _fp, lease_fd = self.runtime.resolve_command(
+                    home, ["acp"], workspace=work, sandbox_mode="off", hold_pin_lease=True
+                )
+                try:
+                    self.assertEqual(ok_mode, "off")
+                    self.assertNotEqual(ok_cmd[0], "/usr/bin/sandbox-exec")
+                    self.assertEqual(ok_env["AGY_CLI_FORCE_FILE_TOKEN_STORAGE"], "true")
+                    self.assertIsNotNone(lease_fd)
+                finally:
+                    if lease_fd is not None:
+                        os.close(lease_fd)
+
+                # 8. If credential tree is compromised DURING failed binary pinning, resolve_command
+                #    MUST raise ValueError instead of downgrading to identity Seatbelt
+                def _pin_fail_while_tampering(_aroot, _exe, *, hold_lease=False):
+                    os.link(sib_token, tok_target)
+                    return None
+
+                try:
+                    with mock.patch.object(self.runtime, "_pin_verified_off_binary", side_effect=_pin_fail_while_tampering):
+                        with self.assertRaises(ValueError):
+                            self.runtime.resolve_command(home, ["acp"], workspace=work, sandbox_mode="off")
+                finally:
+                    if tok_target.exists():
+                        tok_target.unlink()
+
+                # 9. If validation raises AFTER _pin_verified_off_binary acquired a lease_fd
+                #    (e.g. bad proxy_url), resolve_command MUST close lease_fd (zero FD leak)
+                import errno as _errno
+                captured_lease_fds = []
+                real_pin = self.runtime._pin_verified_off_binary
+
+                def _capture_pin(*a, **kw):
+                    res = real_pin(*a, **kw)
+                    if res is not None and res[2] is not None:
+                        captured_lease_fds.append(res[2])
+                    return res
+
+                with mock.patch.object(self.runtime, "_pin_verified_off_binary", side_effect=_capture_pin):
+                    with self.assertRaises(ValueError):
+                        self.runtime.resolve_command(
+                            home, ["acp"], workspace=work, sandbox_mode="off",
+                            proxy_url="http://127.0.0.1:999999", hold_pin_lease=True,
+                        )
+                self.assertEqual(len(captured_lease_fds), 1)
+                with self.assertRaises(OSError) as fd_exc:
+                    os.fstat(captured_lease_fds[0])
+                self.assertEqual(fd_exc.exception.errno, _errno.EBADF)
+
+                # 10. BaseException (KeyboardInterrupt) during old-clone retention pruning MUST
+                #     close lease_fd inside _pin_verified_off_binary's finally (zero FD leak)
+                fresh_aroot = Path(td) / "fresh-accounts-ki"
+                fresh_aroot.mkdir(mode=0o700)
+                ki_fds = []
+                real_os_open = os.open
+
+                def _track_pin_open(path, *a, **kw):
+                    fd = real_os_open(path, *a, **kw)
+                    if str(path).startswith(".agy-pin-"):
+                        ki_fds.append(fd)
+                    return fd
+
+                with mock.patch.object(self.runtime.os, "open", side_effect=_track_pin_open), \
+                     mock.patch.object(self.runtime.os, "scandir", side_effect=KeyboardInterrupt("prune interrupted")):
+                    with self.assertRaises(KeyboardInterrupt):
+                        self.runtime._pin_verified_off_binary(fresh_aroot, fake_agy, hold_lease=True)
+                self.assertEqual(len(ki_fds), 1)
+                with self.assertRaises(OSError) as ki_fd_exc:
+                    os.fstat(ki_fds[0])
+                self.assertEqual(ki_fd_exc.exception.errno, _errno.EBADF)
+
 
 class TestAuditRegressionFixes(unittest.TestCase):
     def setUp(self) -> None:

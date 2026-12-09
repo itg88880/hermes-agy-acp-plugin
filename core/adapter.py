@@ -2636,9 +2636,15 @@ def _run_turn_inner(
     del_kw = {"preserve_bearer": preserve_relay_bearer}
     ht_kw = {"preserve_bearer": preserve_relay_bearer} if _accepts(host_tools_mcp, "preserve_bearer") else {}
     try:
-        sandbox_flag = bool(_client().runtime_settings().get("sandbox", True))
+        _mode_fn = getattr(_client(), "_sandbox_mode_from_rt", None)
+        turn_sandbox_mode = _mode_fn(rt) if callable(_mode_fn) else ("strict" if bool(rt.get("sandbox", True)) else "off")
     except Exception:
-        sandbox_flag = True
+        turn_sandbox_mode = "strict"
+    if home is None and turn_sandbox_mode == "identity":
+        # System route has no managed Seatbelt; fail closed to strict (--sandbox) for both
+        # ACP permission enforcement and CLI launch.
+        turn_sandbox_mode = "strict"
+    sandbox_flag = turn_sandbox_mode == "strict"
 
     def _on_resume_fallback(new_sid: str, opened: dict[str, Any] | None = None) -> str:
         history = getattr(getattr(request, "context", None), "history", ()) or ()
@@ -2724,6 +2730,7 @@ def _run_turn_inner(
             if resume_kw and _accepts(chat_turn, "resume_fallback_user_text"):
                 resume_kw["resume_fallback_user_text"] = turn_user_text
             proxy_kw = {"proxy_url": account_proxy_url} if (account_proxy_url and _accepts(chat_turn, "proxy_url")) else {}
+            sandbox_kw = {"sandbox_mode": turn_sandbox_mode} if _accepts(chat_turn, "sandbox_mode") else {}
             result = chat_turn(
                 text=text,
                 cwd=effective_cwd, session_id=state.get("session_id") or None,
@@ -2736,6 +2743,7 @@ def _run_turn_inner(
                 **({"repeat_rules": True} if plan.repeat_text else {}),
                 **resume_kw,
                 **proxy_kw,
+                **sandbox_kw,
                 **extra,
                 **({"mcp_servers": servers} if servers else {}),
                 **({"managed_home": home} if home is not None else {}),
@@ -2815,6 +2823,8 @@ def _run_turn_inner(
                     cont_kw["managed_home"] = home
                 if proxy_kw:
                     cont_kw.update(proxy_kw)
+                if sandbox_kw:
+                    cont_kw.update(sandbox_kw)
                 cont_res = chat_turn(**cont_kw)
                 if not isinstance(cont_res, dict) or cont_res.get("prompt_sent") is False:
                     break

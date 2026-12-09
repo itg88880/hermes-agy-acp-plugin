@@ -5,6 +5,7 @@ import functools
 import hashlib
 from collections.abc import Mapping, Sequence
 import importlib
+import inspect
 import json
 import logging
 import math
@@ -479,7 +480,7 @@ _ENV_NAME_RE = re.compile(r'^[A-Za-z_][A-Za-z0-9_]{0,127}$')
 _PASSTHROUGH_ENV_MAX = 64
 _PASSTHROUGH_ENV_DENY = frozenset({
     'HOME', 'CFFIXED_USER_HOME', 'TMPDIR', 'PATH', 'USER', 'LOGNAME', 'SHELL',
-    'HERMES_ACP_MANAGED', 'AGY_CLI_DISABLE_AUTO_UPDATE', 'PYTHONUNBUFFERED',
+    'HERMES_ACP_MANAGED', 'AGY_CLI_DISABLE_AUTO_UPDATE', 'AGY_CLI_FORCE_FILE_TOKEN_STORAGE', 'PYTHONUNBUFFERED',
     'CLOUD_CODE_URL', 'HERMES_HOME', 'XDG_CONFIG_HOME', 'XDG_DATA_HOME', 'XDG_CACHE_HOME',
 })
 _PASSTHROUGH_ENV_DENY_PREFIXES = (
@@ -524,17 +525,71 @@ def _resolve_passthrough_env(names) -> dict[str, str]:
     return resolved
 
 
+def _normalize_sandbox_mode(raw, *, default='strict'):
+    return _sibling('account_runtime').normalize_sandbox_mode(raw, default=default)
+
+
+def _sandbox_mode_from_rt(rt, *, default='strict'):
+    if isinstance(rt, Mapping):
+        if rt.get('sandbox_mode') is not None:
+            return _normalize_sandbox_mode(rt.get('sandbox_mode'), default=default)
+        if 'sandbox' in rt:
+            return _normalize_sandbox_mode(rt.get('sandbox'), default=default)
+    return default
+
+
+def _accepts_kwarg(fn, name):
+    target = getattr(fn, 'side_effect', None)
+    check = target if callable(target) else fn
+    try:
+        sig = inspect.signature(check)
+    except (TypeError, ValueError):
+        return False
+    for param in sig.parameters.values():
+        if param.kind == inspect.Parameter.VAR_KEYWORD or (
+            param.name == name and param.kind in (inspect.Parameter.POSITIONAL_OR_KEYWORD, inspect.Parameter.KEYWORD_ONLY)
+        ):
+            return True
+    return False
+
+
 def runtime_settings():
     """Effective timeout, sandbox, and session-pool settings (plugin config + env overrides)."""
     entry = {}
+    cfg_raw_obj = None
+    cfg_file_path = None
+    cfg_read_failed = False
+    user_cfg_ignored = False
     try:
-        from hermes_cli.config import load_config_readonly
-        cfg = load_config_readonly()
-        candidate = ((cfg.get('plugins') or {}).get('entries') or {}).get('agy-acp-spike')
-        if isinstance(candidate, Mapping):
-            entry = candidate
+        _hc_cfg = sys.modules.get('hermes_cli.config') or importlib.import_module('hermes_cli.config')
+        load_fn = getattr(_hc_cfg, 'load_config_readonly', None)
+        if callable(load_fn):
+            cfg_raw_obj = load_fn()
+            if type(cfg_raw_obj).__name__ == 'FailedConfigRead' or not isinstance(cfg_raw_obj, Mapping):
+                cfg_read_failed = True
+            else:
+                candidate = ((cfg_raw_obj.get('plugins') or {}).get('entries') or {}).get('agy-acp-spike')
+                if isinstance(candidate, Mapping):
+                    entry = candidate
+            # Inspect raw YAML scalar on the real Hermes user config file when user config is active,
+            # while still honoring FailedConfigRead, --ignore-user-config, and managed overlays.
+            get_path = getattr(_hc_cfg, 'get_config_path', None)
+            ignore_fn = getattr(_hc_cfg, 'user_config_ignored', None)
+            if callable(ignore_fn):
+                try:
+                    user_cfg_ignored = bool(ignore_fn())
+                except Exception:
+                    user_cfg_ignored = False
+            if (
+                not cfg_read_failed
+                and not user_cfg_ignored
+                and callable(get_path)
+                and getattr(load_fn, '__module__', '') == 'hermes_cli.config'
+            ):
+                cfg_file_path = Path(get_path())
     except Exception:
         entry = {}
+        cfg_read_failed = True
 
     idle_raw = os.environ.get('HERMES_AGY_IDLE_TIMEOUT', entry.get('idle_timeout_seconds'))
     idle_timeout = _optional_timeout(idle_raw, DEFAULT_IDLE_TIMEOUT, floor=5.0)
@@ -559,9 +614,31 @@ def runtime_settings():
     ttl_raw = os.environ.get('HERMES_AGY_POOL_IDLE_TTL', entry.get('pool_idle_ttl_seconds'))
     pool_idle_ttl = _nonneg_float(ttl_raw, DEFAULT_POOL_IDLE_TTL)
 
-    sandbox_env = _optional_bool(os.environ.get('HERMES_AGY_SANDBOX'))
-    sandbox_cfg = _optional_bool(entry.get('sandbox'))
-    sandbox = sandbox_env if sandbox_env is not None else (sandbox_cfg if sandbox_cfg is not None else True)
+    ar_mod = _sibling('account_runtime')
+    raw_env_sbx = os.environ.get('HERMES_AGY_SANDBOX')
+    env_parsed = ar_mod._parse_sandbox_mode(raw_env_sbx)
+    if env_parsed is ar_mod._UNSET_SANDBOX:
+        logger.warning('Invalid HERMES_AGY_SANDBOX value %r; failing closed to strict', raw_env_sbx)
+        sandbox_mode = 'strict'
+    elif env_parsed is not None:
+        sandbox_mode = env_parsed
+    elif cfg_read_failed:
+        sandbox_mode = 'strict'
+    else:
+        merged_mode = ar_mod.resolve_sandbox_mode(None, entry.get('sandbox'), default='strict')
+        if cfg_file_path is not None:
+            raw_mode, raw_ok = ar_mod.read_sandbox_mode_from_yaml_file(cfg_file_path)
+            if not raw_ok:
+                sandbox_mode = 'strict'
+            elif raw_mode is not None:
+                # Take the more restrictive of Hermes's merged policy (managed overlays)
+                # and the user's raw YAML scalar.
+                sandbox_mode = ar_mod.more_restrictive_sandbox_mode(merged_mode, raw_mode)
+            else:
+                sandbox_mode = merged_mode
+        else:
+            sandbox_mode = merged_mode
+    sandbox = sandbox_mode == 'strict'
 
     cust_env = _optional_bool(os.environ.get('HERMES_AGY_INCLUDE_DEFAULT_CUSTOMIZATIONS'))
     cust_cfg = _optional_bool(entry.get('include_default_customizations'))
@@ -608,6 +685,7 @@ def runtime_settings():
         'session_pool': session_pool,
         'pool_idle_ttl_seconds': pool_idle_ttl,
         'sandbox': sandbox,
+        'sandbox_mode': sandbox_mode,
         'include_default_customizations': include_default_customizations,
         'agy_fast_mcp': agy_fast_mcp,
         'delegation_bridge': delegation_bridge,
@@ -883,13 +961,24 @@ class PromptInterrupted(InterruptedError):
 
 class Connection:
     def __init__(self, cwd, *, full_access=False, managed_home=None, http_mcp=False, sandbox=None,
-                 include_default_customizations=None, proxy_url=None):
+                 sandbox_mode=None, include_default_customizations=None, proxy_url=None):
         self.http_mcp = http_mcp
         self.managed_home = managed_home
         self.proxy_url = str(proxy_url).strip() if isinstance(proxy_url, str) and proxy_url.strip() else None
         self.full_access = full_access is True
-        rt = runtime_settings() if (sandbox is None or include_default_customizations is None) else None
-        self.sandbox = bool(rt['sandbox']) if sandbox is None else bool(sandbox)
+        rt = runtime_settings() if ((sandbox is None and sandbox_mode is None) or include_default_customizations is None) else None
+        if sandbox_mode is not None:
+            self.sandbox_mode = _normalize_sandbox_mode(sandbox_mode)
+        elif sandbox is not None:
+            self.sandbox_mode = _normalize_sandbox_mode(sandbox)
+        else:
+            self.sandbox_mode = _sandbox_mode_from_rt(rt)
+        if self.managed_home is None and self.sandbox_mode == 'identity':
+            # System route has no managed Seatbelt; fail closed to strict (--sandbox).
+            self.sandbox_mode = 'strict'
+        self.sandbox = self.sandbox_mode == 'strict'
+        self.effective_sandbox_mode = self.sandbox_mode
+        self.exe_fingerprint = ''
         self.include_default_customizations = (
             bool(rt.get('include_default_customizations', False))
             if include_default_customizations is None
@@ -963,48 +1052,130 @@ class Connection:
         if self.full_access:
             argv.append('--dangerously-skip-permissions')
         rt = runtime_settings()
-        if self.managed_home is not None:
-            command = _sibling('account_runtime').command
-            cmd_kw = {'workspace': self.cwd}
-            if not self.sandbox:
-                cmd_kw['restrict_workspace'] = False
-                cmd_kw['path_env'] = env['PATH']
-            if self.proxy_url:
-                cmd_kw['proxy_url'] = self.proxy_url
-            argv, env = command(self.managed_home, argv[1:], **cmd_kw)
-        elif self.proxy_url:
-            env['HTTPS_PROXY'] = self.proxy_url
-            env['HTTP_PROXY'] = self.proxy_url
-            env['https_proxy'] = self.proxy_url
-            env['http_proxy'] = self.proxy_url
-            env.pop('ALL_PROXY', None)
-            env.pop('all_proxy', None)
-        for pt_key, pt_val in _resolve_passthrough_env(rt.get('passthrough_env')).items():
-            env[pt_key] = pt_val
-        cc_url = _reachable_cloud_code_url(rt.get('cloud_code_url'))
-        if cc_url:
-            env['CLOUD_CODE_URL'] = cc_url
-        if self.http_mcp or cc_url:
-            # Never send a loopback MCP bearer or CLOUD_CODE_URL through an inherited network proxy.
-            # Keep non-empty NO_PROXY and no_proxy independent so one side never widens the other.
-            upper_base = env.get('NO_PROXY') or env.get('no_proxy')
-            lower_base = env.get('no_proxy') or env.get('NO_PROXY')
-            env['NO_PROXY'] = _merge_no_proxy(upper_base, 'localhost,127.0.0.1,::1')
-            env['no_proxy'] = _merge_no_proxy(lower_base, 'localhost,127.0.0.1,::1')
-        # Tell Antigravity lifecycle hooks (e.g. hermes-memory) that Hermes already owns
-        # per-turn Hindsight recall and post-turn retain (while still letting SessionStart
-        # load local USER.md / MEMORY.md core memory), disable background CLI update checks,
-        # and keep Python stdio unbuffered for low-latency streaming.
-        env.update(
-            HERMES_ACP_MANAGED='1',
-            AGY_CLI_DISABLE_AUTO_UPDATE='true',
-            PYTHONUNBUFFERED='1',
-        )
-        self.proc = subprocess.Popen(
-            argv, cwd=self.cwd, env=env, bufsize=0,
-            stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-            start_new_session=True,
-        )
+        ar_mod = _sibling('account_runtime')
+        pin_lease_fd = None
+        launch_lock_fd = None
+        off_launch_home = None
+        off_spawn_home = None
+        try:
+            if self.managed_home is not None:
+                # Serialize off-mode launch via .launch.lock FIRST, block new strict/identity
+                # caching for this home, and synchronously drain any idle or in-flight closes.
+                if self.sandbox_mode == 'off':
+                    import fcntl as _fcntl
+                    _home_p = Path(self.managed_home).resolve(strict=True)
+                    launch_lock_fd = os.open(
+                        str(_home_p / '.launch.lock'),
+                        os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC,
+                        0o600,
+                    )
+                    if not stat.S_ISREG(os.fstat(launch_lock_fd).st_mode):
+                        raise OSError('AGY managed launch lock must be a regular file')
+                    _fcntl.flock(launch_lock_fd, _fcntl.LOCK_EX)
+                    off_launch_home = _HOME_CLOSE_BARRIER.enter_off_launch(self.managed_home)
+                    _POOL.evict_home(self.managed_home, exclude_mode='off')
+                    _PREWARM.close_if_home(self.managed_home, exclude_mode='off')
+                    _HOME_CLOSE_BARRIER.wait_home(self.managed_home, exclude_mode='off')
+                command = ar_mod.command
+                cmd_kw = {'workspace': self.cwd}
+                if self.sandbox_mode != 'strict':
+                    cmd_kw['restrict_workspace'] = False
+                    cmd_kw['path_env'] = env['PATH']
+                if _accepts_kwarg(command, 'sandbox_mode'):
+                    cmd_kw['sandbox_mode'] = self.sandbox_mode
+                if self.proxy_url:
+                    cmd_kw['proxy_url'] = self.proxy_url
+                is_unpatched_cmd = (
+                    getattr(command, '__module__', '').endswith('account_runtime')
+                    and callable(getattr(ar_mod, 'resolve_command', None))
+                )
+                if is_unpatched_cmd:
+                    argv, env, actual_eff, actual_fp, pin_lease_fd = ar_mod.resolve_command(
+                        self.managed_home, argv[1:], hold_pin_lease=True, **cmd_kw
+                    )
+                    self.effective_sandbox_mode = actual_eff
+                    self.exe_fingerprint = actual_fp
+                else:
+                    self.exe_fingerprint = ar_mod.exe_fingerprint(exe)
+                    argv, env = command(self.managed_home, argv[1:], **cmd_kw)
+                    if argv and argv[0] == ar_mod.SANDBOX:
+                        prof = argv[argv.index('-p') + 1] if '-p' in argv and argv.index('-p') + 1 < len(argv) else ''
+                        self.effective_sandbox_mode = 'strict' if '(deny default)' in prof else 'identity'
+                    elif env.get('AGY_CLI_FORCE_FILE_TOKEN_STORAGE') == 'true':
+                        self.effective_sandbox_mode = 'off'
+                    else:
+                        self.effective_sandbox_mode = self.sandbox_mode
+            elif self.proxy_url:
+                self.exe_fingerprint = ar_mod.exe_fingerprint(exe)
+                self.effective_sandbox_mode = 'strict' if self.sandbox_mode in ('strict', 'identity') else 'off'
+                env['HTTPS_PROXY'] = self.proxy_url
+                env['HTTP_PROXY'] = self.proxy_url
+                env['https_proxy'] = self.proxy_url
+                env['http_proxy'] = self.proxy_url
+                env.pop('ALL_PROXY', None)
+                env.pop('all_proxy', None)
+            else:
+                self.exe_fingerprint = ar_mod.exe_fingerprint(exe)
+                self.effective_sandbox_mode = 'strict' if self.sandbox_mode in ('strict', 'identity') else 'off'
+            pin_force_file = (
+                self.managed_home is not None
+                and env.get('AGY_CLI_FORCE_FILE_TOKEN_STORAGE') == 'true'
+            )
+            for pt_key, pt_val in _resolve_passthrough_env(rt.get('passthrough_env')).items():
+                env[pt_key] = pt_val
+            cc_url = _reachable_cloud_code_url(rt.get('cloud_code_url'))
+            if cc_url:
+                env['CLOUD_CODE_URL'] = cc_url
+            if self.http_mcp or cc_url:
+                # Never send a loopback MCP bearer or CLOUD_CODE_URL through an inherited network proxy.
+                # Keep non-empty NO_PROXY and no_proxy independent so one side never widens the other.
+                upper_base = env.get('NO_PROXY') or env.get('no_proxy')
+                lower_base = env.get('no_proxy') or env.get('NO_PROXY')
+                env['NO_PROXY'] = _merge_no_proxy(upper_base, 'localhost,127.0.0.1,::1')
+                env['no_proxy'] = _merge_no_proxy(lower_base, 'localhost,127.0.0.1,::1')
+            # Tell Antigravity lifecycle hooks (e.g. hermes-memory) that Hermes already owns
+            # per-turn Hindsight recall and post-turn retain (while still letting SessionStart
+            # load local USER.md / MEMORY.md core memory), disable background CLI update checks,
+            # and keep Python stdio unbuffered for low-latency streaming.
+            env.update(
+                HERMES_ACP_MANAGED='1',
+                AGY_CLI_DISABLE_AUTO_UPDATE='true',
+                PYTHONUNBUFFERED='1',
+            )
+            if pin_force_file:
+                env['AGY_CLI_FORCE_FILE_TOKEN_STORAGE'] = 'true'
+            if self.managed_home is not None and self.effective_sandbox_mode == 'off':
+                # Final drain + exclusive spawn gate: prevent any strict/identity worker for this
+                # managed home from starting close() between final wait_home and Popen.
+                _POOL.evict_home(self.managed_home, exclude_mode='off')
+                _PREWARM.close_if_home(self.managed_home, exclude_mode='off')
+                off_spawn_home = _HOME_CLOSE_BARRIER.enter_off_spawn(self.managed_home)
+            self.proc = subprocess.Popen(
+                argv, cwd=self.cwd, env=env, bufsize=0,
+                stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                start_new_session=True,
+            )
+        finally:
+            try:
+                if off_spawn_home is not None:
+                    _HOME_CLOSE_BARRIER.exit_off_spawn(off_spawn_home)
+            finally:
+                try:
+                    if off_launch_home is not None:
+                        _HOME_CLOSE_BARRIER.exit_off_launch(off_launch_home)
+                finally:
+                    try:
+                        if pin_lease_fd is not None:
+                            try:
+                                os.close(pin_lease_fd)
+                            except OSError:
+                                pass
+                    finally:
+                        if launch_lock_fd is not None:
+                            try:
+                                os.close(launch_lock_fd)
+                            except OSError:
+                                pass
         if getattr(self.proc, 'stderr', None) is not None:
             self._stderr_thread = threading.Thread(
                 target=self._drain_stderr, args=(self.proc.stderr,), daemon=True, name='agy-acp-stderr'
@@ -2350,13 +2521,175 @@ def _is_poolable_peer(hello, explicit_flag):
     return isinstance(agent, dict) and agent.get('name') == 'Antigravity ACP Server'
 
 
+class _HomeCloseBarrier:
+    """Tracks in-flight worker closes and off-mode launch/spawn exclusivity by managed_home."""
+
+    def __init__(self):
+        self._cond = threading.Condition()
+        self._closing: dict[tuple[str, str], int] = {}
+        self._off_launching: dict[str, int] = {}
+        self._spawning_off: dict[str, int] = {}
+
+    def enter_off_launch(self, managed_home):
+        home = _norm_home(managed_home)
+        if home is None:
+            return None
+        with self._cond:
+            self._off_launching[home] = self._off_launching.get(home, 0) + 1
+        return home
+
+    def exit_off_launch(self, home):
+        if home is None:
+            return
+        with self._cond:
+            rem = self._off_launching.get(home, 0) - 1
+            if rem <= 0:
+                self._off_launching.pop(home, None)
+                self._cond.notify_all()
+            else:
+                self._off_launching[home] = rem
+
+    def is_off_launching(self, managed_home) -> bool:
+        home = _norm_home(managed_home)
+        if home is None:
+            return False
+        with self._cond:
+            return self._off_launching.get(home, 0) > 0
+
+    def enter_off_spawn(self, managed_home):
+        """Wait for all non-off closes for *managed_home* to finish, then block new ones until Popen returns."""
+        home = _norm_home(managed_home)
+        if home is None:
+            return None
+        with self._cond:
+            while any(h == home and m != 'off' for (h, m) in self._closing):
+                self._cond.wait()
+            self._spawning_off[home] = self._spawning_off.get(home, 0) + 1
+        return home
+
+    def exit_off_spawn(self, home):
+        if home is None:
+            return
+        with self._cond:
+            rem = self._spawning_off.get(home, 0) - 1
+            if rem <= 0:
+                self._spawning_off.pop(home, None)
+                self._cond.notify_all()
+            else:
+                self._spawning_off[home] = rem
+
+    def begin(self, managed_home, sandbox_mode):
+        home = _norm_home(managed_home)
+        if home is None:
+            return None
+        mode = _normalize_sandbox_mode(sandbox_mode)
+        key = (home, mode)
+        with self._cond:
+            if mode != 'off':
+                while self._spawning_off.get(home, 0) > 0:
+                    self._cond.wait()
+            self._closing[key] = self._closing.get(key, 0) + 1
+        return key
+
+    def end(self, key):
+        if key is None:
+            return
+        with self._cond:
+            rem = self._closing.get(key, 0) - 1
+            if rem <= 0:
+                self._closing.pop(key, None)
+                self._cond.notify_all()
+            else:
+                self._closing[key] = rem
+
+    def wait_home(self, managed_home, *, exclude_mode=None):
+        """Block until all in-flight closes for *managed_home* (except *exclude_mode*) finish."""
+        home = _norm_home(managed_home)
+        if home is None:
+            return
+        keep = _normalize_sandbox_mode(exclude_mode) if exclude_mode is not None else None
+        with self._cond:
+            while any(
+                h == home and (keep is None or m != keep)
+                for (h, m) in self._closing
+            ):
+                self._cond.wait()
+
+
+_HOME_CLOSE_BARRIER = _HomeCloseBarrier()
+
+
+def _begin_close_pairs(entries):
+    pairs = []
+    try:
+        for item in entries:
+            tok = _HOME_CLOSE_BARRIER.begin(item.managed_home, _entry_sandbox_mode(item))
+            pairs.append((item, tok))
+    except BaseException:
+        for _, tok in pairs:
+            _HOME_CLOSE_BARRIER.end(tok)
+        raise
+    return pairs
+
+
+def _entry_sandbox_mode(entry) -> str:
+    mode = getattr(entry, 'sandbox_mode', None)
+    if mode is not None:
+        return _normalize_sandbox_mode(mode)
+    return _normalize_sandbox_mode(getattr(entry, 'sandbox', True))
+
+
+def _slot_close_meta(slot) -> tuple[str | None, str]:
+    s_home = slot[9] if len(slot) >= 11 else None
+    s_sbx = _normalize_sandbox_mode(slot[5] if len(slot) >= 6 else True)
+    return _norm_home(s_home), s_sbx
+
+
+def _close_entries_sync_tracked(pairs, *, keep_scope=''):
+    pending = list(pairs)
+    try:
+        while pending:
+            item, tok = pending.pop(0)
+            try:
+                item.close(close_bridges=not (keep_scope and getattr(item, 'pool_scope', '') == keep_scope))
+            finally:
+                _HOME_CLOSE_BARRIER.end(tok)
+    finally:
+        for _, rem_tok in pending:
+            _HOME_CLOSE_BARRIER.end(rem_tok)
+
+
+def _close_entries_async_tracked(pairs, *, keep_scope=''):
+    if not pairs:
+        return
+    def _worker():
+        _close_entries_sync_tracked(pairs, keep_scope=keep_scope)
+    try:
+        threading.Thread(target=_worker, name='hermes-agy-acp-reap', daemon=True).start()
+    except BaseException:
+        for _, tok in pairs:
+            _HOME_CLOSE_BARRIER.end(tok)
+        raise
+
+
+def _close_client_tracked(client, managed_home, sandbox_mode):
+    tok = _HOME_CLOSE_BARRIER.begin(managed_home, sandbox_mode)
+    try:
+        client.close()
+    finally:
+        _HOME_CLOSE_BARRIER.end(tok)
+
+
+def _close_entries_sync(entries, *, keep_scope=''):
+    if not entries:
+        return
+    _close_entries_sync_tracked(_begin_close_pairs(entries), keep_scope=keep_scope)
+
+
 def _close_entries_async(entries, *, keep_scope=''):
     if not entries:
         return
-    def _worker():
-        for item in entries:
-            item.close(close_bridges=not (keep_scope and item.pool_scope == keep_scope))
-    threading.Thread(target=_worker, name='hermes-agy-acp-reap', daemon=True).start()
+    _close_entries_async_tracked(_begin_close_pairs(entries), keep_scope=keep_scope)
 
 
 class _PooledSession:
@@ -2366,10 +2699,15 @@ class _PooledSession:
                  hello, append_meta, elicitation_advertised, events, idle_deadline,
                  pool_scope='', on_evict=None, applied_model=None, applied_thought=None,
                  sandbox=True, cloud_code_url='', proxy_sig=(), generation=0,
-                 include_default_customizations=False):
+                 include_default_customizations=False, exe_fingerprint=None):
         self.sid = sid
         self.client = client
         self.exe = exe
+        self.exe_fingerprint = (
+            _sibling('account_runtime').exe_fingerprint(exe)
+            if exe_fingerprint is None
+            else str(exe_fingerprint or '')
+        )
         self.cwd = cwd
         self.full_access = full_access
         self.managed_home = managed_home
@@ -2388,7 +2726,8 @@ class _PooledSession:
         self.on_evict = on_evict
         self.applied_model = applied_model
         self.applied_thought = applied_thought
-        self.sandbox = bool(sandbox)
+        self.sandbox_mode = _normalize_sandbox_mode(sandbox)
+        self.sandbox = self.sandbox_mode == 'strict'
         self.cloud_code_url = str(cloud_code_url or '')
         self.proxy_sig = tuple(proxy_sig or ())
         self.generation = int(generation)
@@ -2491,10 +2830,10 @@ class _SessionPool:
             now = time.monotonic()
             with self._lock:
                 doomed = self._collect_expired_locked(now)
+                doomed_pairs = _begin_close_pairs(doomed)
                 idle_due = min((e.idle_deadline for e in self._idle.values()), default=None)
                 has_idle = bool(self._idle)
-            for entry in doomed:
-                entry.close(close_bridges=True)
+            _close_entries_sync_tracked(doomed_pairs)
             prewarm.reap_expired(now)
             prewarm_due = prewarm.next_deadline()
             if not has_idle and prewarm_due is None:
@@ -2511,22 +2850,28 @@ class _SessionPool:
 
     def checkout(self, sid, *, exe, cwd, full_access, managed_home, mcp_signature,
                  elicitation_advertised, pool_scope='', sandbox=True, cloud_code_url='', proxy_sig=(),
-                 include_default_customizations=False):
+                 include_default_customizations=False, exe_fingerprint=''):
         if not sid:
             return None
         now = time.monotonic()
+        req_sandbox_mode = _normalize_sandbox_mode(sandbox)
+        req_exe_fp = str(exe_fingerprint or '')
+        req_home = _norm_home(managed_home)
+        sync_pairs = []
+        async_pairs = []
         with self._lock:
             doomed = self._collect_expired_locked(now)
             entry = self._idle.pop(sid, None)
             matches = (
                 entry is not None
                 and entry.exe == exe
+                and getattr(entry, 'exe_fingerprint', '') == req_exe_fp
                 and entry.cwd == cwd
                 and entry.full_access == full_access
                 and entry.managed_home == managed_home
                 and entry.mcp_signature == mcp_signature
                 and entry.elicitation_advertised == elicitation_advertised
-                and entry.sandbox == bool(sandbox)
+                and _entry_sandbox_mode(entry) == req_sandbox_mode
                 and entry.cloud_code_url == str(cloud_code_url or '')
                 and entry.proxy_sig == tuple(proxy_sig or ())
                 and entry.include_default_customizations == bool(include_default_customizations)
@@ -2534,45 +2879,71 @@ class _SessionPool:
             if matches:
                 self._checked_out.add(sid)
                 self._doomed_sids.discard(sid)
-        _close_entries_async(doomed, keep_scope=pool_scope)
-        if entry is None:
-            return None
-        if not matches:
-            _close_entries_async([entry], keep_scope=pool_scope)
+            sync_items = []
+            async_items = []
+            to_close = list(doomed)
+            if entry is not None and not matches:
+                to_close.append(entry)
+            for item in to_close:
+                item_mode = _entry_sandbox_mode(item)
+                if (
+                    req_home is not None
+                    and req_sandbox_mode == 'off'
+                    and _norm_home(item.managed_home) == req_home
+                    and item_mode != 'off'
+                ):
+                    sync_items.append(item)
+                else:
+                    async_items.append(item)
+            all_pairs = _begin_close_pairs(sync_items + async_items)
+            sync_pairs = all_pairs[:len(sync_items)]
+            async_pairs = all_pairs[len(sync_items):]
+        try:
+            if sync_pairs:
+                _close_entries_sync_tracked(sync_pairs, keep_scope=pool_scope)
+        finally:
+            if async_pairs:
+                _close_entries_async_tracked(async_pairs, keep_scope=pool_scope)
+        if entry is None or not matches:
             return None
         return entry
 
     def checkin(self, entry):
+        alive = entry.client.alive()
+        evicted_pairs = []
+        reject_pair = None
         with self._lock:
             self._checked_out.discard(entry.sid)
             doomed_sid = entry.sid in self._doomed_sids
             self._doomed_sids.discard(entry.sid)
             wrong_gen = entry.generation != self._generation
-        if doomed_sid or wrong_gen or not entry.client.alive():
-            _close_entries_async([entry])
+            entry_mode = _entry_sandbox_mode(entry)
+            off_conflict = entry_mode != 'off' and _HOME_CLOSE_BARRIER.is_off_launching(entry.managed_home)
+            if doomed_sid or wrong_gen or not alive or off_conflict:
+                reject_pair = (entry, _HOME_CLOSE_BARRIER.begin(entry.managed_home, entry_mode))
+            else:
+                evicted = []
+                evicted.extend(self._collect_expired_locked(time.monotonic()))
+                old = self._idle.pop(entry.sid, None)
+                if old is not None and old is not entry:
+                    evicted.append(old)
+                while len(self._idle) >= _MAX_POOL_ENTRIES:
+                    _, oldest = next(iter(self._idle.items()))
+                    self._idle.pop(oldest.sid, None)
+                    evicted.append(oldest)
+                self._idle[entry.sid] = entry
+                self._ensure_reaper_locked()
+                evicted_pairs = _begin_close_pairs(evicted)
+        if reject_pair is not None:
+            _close_entries_async_tracked([reject_pair])
             return False
-        evicted = []
-        with self._lock:
-            if entry.sid in self._doomed_sids or entry.generation != self._generation:
-                self._doomed_sids.discard(entry.sid)
-                _close_entries_async([entry])
-                return False
-            evicted.extend(self._collect_expired_locked(time.monotonic()))
-            old = self._idle.pop(entry.sid, None)
-            if old is not None and old is not entry:
-                evicted.append(old)
-            while len(self._idle) >= _MAX_POOL_ENTRIES:
-                _, oldest = next(iter(self._idle.items()))
-                self._idle.pop(oldest.sid, None)
-                evicted.append(oldest)
-            self._idle[entry.sid] = entry
-            self._ensure_reaper_locked()
-        _close_entries_async(evicted)
+        _close_entries_async_tracked(evicted_pairs)
         return True
 
     def evict(self, sid, *, close_bridges=True):
         if not sid:
             return False
+        tok = None
         with self._lock:
             entry = self._idle.pop(sid, None)
             in_flight = sid in self._checked_out
@@ -2580,10 +2951,38 @@ class _SessionPool:
                 self._doomed_sids.add(sid)
             if not self._idle:
                 self._wake.set()
+            if entry is not None:
+                tok = _HOME_CLOSE_BARRIER.begin(entry.managed_home, _entry_sandbox_mode(entry))
         if entry is None:
             return in_flight
-        entry.close(close_bridges=close_bridges)
+        try:
+            entry.close(close_bridges=close_bridges)
+        finally:
+            _HOME_CLOSE_BARRIER.end(tok)
         return True
+
+    def evict_home(self, managed_home, *, exclude_mode=None, keep_scope=''):
+        """Synchronously evict and close idle entries for *managed_home* and wait for in-flight closes."""
+        target = _norm_home(managed_home)
+        if target is None:
+            return 0
+        keep_mode = _normalize_sandbox_mode(exclude_mode) if exclude_mode is not None else None
+        evicted = []
+        with self._lock:
+            for sid, entry in list(self._idle.items()):
+                if _norm_home(entry.managed_home) != target:
+                    continue
+                entry_mode = _entry_sandbox_mode(entry)
+                if keep_mode is not None and entry_mode == keep_mode:
+                    continue
+                self._idle.pop(sid, None)
+                evicted.append(entry)
+            if not self._idle:
+                self._wake.set()
+            evicted_pairs = _begin_close_pairs(evicted)
+        _close_entries_sync_tracked(evicted_pairs, keep_scope=keep_scope)
+        _HOME_CLOSE_BARRIER.wait_home(target, exclude_mode=keep_mode)
+        return len(evicted_pairs)
 
     def evict_all(self):
         with self._lock:
@@ -2592,9 +2991,9 @@ class _SessionPool:
             entries = list(self._idle.values())
             self._idle.clear()
             self._wake.set()
-        for entry in entries:
-            entry.close(close_bridges=True)
-        return len(entries)
+            pairs = _begin_close_pairs(entries)
+        _close_entries_sync_tracked(pairs)
+        return len(pairs)
 
     def session_ids(self):
         with self._lock:
@@ -2672,36 +3071,48 @@ class _PrewarmSlot:
             return self._slot[-1] if self._slot is not None else None
 
     def close(self):
+        tok = None
         with self._lock:
             slot = self._slot
             self._slot = None
+            if slot is not None:
+                tok = _HOME_CLOSE_BARRIER.begin(*_slot_close_meta(slot))
         if slot is not None:
             try:
                 slot[0].close()
             except Exception:
                 pass
+            finally:
+                _HOME_CLOSE_BARRIER.end(tok)
 
-    def close_if_home(self, managed_home):
+    def close_if_home(self, managed_home, *, exclude_mode=None):
         target = _norm_home(managed_home)
+        keep_mode = _normalize_sandbox_mode(exclude_mode) if exclude_mode is not None else None
         stale = None
+        tok = None
         with self._lock:
             slot = self._slot
             if slot is not None:
-                s_home = slot[9] if len(slot) >= 11 else None
-                if s_home == target:
+                s_home, s_sbx = _slot_close_meta(slot)
+                if s_home == target and (keep_mode is None or s_sbx != keep_mode):
                     self._slot = None
                     stale = slot[0]
+                    tok = _HOME_CLOSE_BARRIER.begin(s_home, s_sbx)
         if stale is not None:
             try:
                 stale.close()
             except Exception:
                 pass
-            return True
-        return False
+            finally:
+                _HOME_CLOSE_BARRIER.end(tok)
+        if target is not None:
+            _HOME_CLOSE_BARRIER.wait_home(target, exclude_mode=keep_mode)
+        return stale is not None
 
     def reap_expired(self, now=None):
         ts = time.monotonic() if now is None else now
         stale = None
+        tok = None
         with self._lock:
             slot = self._slot
             if slot is not None:
@@ -2709,42 +3120,71 @@ class _PrewarmSlot:
                 if not client.alive() or ts >= exp:
                     self._slot = None
                     stale = client
+                    tok = _HOME_CLOSE_BARRIER.begin(*_slot_close_meta(slot))
         if stale is not None:
             try:
                 stale.close()
             except Exception:
                 pass
+            finally:
+                _HOME_CLOSE_BARRIER.end(tok)
             return True
         return False
 
     def take(self, *, cwd, full_access, http_mcp, want_elicitation, sandbox=False,
              cloud_code_url='', proxy_sig=None, include_default_customizations=False,
-             managed_home=None):
+             managed_home=None, exe_fingerprint=''):
         now = time.monotonic()
         stale = None
         req_proxy = _proxy_signature() if proxy_sig is None else tuple(proxy_sig)
         req_cc = str(cloud_code_url or '')
         req_cust = bool(include_default_customizations)
         req_home = _norm_home(managed_home)
+        req_sbx_mode = _normalize_sandbox_mode(sandbox)
+        req_exe_fp = str(exe_fingerprint or '')
+        stale_sync = False
+        stale_tok = None
+        if req_home is not None:
+            ar_mod = _sibling('account_runtime')
+            ar_mod.validate_managed_workspace(req_home, cwd, sandbox_mode=req_sbx_mode)
+            try:
+                ar_mod.ensure_managed_cred_tree_integrity(req_home)
+            except ValueError:
+                self.close_if_home(req_home)
+                raise
         with self._lock:
             slot = self._slot
             if slot is None:
                 return None, None
-            if len(slot) >= 11:
+            if len(slot) >= 12:
+                client, hello, s_fa, s_http, s_elic, s_sbx, s_cc, s_proxy, s_cust, s_home, s_exe_fp, exp = slot
+            elif len(slot) >= 11:
                 client, hello, s_fa, s_http, s_elic, s_sbx, s_cc, s_proxy, s_cust, s_home, exp = slot
+                s_exe_fp = ''
             else:
                 client, hello, s_fa, s_http, s_elic, s_sbx, s_cc, s_proxy, s_cust, exp = slot
                 s_home = None
+                s_exe_fp = ''
+            s_sbx_mode = _normalize_sandbox_mode(s_sbx)
+            s_home_norm = _norm_home(s_home)
             if not client.alive() or now >= exp:
                 self._slot = None
                 stale = client
+                stale_tok = _HOME_CLOSE_BARRIER.begin(s_home_norm, s_sbx_mode)
+                stale_sync = (
+                    req_home is not None
+                    and req_sbx_mode == 'off'
+                    and s_home_norm == req_home
+                    and s_sbx_mode != 'off'
+                )
             elif (s_fa == bool(full_access) and s_http == bool(http_mcp)
                   and s_elic == bool(want_elicitation)
-                  and s_sbx == bool(sandbox)
+                  and s_sbx_mode == req_sbx_mode
+                  and s_exe_fp == req_exe_fp
                   and s_cc == req_cc
                   and s_proxy == req_proxy
                   and s_cust == req_cust):
-                if s_home != req_home:
+                if s_home_norm != req_home:
                     return None, None
                 self._slot = None
                 client.cwd = os.path.realpath(cwd)
@@ -2752,23 +3192,51 @@ class _PrewarmSlot:
             else:
                 self._slot = None
                 stale = client
+                stale_tok = _HOME_CLOSE_BARRIER.begin(s_home_norm, s_sbx_mode)
+                stale_sync = (
+                    req_home is not None
+                    and req_sbx_mode == 'off'
+                    and s_home_norm == req_home
+                    and s_sbx_mode != 'off'
+                )
         if stale is not None:
-            threading.Thread(target=stale.close, daemon=True).start()
+            def _close_stale():
+                try:
+                    stale.close()
+                except Exception:
+                    pass
+                finally:
+                    _HOME_CLOSE_BARRIER.end(stale_tok)
+            if stale_sync:
+                _close_stale()
+            else:
+                try:
+                    threading.Thread(target=_close_stale, daemon=True).start()
+                except BaseException:
+                    _HOME_CLOSE_BARRIER.end(stale_tok)
+                    raise
         return None, None
 
     def warm_async(self, *, delay_s=2.0, full_access=True, http_mcp=True, want_elicitation=True,
                    managed_home=_PREWARM_HOME_UNSET):
         if not _prewarm_enabled():
             return
+        want_sbx_mode = _sandbox_mode_from_rt(runtime_settings())
+        if want_sbx_mode == 'strict':
+            return
         with self._lock:
             if self._warming:
                 return
             if self._slot is not None and self._slot[0].alive() and time.monotonic() < self._slot[-1]:
-                if managed_home is _PREWARM_HOME_UNSET:
-                    return
-                s_home = self._slot[9] if len(self._slot) >= 11 else None
-                if s_home == _norm_home(managed_home):
-                    return
+                s_sbx = _normalize_sandbox_mode(self._slot[5])
+                s_exe_fp = self._slot[10] if len(self._slot) >= 12 else ''
+                cur_fp = _sibling('account_runtime').exe_fingerprint()
+                if s_sbx == want_sbx_mode and (not cur_fp or s_exe_fp == cur_fp):
+                    if managed_home is _PREWARM_HOME_UNSET:
+                        return
+                    s_home = self._slot[9] if len(self._slot) >= 11 else None
+                    if s_home == _norm_home(managed_home):
+                        return
             self._warming = True
 
         def _worker():
@@ -2778,6 +3246,9 @@ class _PrewarmSlot:
                 if not _prewarm_enabled():
                     return
                 rt = runtime_settings()
+                rt_sbx_mode = _sandbox_mode_from_rt(rt)
+                if rt_sbx_mode == 'strict':
+                    return
                 pool_ttl = float(rt.get('pool_idle_ttl_seconds') or 0.0)
                 if pool_ttl <= 0:
                     return
@@ -2790,20 +3261,30 @@ class _PrewarmSlot:
                 else:
                     target_home = managed_home
                 target_home_norm = _norm_home(target_home)
+                home_cwd = os.path.expanduser('~')
+                eff_sbx_mode, cur_exe_fp = _sibling('account_runtime').effective_sandbox_state(
+                    rt_sbx_mode, managed_home=target_home_norm, workspace=home_cwd,
+                )
                 with self._lock:
                     cur = self._slot
                     if cur is not None and cur[0].alive() and time.monotonic() < cur[-1]:
                         cur_home = cur[9] if len(cur) >= 11 else None
-                        if cur_home == target_home_norm:
+                        cur_sbx = _normalize_sandbox_mode(cur[5])
+                        cur_slot_fp = cur[10] if len(cur) >= 12 else ''
+                        if cur_home == target_home_norm and cur_sbx == eff_sbx_mode and cur_slot_fp == cur_exe_fp:
                             return
                 cc_url = _reachable_cloud_code_url(rt.get('cloud_code_url')) or ''
                 proxy_sig = _proxy_signature()
                 inc_cust = bool(rt.get('include_default_customizations', False))
-                home_cwd = os.path.expanduser('~')
                 client = Connection(home_cwd, full_access=full_access, managed_home=target_home,
-                                    http_mcp=http_mcp, sandbox=False,
+                                    http_mcp=http_mcp, sandbox=rt_sbx_mode,
                                     include_default_customizations=inc_cust)
                 client.__enter__()
+                actual_sbx_mode = getattr(client, 'effective_sandbox_mode', eff_sbx_mode)
+                actual_exe_fp = str(getattr(client, 'exe_fingerprint', '') or '')
+                if actual_sbx_mode == 'off' and not actual_exe_fp:
+                    client.close()
+                    return
                 try:
                     init_caps = {'elicitation': {'form': {}}} if want_elicitation else None
                     hello = client.initialize(client_capabilities=init_caps) if init_caps else client.initialize()
@@ -2812,18 +3293,34 @@ class _PrewarmSlot:
                     return
                 exp = time.monotonic() + max(60.0, float(pool_ttl))
                 old = None
+                old_tok = None
+                reject_self_tok = None
                 with self._lock:
-                    if self._slot is not None:
-                        old = self._slot[0]
-                    self._slot = (
-                        client, hello, bool(full_access), bool(http_mcp), bool(want_elicitation),
-                        False, cc_url, proxy_sig, inc_cust, target_home_norm, exp,
-                    )
+                    if actual_sbx_mode != 'off' and _HOME_CLOSE_BARRIER.is_off_launching(target_home_norm):
+                        reject_self_tok = _HOME_CLOSE_BARRIER.begin(target_home_norm, actual_sbx_mode)
+                    else:
+                        if self._slot is not None:
+                            old = self._slot[0]
+                            old_tok = _HOME_CLOSE_BARRIER.begin(*_slot_close_meta(self._slot))
+                        self._slot = (
+                            client, hello, bool(full_access), bool(http_mcp), bool(want_elicitation),
+                            actual_sbx_mode, cc_url, proxy_sig, inc_cust, target_home_norm, actual_exe_fp, exp,
+                        )
+                if reject_self_tok is not None:
+                    try:
+                        client.close()
+                    except Exception:
+                        pass
+                    finally:
+                        _HOME_CLOSE_BARRIER.end(reject_self_tok)
+                    return
                 if old is not None:
                     try:
                         old.close()
                     except Exception:
                         pass
+                    finally:
+                        _HOME_CLOSE_BARRIER.end(old_tok)
                 _POOL.ensure_reaper()
                 logger.info(
                     'agy acp: pre-warmed spare ACP process ready (ttl=%.0fs, managed=%s)',
@@ -2868,7 +3365,7 @@ def has_pooled_session(session_id):
     return _POOL.has_idle(session_id)
 
 
-def _chat_turn_impl(*, text, cwd, session_id=None, on_text=None, on_permission=None, cancelled=None, on_session=None, on_usage=None, full_access=False, model=None, managed_home=None, mcp_servers=None, take_steer=None, on_steer_failure=None, on_steer_accepted=None, connection_factory=None, media=None, on_activity=None, on_thought=None, thought_level=None, on_elicitation=None, on_unsupported_elicitation=None, session_instructions=None, roots=None, system_prompt_append=None, repeat_rules=False, delivery=None, pool_scope=None, on_pool_evict=None, on_segment_end=None, on_resume_fallback=None, resume_fallback_user_text=None, proxy_url=None):
+def _chat_turn_impl(*, text, cwd, session_id=None, on_text=None, on_permission=None, cancelled=None, on_session=None, on_usage=None, full_access=False, model=None, managed_home=None, mcp_servers=None, take_steer=None, on_steer_failure=None, on_steer_accepted=None, connection_factory=None, media=None, on_activity=None, on_thought=None, thought_level=None, on_elicitation=None, on_unsupported_elicitation=None, session_instructions=None, roots=None, system_prompt_append=None, repeat_rules=False, delivery=None, pool_scope=None, on_pool_evict=None, on_segment_end=None, on_resume_fallback=None, resume_fallback_user_text=None, proxy_url=None, sandbox_mode=None):
     """One whole turn, reusing a live per-session `agy acp` process when eligible."""
     media_mod, rules = _sibling('media'), _sibling('session_instructions')
     instructions = system_prompt_append or session_instructions
@@ -3028,10 +3525,20 @@ def _chat_turn_impl(*, text, cwd, session_id=None, on_text=None, on_permission=N
                         blocks.insert(0, {'type': 'text', 'text': prefix})
         return blocks, resumed_fb
 
+    req_sandbox_mode = _normalize_sandbox_mode(sandbox_mode) if sandbox_mode is not None else _sandbox_mode_from_rt(cfg)
+    if managed_home is None and req_sandbox_mode == 'identity':
+        req_sandbox_mode = 'strict'
+    ar_mod = _sibling('account_runtime')
+
     if not can_pool:
-        with connect(cwd, full_access=full_access, managed_home=managed_home,
-                     **({'proxy_url': proxy_url} if proxy_url else {}),
-                     **({'http_mcp': True} if _needs_mcp_worker(mcp_servers) else {})) as client:
+        conn_extra = {}
+        if proxy_url:
+            conn_extra['proxy_url'] = proxy_url
+        if _needs_mcp_worker(mcp_servers):
+            conn_extra['http_mcp'] = True
+        if _accepts_kwarg(connect, 'sandbox'):
+            conn_extra['sandbox'] = req_sandbox_mode
+        with connect(cwd, full_access=full_access, managed_home=managed_home, **conn_extra) as client:
             events = _Events(client, on_usage, on_text, on_permission, on_activity, on_thought=on_thought,
                              on_elicitation=on_elicitation, on_unsupported_elicitation=on_unsupported_elicitation,
                              on_segment_end=on_segment_end)
@@ -3056,7 +3563,19 @@ def _chat_turn_impl(*, text, cwd, session_id=None, on_text=None, on_permission=N
     mcp_sig = _mcp_signature(mcp_servers)
     elicitation_adv = on_elicitation is not None
     scope_id = str(pool_scope or '')
-    sandbox_flag = bool(cfg['sandbox'])
+    if norm_home is not None:
+        ar_mod.validate_managed_workspace(norm_home, resolved_cwd, sandbox_mode=req_sandbox_mode)
+    try:
+        if norm_home is not None:
+            ar_mod.ensure_managed_cred_tree_integrity(norm_home)
+        eff_sandbox_mode, cur_exe_fp = ar_mod.effective_sandbox_state(
+            req_sandbox_mode, managed_home=norm_home, workspace=resolved_cwd, exe=exe_str,
+        )
+    except ValueError:
+        if norm_home is not None:
+            _POOL.evict_home(norm_home)
+            _PREWARM.close_if_home(norm_home)
+        raise
     inc_cust_flag = bool(cfg.get('include_default_customizations', False))
     cc_url = _reachable_cloud_code_url(cfg.get('cloud_code_url')) or ''
     proxy_sig = _proxy_signature(proxy_url=proxy_url)
@@ -3071,10 +3590,11 @@ def _chat_turn_impl(*, text, cwd, session_id=None, on_text=None, on_permission=N
         mcp_signature=mcp_sig,
         elicitation_advertised=elicitation_adv,
         pool_scope=scope_id,
-        sandbox=sandbox_flag,
+        sandbox=eff_sandbox_mode,
         cloud_code_url=cc_url,
         proxy_sig=proxy_sig,
         include_default_customizations=inc_cust_flag,
+        exe_fingerprint=cur_exe_fp,
     ) if session_id else None
 
     if entry is not None:
@@ -3160,11 +3680,12 @@ def _chat_turn_impl(*, text, cwd, session_id=None, on_text=None, on_permission=N
         full_access=full_access is True,
         http_mcp=_needs_mcp_worker(mcp_servers),
         want_elicitation=on_elicitation is not None,
-        sandbox=sandbox_flag,
+        sandbox=eff_sandbox_mode,
         cloud_code_url=cc_url,
         proxy_sig=proxy_sig,
         include_default_customizations=inc_cust_flag,
         managed_home=managed_home,
+        exe_fingerprint=cur_exe_fp,
     )
     if prewarm_client is not None:
         client = prewarm_client
@@ -3178,6 +3699,7 @@ def _chat_turn_impl(*, text, cwd, session_id=None, on_text=None, on_permission=N
         )
     else:
         client = Connection(cwd, full_access=full_access, managed_home=managed_home,
+                            sandbox=req_sandbox_mode,
                             include_default_customizations=inc_cust_flag,
                             proxy_url=proxy_url,
                             **({'http_mcp': True} if _needs_mcp_worker(mcp_servers) else {}))
@@ -3189,6 +3711,9 @@ def _chat_turn_impl(*, text, cwd, session_id=None, on_text=None, on_permission=N
             want_elicitation=on_elicitation is not None,
             managed_home=managed_home,
         )
+    actual_sandbox_mode = getattr(client, 'effective_sandbox_mode', eff_sandbox_mode)
+    actual_exe_fp = str(getattr(client, 'exe_fingerprint', '') or '')
+    identity_verified = bool(actual_exe_fp) or (actual_sandbox_mode != 'off')
 
     tracked_sid = None
     hello = None
@@ -3218,7 +3743,7 @@ def _chat_turn_impl(*, text, cwd, session_id=None, on_text=None, on_permission=N
                              tool_idle_timeout=tool_idle_timeout,
                              take_steer=take_steer, on_steer_failure=on_steer_failure,
                              on_steer_accepted=on_steer_accepted, mark_sent=mark_sent)
-        keep_warm = _is_poolable_peer(hello, pool_flag) and client.alive()
+        keep_warm = _is_poolable_peer(hello, pool_flag) and client.alive() and identity_verified
         result, official_error = finish_turn(sid, current, stop, events, pooled=keep_warm, before_step=before_step,
                                              resumed_fallback=resumed_fb)
     except PromptTimedOut as exc:
@@ -3230,6 +3755,7 @@ def _chat_turn_impl(*, text, cwd, session_id=None, on_text=None, on_permission=N
             and bool(tracked_sid)
             and events is not None
             and _is_poolable_peer(hello, pool_flag)
+            and identity_verified
         )
         if can_keep:
             warm = _PooledSession(
@@ -3249,22 +3775,23 @@ def _chat_turn_impl(*, text, cwd, session_id=None, on_text=None, on_permission=N
                 on_evict=on_pool_evict,
                 applied_model=current,
                 applied_thought=thought_level,
-                sandbox=sandbox_flag,
+                sandbox=actual_sandbox_mode,
                 cloud_code_url=cc_url,
                 proxy_sig=proxy_sig,
                 generation=turn_generation,
                 include_default_customizations=inc_cust_flag,
+                exe_fingerprint=actual_exe_fp,
             )
             if _POOL.checkin(warm):
                 exc.pooled_after = True
                 _LAST_TURN_DIAG.pooled_after = True
-                raise
+            raise
         _POOL.release_checked_out(tracked_sid or session_id)
-        client.close()
+        _close_client_tracked(client, norm_home, actual_sandbox_mode)
         raise
     except BaseException:
         _POOL.release_checked_out(tracked_sid or session_id)
-        client.close()
+        _close_client_tracked(client, norm_home, actual_sandbox_mode)
         raise
     if keep_warm and official_error is None and client.alive():
         warm = _PooledSession(
@@ -3284,17 +3811,18 @@ def _chat_turn_impl(*, text, cwd, session_id=None, on_text=None, on_permission=N
             on_evict=on_pool_evict,
             applied_model=current,
             applied_thought=thought_level,
-            sandbox=sandbox_flag,
+            sandbox=actual_sandbox_mode,
             cloud_code_url=cc_url,
             proxy_sig=proxy_sig,
             generation=turn_generation,
             include_default_customizations=inc_cust_flag,
+            exe_fingerprint=actual_exe_fp,
         )
         if not _POOL.checkin(warm):
             result['pooled'] = False
     else:
         _POOL.release_checked_out(tracked_sid or sid)
-        client.close()
+        _close_client_tracked(client, norm_home, actual_sandbox_mode)
         result['pooled'] = False
     return result
 

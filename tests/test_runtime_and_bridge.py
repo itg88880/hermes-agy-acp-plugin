@@ -3027,6 +3027,843 @@ class TestTimeoutToolIdlePoolAndTranscriptFixes(unittest.TestCase):
             }}})
             self.assertIsNone(ev._last_chunk_mono)
 
+    def test_three_tier_sandbox_settings_pool_prewarm_and_passthrough_pin(self):
+        from agy_acp_spike_rt_pkg.accounts import session_handoff
+
+        # 1. runtime_settings 3-tier parsing + fail-closed invalid env + FailedConfigRead
+        fake_cfg = {"plugins": {"entries": {"agy-acp-spike": {"sandbox": "identity"}}}}
+        fake_cli_cfg = types.SimpleNamespace(load_config_readonly=lambda: fake_cfg)
+        with patch.dict(sys.modules, {"hermes_cli.config": fake_cli_cfg}):
+            with patch.dict(os.environ, {}, clear=False):
+                os.environ.pop("HERMES_AGY_SANDBOX", None)
+                rt = acp_client.runtime_settings()
+                self.assertEqual(rt["sandbox_mode"], "identity")
+                self.assertIs(rt["sandbox"], False)
+            with patch.dict(os.environ, {"HERMES_AGY_SANDBOX": "off"}, clear=False):
+                rt_off = acp_client.runtime_settings()
+                self.assertEqual(rt_off["sandbox_mode"], "off")
+                self.assertIs(rt_off["sandbox"], False)
+            with patch.dict(os.environ, {"HERMES_AGY_SANDBOX": "bogus-typo"}, clear=False):
+                rt_bad = acp_client.runtime_settings()
+                self.assertEqual(rt_bad["sandbox_mode"], "strict")
+                self.assertIs(rt_bad["sandbox"], True)
+
+        class FailedConfigRead(dict):
+            pass
+
+        stale_failed = FailedConfigRead({"plugins": {"entries": {"agy-acp-spike": {"sandbox": False}}}})
+        fake_failed_cfg = types.SimpleNamespace(load_config_readonly=lambda: stale_failed)
+        with patch.dict(sys.modules, {"hermes_cli.config": fake_failed_cfg}):
+            with patch.dict(os.environ, {}, clear=False):
+                os.environ.pop("HERMES_AGY_SANDBOX", None)
+                rt_fail = acp_client.runtime_settings()
+                self.assertEqual(rt_fail["sandbox_mode"], "strict")
+                self.assertIs(rt_fail["sandbox"], True)
+
+        # Managed overlay (`strict`) and `--ignore-user-config` must NEVER be bypassed by user YAML `off`
+        with tempfile.TemporaryDirectory() as cfg_tmp:
+            user_yaml = Path(cfg_tmp) / "config.yaml"
+            user_yaml.write_text("plugins:\n  entries:\n    agy-acp-spike:\n      sandbox: off\n", encoding="utf-8")
+            def _load_overlay():
+                return {"plugins": {"entries": {"agy-acp-spike": {"sandbox": "strict"}}}}
+            _load_overlay.__module__ = "hermes_cli.config"
+            overlay_mod = types.SimpleNamespace(
+                load_config_readonly=_load_overlay,
+                get_config_path=lambda: user_yaml,
+                user_config_ignored=lambda: False,
+            )
+            with patch.dict(sys.modules, {"hermes_cli.config": overlay_mod}):
+                with patch.dict(os.environ, {}, clear=False):
+                    os.environ.pop("HERMES_AGY_SANDBOX", None)
+                    rt_ov = acp_client.runtime_settings()
+                    self.assertEqual(rt_ov["sandbox_mode"], "strict")
+                    self.assertIs(rt_ov["sandbox"], True)
+
+            def _load_ignored():
+                return {}
+            _load_ignored.__module__ = "hermes_cli.config"
+            ignored_mod = types.SimpleNamespace(
+                load_config_readonly=_load_ignored,
+                get_config_path=lambda: user_yaml,
+                user_config_ignored=lambda: True,
+            )
+            with patch.dict(sys.modules, {"hermes_cli.config": ignored_mod}):
+                with patch.dict(os.environ, {}, clear=False):
+                    os.environ.pop("HERMES_AGY_SANDBOX", None)
+                    rt_ign = acp_client.runtime_settings()
+                    self.assertEqual(rt_ign["sandbox_mode"], "strict")
+                    self.assertIs(rt_ign["sandbox"], True)
+
+        # System route requesting identity must fail closed to strict (--sandbox)
+        with tempfile.TemporaryDirectory() as sys_tmp:
+            sys_argv = []
+            class _SysProc:
+                stdin = io.BytesIO()
+                stdout = io.BytesIO()
+                stderr = None
+                pid = 66666
+                def __init__(self, argv, **kwargs):
+                    sys_argv.append(list(argv))
+            with patch.object(acp_client, "runtime_settings", return_value={"sandbox": False, "sandbox_mode": "identity", "cloud_code_url": ""}), \
+                 patch.object(acp_client, "_reachable_cloud_code_url", return_value=None), \
+                 patch.object(acp_client.subprocess, "Popen", _SysProc):
+                sc = acp_client.Connection(sys_tmp, managed_home=None, sandbox="identity")
+                sc.__enter__()
+                sc._closed = True
+            self.assertEqual(sc.effective_sandbox_mode, "strict")
+            self.assertIn("--sandbox", sys_argv[0])
+
+        # 2. _SessionPool distinguishes identity vs off AND binary fingerprint (upgrade/rollback eviction)
+        pool = acp_client._SessionPool()
+        c_ident = SimpleNamespace(alive=lambda: True, close=lambda: None)
+        ev_stub = SimpleNamespace(
+            commands=None, usage=None, config_options=None, models_state=None,
+            turn_bound_steering=False, native_prompt_steering=False,
+        )
+        warm = acp_client._PooledSession(
+            sid="s-3tier", client=c_ident, exe="/bin/agy", cwd="/tmp", full_access=True,
+            managed_home="/h", mcp_signature=(), hello={}, append_meta=None,
+            elicitation_advertised=False, events=ev_stub, idle_deadline=time.monotonic() + 60,
+            sandbox="identity", exe_fingerprint="fp-v1",
+        )
+        self.assertEqual(warm.sandbox_mode, "identity")
+        self.assertIs(warm.sandbox, False)
+        self.assertTrue(pool.checkin(warm))
+        # Checking out with sandbox="off" MUST NOT reuse an "identity" session
+        self.assertIsNone(pool.checkout(
+            "s-3tier", exe="/bin/agy", cwd="/tmp", full_access=True, managed_home="/h",
+            mcp_signature=(), elicitation_advertised=False, sandbox="off", exe_fingerprint="fp-v1",
+        ))
+
+        c_off = SimpleNamespace(alive=lambda: True, close=lambda: None)
+        warm_off = acp_client._PooledSession(
+            sid="s-off", client=c_off, exe="/bin/agy", cwd="/tmp", full_access=True,
+            managed_home="/h", mcp_signature=(), hello={}, append_meta=None,
+            elicitation_advertised=False, events=ev_stub, idle_deadline=time.monotonic() + 60,
+            sandbox=False, exe_fingerprint="fp-v1",
+        )
+        self.assertEqual(warm_off.sandbox_mode, "off")
+        self.assertTrue(pool.checkin(warm_off))
+        # Changed binary fingerprint (upgrade/rollback) MUST evict even with same mode
+        self.assertIsNone(pool.checkout(
+            "s-off", exe="/bin/agy", cwd="/tmp", full_access=True, managed_home="/h",
+            mcp_signature=(), elicitation_advertised=False, sandbox="off", exe_fingerprint="fp-v2",
+        ))
+        self.assertTrue(pool.checkin(warm_off))
+        self.assertIs(
+            pool.checkout(
+                "s-off", exe="/bin/agy", cwd="/tmp", full_access=True, managed_home="/h",
+                mcp_signature=(), elicitation_advertised=False, sandbox="off", exe_fingerprint="fp-v1",
+            ),
+            warm_off,
+        )
+
+        # 3. _PrewarmSlot distinguishes identity vs off, binary fingerprint, AND rejects credential cwd!
+        with tempfile.TemporaryDirectory() as pw_tmp:
+            pw_root = Path(pw_tmp).resolve()
+            pw_home = pw_root / "agy-accounts" / "homes" / ("a" * 32)
+            pw_home.mkdir(parents=True, mode=0o700)
+            pw_work = pw_root / "work"
+            pw_work.mkdir()
+            pw_u_gemini = pw_root / "u" / ".gemini"
+            pw_u_gemini.mkdir(parents=True)
+
+            slot = acp_client._PrewarmSlot()
+            pw_c = SimpleNamespace(alive=lambda: True, close=lambda: None, cwd=str(pw_work))
+            slot._slot = (
+                pw_c, {"ok": True}, True, True, True, "identity", "", (), False,
+                str(pw_home), "fp-v1", time.monotonic() + 60,
+            )
+            # Mode mismatch misses
+            got_c, _ = slot.take(
+                cwd=str(pw_work), full_access=True, http_mcp=True, want_elicitation=True,
+                sandbox="off", cloud_code_url="", proxy_sig=(), include_default_customizations=False,
+                managed_home=str(pw_home), exe_fingerprint="fp-v1",
+            )
+            self.assertIsNone(got_c)
+
+            # Binary fingerprint mismatch misses
+            slot._slot = (
+                pw_c, {"ok": True}, True, True, True, "off", "", (), False,
+                str(pw_home), "fp-v1", time.monotonic() + 60,
+            )
+            got_fp, _ = slot.take(
+                cwd=str(pw_work), full_access=True, http_mcp=True, want_elicitation=True,
+                sandbox="off", cloud_code_url="", proxy_sig=(), include_default_customizations=False,
+                managed_home=str(pw_home), exe_fingerprint="fp-v2",
+            )
+            self.assertIsNone(got_fp)
+
+            # Prewarm hit MUST NEVER bypass credential-directory workspace rejection!
+            slot._slot = (
+                pw_c, {"ok": True}, True, True, True, "off", "", (), False,
+                str(pw_home), "fp-v1", time.monotonic() + 60,
+            )
+            with patch.dict(os.environ, {"HOME": str(pw_root / "u")}, clear=False):
+                with self.assertRaises(ValueError):
+                    slot.take(
+                        cwd=str(pw_u_gemini), full_access=True, http_mcp=True, want_elicitation=True,
+                        sandbox="off", cloud_code_url="", proxy_sig=(), include_default_customizations=False,
+                        managed_home=str(pw_home), exe_fingerprint="fp-v1",
+                    )
+                with self.assertRaises(ValueError):
+                    slot.take(
+                        cwd=str(pw_root / "agy-accounts"), full_access=True, http_mcp=True, want_elicitation=True,
+                        sandbox="off", cloud_code_url="", proxy_sig=(), include_default_customizations=False,
+                        managed_home=str(pw_home), exe_fingerprint="fp-v1",
+                    )
+
+        # 4. AGY_CLI_FORCE_FILE_TOKEN_STORAGE is denied from passthrough_env and pinned in Connection;
+        #    actual effective_sandbox_mode tracks fail-closed fallback (off -> identity when markerless)
+        self.assertNotIn(
+            "AGY_CLI_FORCE_FILE_TOKEN_STORAGE",
+            acp_client._normalize_passthrough_env(["AGY_CLI_FORCE_FILE_TOKEN_STORAGE", "GH_TOKEN"]),
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            home = root / "agy-accounts" / "homes" / ("f" * 32)
+            home.mkdir(parents=True, mode=0o700)
+            os.chmod(home, 0o700)
+            work = root / "work"
+            work.mkdir()
+            u_home = root / "userhome"
+            fake_agy = u_home / ".gemini" / "bin" / "agy"
+            fake_agy.parent.mkdir(parents=True)
+            fake_agy.write_bytes(b"#!/bin/sh\n# AGY_CLI_FORCE_FILE_TOKEN_STORAGE\nexit 0\n")
+            os.chmod(fake_agy, 0o755)
+            captured = {}
+
+            class _FakeProc:
+                stdin = io.BytesIO()
+                stdout = io.BytesIO()
+                stderr = None
+                pid = 77777
+
+                def __init__(self, argv, **kwargs):
+                    captured["argv"] = list(argv)
+                    captured["env"] = dict(kwargs.get("env") or {})
+
+            rt_stub = {
+                "sandbox": False,
+                "sandbox_mode": "off",
+                "cloud_code_url": "",
+                "passthrough_env": ("AGY_CLI_FORCE_FILE_TOKEN_STORAGE",),
+            }
+            with patch.dict(
+                os.environ,
+                {"HOME": str(u_home), "PATH": "/usr/bin:/bin", "AGY_CLI_FORCE_FILE_TOKEN_STORAGE": "false"},
+                clear=True,
+            ), \
+                 patch.object(account_runtime, "supported", return_value=True), \
+                 patch.object(account_runtime, "_verify_official_binary_signature", return_value=True), \
+                 patch.object(acp_client, "runtime_settings", return_value=rt_stub), \
+                 patch.object(acp_client, "_reachable_cloud_code_url", return_value=None), \
+                 patch.object(acp_client.subprocess, "Popen", _FakeProc):
+                conn = acp_client.Connection(str(work), managed_home=str(home))
+                conn.__enter__()
+                conn._closed = True
+                self.assertEqual(conn.effective_sandbox_mode, "off")
+                self.assertTrue(bool(conn.exe_fingerprint))
+                self.assertNotEqual(captured["argv"][0], "/usr/bin/sandbox-exec")
+                self.assertEqual(captured["env"].get("AGY_CLI_FORCE_FILE_TOKEN_STORAGE"), "true")
+
+                # Rollback binary to markerless -> effective_sandbox_mode drops to 'identity' and exe_fingerprint changes
+                old_fp = conn.exe_fingerprint
+                fake_agy.write_bytes(b"#!/bin/sh\n# no marker\nexit 0\n")
+                os.chmod(fake_agy, 0o755)
+                conn2 = acp_client.Connection(str(work), managed_home=str(home))
+                conn2.__enter__()
+                conn2._closed = True
+                self.assertEqual(conn2.effective_sandbox_mode, "identity")
+                self.assertNotEqual(conn2.exe_fingerprint, old_fp)
+                self.assertEqual(captured["argv"][0], "/usr/bin/sandbox-exec")
+                self.assertNotIn("AGY_CLI_FORCE_FILE_TOKEN_STORAGE", captured["env"])
+
+        # 5. adapter snapshots turn_sandbox_mode once across permission, initial chat_turn, and max_tokens continuation
+        seen_turn_modes = []
+        rt_calls = [0]
+
+        def _flipping_rt():
+            rt_calls[0] += 1
+            mode = "off" if rt_calls[0] == 1 else "strict"
+            return {"sandbox": mode == "strict", "sandbox_mode": mode, "cloud_code_url": "", "max_tokens_auto_continue": 2}
+
+        def _fake_chat_turn(**kw):
+            seen_turn_modes.append(kw.get("sandbox_mode"))
+            kw["delivery"]["prompt_sent"] = True
+            if len(seen_turn_modes) == 1:
+                return {"text": "part1", "session_id": "sid-snap", "model": "gemini-4-neon", "stop_reason": "max_tokens", "prompt_sent": True}
+            return {"text": "part2", "session_id": "sid-snap", "model": "gemini-4-neon", "stop_reason": "end_turn", "prompt_sent": True}
+
+        with tempfile.TemporaryDirectory() as ad_tmp:
+            ad_work = Path(ad_tmp).resolve()
+            fake_ag = SimpleNamespace(
+                session_id="h-snap",
+                model="gemini-4-neon",
+                provider="agy-acp",
+                platform="local",
+                valid_tool_names=set(),
+                skip_context_files=True,
+                _session_db=None,
+            )
+            fake_req = SimpleNamespace(
+                session_id="h-snap",
+                text="hello",
+                cwd=str(ad_work),
+                model="gemini-4-neon",
+                media=(),
+                context=SimpleNamespace(profile_home=str(ad_work), history=(), current_row_id="r1", turn_memory="", user_id="u1", platform="local"),
+            )
+            with patch.dict(os.environ, {"HERMES_HOME": str(ad_work)}), \
+                 patch.object(adapter, "_resolve_binary", return_value="/bin/agy"), \
+                 patch.object(host_tools, "_settings", return_value=("read", {}, False)), \
+                 patch.object(host_tools, "host_tools_mcp", lambda a, r, **_k: nullcontext([])), \
+                 patch.object(host_context, "prepare", lambda *a, **k: host_context.Plan(append=None, current_row_id="r1", watermark={})), \
+                 patch.object(host_context, "build_watermark", lambda *a, **k: {"session_id": "sid-snap"}), \
+                 patch.object(adapter, "_max_tokens_continue_cap", return_value=2), \
+                 patch.object(acp_client, "runtime_settings", side_effect=_flipping_rt), \
+                 patch.object(acp_client, "chat_turn", side_effect=_fake_chat_turn), \
+                 patch.object(adapter, "_client", return_value=acp_client), \
+                 patch.object(account_runtime, "route_for_turn", return_value=("system", None)):
+                adapter._run_turn_inner(fake_ag, fake_req)
+        self.assertEqual(seen_turn_modes, ["off", "off"])
+
+        # 6. Non-pooled chat_turn preserves explicit sandbox_mode snapshot (does not re-read config)
+        non_pooled_seen = []
+
+        class _CaptureConn:
+            def __init__(self, cwd, *, full_access=False, managed_home=None, sandbox=None, **_kw):
+                non_pooled_seen.append(sandbox)
+            def __enter__(self):
+                raise RuntimeError("stop-after-capture")
+            def __exit__(self, *a):
+                return False
+
+        rt_no_pool = {
+            "idle_timeout_seconds": None,
+            "tool_idle_timeout_seconds": None,
+            "max_turn_seconds": None,
+            "session_pool": False,
+            "pool_idle_ttl_seconds": 0.0,
+            "sandbox": False,
+            "sandbox_mode": "off",
+            "cloud_code_url": "",
+            "include_default_customizations": False,
+        }
+        with tempfile.TemporaryDirectory() as np_tmp:
+            with patch.object(acp_client, "runtime_settings", return_value=rt_no_pool):
+                with self.assertRaises(RuntimeError):
+                    acp_client.chat_turn(
+                        text="hi", cwd=np_tmp, sandbox_mode="strict", connection_factory=_CaptureConn
+                    )
+        self.assertEqual(non_pooled_seen, ["strict"])
+
+        # 7. _SessionPool.evict_home drains strict/identity for same home while preserving off entries
+        ev_pool = acp_client._SessionPool()
+        closed_modes = []
+        with tempfile.TemporaryDirectory() as eh_tmp:
+            eh_home = str(Path(eh_tmp).resolve())
+            for sid_k, sbx_k in (("s-ev-strict", "strict"), ("s-ev-ident", "identity"), ("s-ev-off", "off")):
+                c_k = SimpleNamespace(alive=lambda: True, close=lambda m=sbx_k: closed_modes.append(m))
+                ev_pool.checkin(acp_client._PooledSession(
+                    sid=sid_k, client=c_k, exe="/bin/agy", cwd="/tmp", full_access=True,
+                    managed_home=eh_home, mcp_signature=(), hello={}, append_meta=None,
+                    elicitation_advertised=False, events=ev_stub, idle_deadline=time.monotonic() + 60,
+                    sandbox=sbx_k, exe_fingerprint="fp-1",
+                ))
+            evicted_cnt = ev_pool.evict_home(eh_home, exclude_mode="off")
+            self.assertEqual(evicted_cnt, 2)
+            self.assertEqual(sorted(closed_modes), ["identity", "strict"])
+            self.assertEqual(ev_pool.session_ids(), ("s-ev-off",))
+
+        # 8. Reuse paths (pool & prewarm) MUST enforce cred integrity across ALL managed modes
+        #    and MUST NOT downgrade off -> identity to reuse an idle identity worker
+        with tempfile.TemporaryDirectory() as ci_tmp:
+            ci_root = Path(ci_tmp)
+            ci_home = ci_root / "accounts" / "homes" / ("e" * 32)
+            ci_work = ci_root / "work"
+            ci_cli = ci_home / ".gemini" / "antigravity-cli"
+            ci_cli.mkdir(parents=True)
+            ci_work.mkdir()
+            os.chmod(ci_home, 0o700)
+            ci_sib = ci_root / "sibling-token"
+            ci_sib.write_text("secret")
+            os.chmod(ci_sib, 0o600)
+            ci_tok = ci_cli / "antigravity-oauth-token"
+            os.link(ci_sib, ci_tok)  # st_nlink == 2
+
+            for req_m in ("off", "identity", "strict"):
+                prompted = []
+                closed_ci = []
+                idle_client = SimpleNamespace(
+                    alive=lambda: True,
+                    drain_idle=lambda _h: True,
+                    close=lambda: closed_ci.append(True),
+                    request=lambda m, *_a, **_k: prompted.append(m),
+                )
+                ci_pool = acp_client._SessionPool()
+                ci_pool.checkin(acp_client._PooledSession(
+                    sid="s-compromised",
+                    client=idle_client,
+                    exe=str(Path.home() / ".gemini/bin/agy"),
+                    cwd=str(ci_work.resolve()),
+                    full_access=True,
+                    managed_home=str(ci_home.resolve()),
+                    mcp_signature=acp_client._mcp_signature(None),
+                    hello={},
+                    append_meta=None,
+                    elicitation_advertised=False,
+                    events=ev_stub,
+                    idle_deadline=time.monotonic() + 60,
+                    sandbox="identity",
+                    exe_fingerprint="fp-ident",
+                ))
+                ci_pw = acp_client._PrewarmSlot()
+                pw_closed = []
+                ci_pw._slot = (
+                    SimpleNamespace(alive=lambda: True, close=lambda: pw_closed.append(True)),
+                    {}, True, False, False, "identity", "", (), False,
+                    str(ci_home.resolve()), "fp-ident", time.monotonic() + 60,
+                )
+                with patch.object(acp_client, "_POOL", ci_pool), \
+                     patch.object(acp_client, "_PREWARM", ci_pw), \
+                     patch.object(acp_client, "runtime_settings", return_value={
+                         **rt_no_pool,
+                         "session_pool": True,
+                         "pool_idle_ttl_seconds": 60.0,
+                         "sandbox_mode": req_m,
+                         "sandbox": req_m == "strict",
+                     }):
+                    with self.assertRaises(ValueError) as ci_exc:
+                        acp_client.chat_turn(
+                            text="hi",
+                            cwd=str(ci_work),
+                            session_id="s-compromised",
+                            full_access=True,
+                            managed_home=str(ci_home),
+                            sandbox_mode=req_m,
+                        )
+                self.assertIn("credential tree failed integrity", str(ci_exc.exception))
+                self.assertEqual(prompted, [], f"compromised worker must not receive prompt in mode={req_m}")
+                self.assertEqual(closed_ci, [True], f"compromised pooled worker must be evicted in mode={req_m}")
+                self.assertEqual(pw_closed, [True], f"compromised prewarm worker must be closed in mode={req_m}")
+
+            # Direct _PrewarmSlot.take also refuses compromised cred tree and closes the slot
+            ci_pw2 = acp_client._PrewarmSlot()
+            pw2_closed = []
+            ci_pw2._slot = (
+                SimpleNamespace(alive=lambda: True, close=lambda: pw2_closed.append(True)),
+                {}, True, False, False, "identity", "", (), False,
+                str(ci_home.resolve()), "fp-ident", time.monotonic() + 60,
+            )
+            with self.assertRaises(ValueError) as pw_exc:
+                ci_pw2.take(
+                    cwd=str(ci_work), full_access=True, http_mcp=False,
+                    want_elicitation=False, sandbox="identity", cloud_code_url="",
+                    proxy_sig=(), managed_home=str(ci_home), exe_fingerprint="fp-ident",
+                )
+            self.assertIn("credential tree failed integrity", str(pw_exc.exception))
+            self.assertEqual(pw2_closed, [True])
+
+        # 9. Switching to 'off' synchronously closes mismatched strict/identity worker in checkout & prewarm.take
+        with tempfile.TemporaryDirectory() as sc_tmp:
+            sc_home = Path(sc_tmp) / "accounts" / "homes" / ("f" * 32)
+            sc_work = Path(sc_tmp) / "work"
+            sc_home.mkdir(parents=True)
+            sc_work.mkdir()
+            os.chmod(sc_home, 0o700)
+            sc_home_str = str(sc_home.resolve())
+
+            sync_closed = []
+            def _slow_close():
+                time.sleep(0.05)
+                sync_closed.append(threading.current_thread().ident)
+
+            sc_pool = acp_client._SessionPool()
+            sc_pool.checkin(acp_client._PooledSession(
+                sid="s-switch-off",
+                client=SimpleNamespace(alive=lambda: True, close=_slow_close),
+                exe="/bin/agy",
+                cwd=str(sc_work.resolve()),
+                full_access=True,
+                managed_home=sc_home_str,
+                mcp_signature=(),
+                hello={},
+                append_meta=None,
+                elicitation_advertised=False,
+                events=ev_stub,
+                idle_deadline=time.monotonic() + 60,
+                sandbox="identity",
+                exe_fingerprint="fp-1",
+            ))
+            caller_tid = threading.current_thread().ident
+            res_checkout = sc_pool.checkout(
+                "s-switch-off", exe="/bin/agy", cwd=str(sc_work.resolve()),
+                full_access=True, managed_home=sc_home_str, mcp_signature=(),
+                elicitation_advertised=False, sandbox="off", exe_fingerprint="fp-1",
+            )
+            self.assertIsNone(res_checkout)
+            self.assertEqual(sync_closed, [caller_tid])
+
+            pw_sync_closed = []
+            def _slow_pw_close():
+                time.sleep(0.05)
+                pw_sync_closed.append(threading.current_thread().ident)
+
+            sc_pw = acp_client._PrewarmSlot()
+            sc_pw._slot = (
+                SimpleNamespace(alive=lambda: True, close=_slow_pw_close),
+                {}, True, False, False, "identity", "", (), False,
+                sc_home_str, "fp-1", time.monotonic() + 60,
+            )
+            pw_c, pw_h = sc_pw.take(
+                cwd=str(sc_work), full_access=True, http_mcp=False,
+                want_elicitation=False, sandbox="off", cloud_code_url="",
+                proxy_sig=(), managed_home=str(sc_home), exe_fingerprint="fp-1",
+            )
+            self.assertIsNone(pw_c)
+            self.assertIsNone(pw_h)
+            self.assertEqual(pw_sync_closed, [caller_tid])
+
+        # 10. .launch.lock failure (EISDIR / flock OSError) MUST fail closed and NEVER launch 'off'
+        with tempfile.TemporaryDirectory() as lk_tmp:
+            lk_home = Path(lk_tmp) / "accounts" / "homes" / ("9" * 32)
+            lk_work = Path(lk_tmp) / "work"
+            lk_home.mkdir(parents=True)
+            lk_work.mkdir()
+            os.chmod(lk_home, 0o700)
+            (lk_home / ".launch.lock").mkdir()  # EISDIR
+
+            popen_called = []
+            resolve_called = []
+            with patch.object(account_runtime, "resolve_command", side_effect=lambda *a, **k: resolve_called.append(True)), \
+                 patch.object(acp_client.subprocess, "Popen", side_effect=lambda *a, **k: popen_called.append(True)):
+                c_eisdir = acp_client.Connection(str(lk_work), managed_home=str(lk_home), sandbox="off")
+                with self.assertRaises(OSError):
+                    c_eisdir.__enter__()
+            self.assertEqual(resolve_called, [])
+            self.assertEqual(popen_called, [])
+
+            # Also verify flock failure closes the opened fd and aborts before resolve_command/Popen
+            (lk_home / ".launch.lock").rmdir()
+            opened_fds = []
+            closed_fds = []
+            real_open = os.open
+            real_close = os.close
+
+            def _track_open(path, *a, **kw):
+                fd = real_open(path, *a, **kw)
+                if str(path).endswith(".launch.lock"):
+                    opened_fds.append(fd)
+                return fd
+
+            def _track_close(fd):
+                if fd in opened_fds:
+                    closed_fds.append(fd)
+                return real_close(fd)
+
+            import errno as _errno
+            import fcntl as _real_fcntl
+            with patch.object(acp_client.os, "open", side_effect=_track_open), \
+                 patch.object(acp_client.os, "close", side_effect=_track_close), \
+                 patch.object(_real_fcntl, "flock", side_effect=OSError(_errno.ENOLCK, "lock failed")), \
+                 patch.object(account_runtime, "resolve_command", side_effect=lambda *a, **k: resolve_called.append(True)), \
+                 patch.object(acp_client.subprocess, "Popen", side_effect=lambda *a, **k: popen_called.append(True)):
+                c_flock = acp_client.Connection(str(lk_work), managed_home=str(lk_home), sandbox="off")
+                with self.assertRaises(OSError):
+                    c_flock.__enter__()
+            self.assertEqual(len(opened_fds), 1)
+            self.assertEqual(closed_fds, opened_fds)
+            self.assertEqual(resolve_called, [])
+            self.assertEqual(popen_called, [])
+
+        # 11. Second-check TOCTOU failure inside effective_sandbox_state MUST still evict pool & prewarm
+        with tempfile.TemporaryDirectory() as t2_tmp:
+            t2_root = Path(t2_tmp)
+            t2_home = t2_root / "accounts" / "homes" / ("d" * 32)
+            t2_work = t2_root / "work"
+            t2_home.mkdir(parents=True)
+            t2_work.mkdir()
+            os.chmod(t2_home, 0o700)
+            t2_pool = acp_client._SessionPool()
+            t2_pool_closed = []
+            t2_pool.checkin(acp_client._PooledSession(
+                sid="s-toctou2",
+                client=SimpleNamespace(alive=lambda: True, close=lambda: t2_pool_closed.append(True)),
+                exe=str(Path.home() / ".gemini/bin/agy"),
+                cwd=str(t2_work.resolve()),
+                full_access=True,
+                managed_home=str(t2_home.resolve()),
+                mcp_signature=acp_client._mcp_signature(None),
+                hello={},
+                append_meta=None,
+                elicitation_advertised=False,
+                events=ev_stub,
+                idle_deadline=time.monotonic() + 60,
+                sandbox="identity",
+                exe_fingerprint="fp-t2",
+            ))
+            t2_pw = acp_client._PrewarmSlot()
+            t2_pw_closed = []
+            t2_pw._slot = (
+                SimpleNamespace(alive=lambda: True, close=lambda: t2_pw_closed.append(True)),
+                {}, True, False, False, "identity", "", (), False,
+                str(t2_home.resolve()), "fp-t2", time.monotonic() + 60,
+            )
+            with patch.object(acp_client, "_POOL", t2_pool), \
+                 patch.object(acp_client, "_PREWARM", t2_pw), \
+                 patch.object(account_runtime, "effective_sandbox_state", side_effect=ValueError("cred tampered on second check")), \
+                 patch.object(acp_client, "runtime_settings", return_value={
+                     **rt_no_pool, "session_pool": True, "pool_idle_ttl_seconds": 60.0,
+                     "sandbox_mode": "off", "sandbox": False,
+                 }):
+                with self.assertRaises(ValueError):
+                    acp_client.chat_turn(
+                        text="hi", cwd=str(t2_work), session_id="s-toctou2",
+                        full_access=True, managed_home=str(t2_home), sandbox_mode="off",
+                    )
+            self.assertEqual(t2_pool_closed, [True])
+            self.assertEqual(t2_pw_closed, [True])
+
+        # 12. In-flight reaper close (popped out of pool/prewarm before Connection.__enter__) MUST block
+        #     off-mode eviction & launch until the old strict/identity worker has finished closing
+        with tempfile.TemporaryDirectory() as rp_tmp:
+            rp_home = Path(rp_tmp) / "accounts" / "homes" / ("c" * 32)
+            rp_work = Path(rp_tmp) / "work"
+            rp_home.mkdir(parents=True)
+            rp_work.mkdir()
+            os.chmod(rp_home, 0o700)
+            rp_home_str = str(rp_home.resolve())
+
+            in_close = threading.Event()
+            release_close = threading.Event()
+            close_done = threading.Event()
+
+            def _blocking_close():
+                in_close.set()
+                release_close.wait(2.0)
+                close_done.set()
+
+            rp_pw = acp_client._PrewarmSlot()
+            rp_pw._slot = (
+                SimpleNamespace(alive=lambda: True, close=_blocking_close),
+                {}, True, False, False, "identity", "", (), False,
+                rp_home_str, "fp-rp", time.monotonic() - 1.0,  # already expired
+            )
+            reaper_t = threading.Thread(target=rp_pw.reap_expired, daemon=True)
+            reaper_t.start()
+            self.assertTrue(in_close.wait(2.0), "reaper must enter stale.close()")
+
+            resolve_observed_done = []
+            def _fake_resolve(*_a, **_k):
+                resolve_observed_done.append(close_done.is_set())
+                raise RuntimeError("stop-after-barrier-check")
+
+            conn_done = threading.Event()
+            def _launch_off():
+                with patch.object(acp_client, "_PREWARM", rp_pw), \
+                     patch.object(account_runtime, "resolve_command", side_effect=_fake_resolve):
+                    c_off = acp_client.Connection(str(rp_work), managed_home=str(rp_home), sandbox="off")
+                    try:
+                        c_off.__enter__()
+                    except RuntimeError:
+                        pass
+                conn_done.set()
+
+            launch_t = threading.Thread(target=_launch_off, daemon=True)
+            launch_t.start()
+            time.sleep(0.08)
+            self.assertFalse(conn_done.is_set(), "off launch must wait for in-flight identity reaper close")
+            self.assertEqual(resolve_observed_done, [])
+            release_close.set()
+            launch_t.join(2.0)
+            reaper_t.join(2.0)
+            self.assertTrue(conn_done.is_set())
+            self.assertEqual(resolve_observed_done, [True])
+
+        # 13. Checkout KeyboardInterrupt during sync close MUST still release/dispatch async batch tokens
+        with tempfile.TemporaryDirectory() as ki_tmp:
+            ki_home_a = str((Path(ki_tmp) / "accounts" / "homes" / ("a" * 32)).resolve())
+            ki_home_b = str((Path(ki_tmp) / "accounts" / "homes" / ("b" * 32)).resolve())
+            ki_pool = acp_client._SessionPool()
+            b_closed_ev = threading.Event()
+
+            def _raise_ki():
+                raise KeyboardInterrupt("sync close interrupted")
+
+            ki_a = acp_client._PooledSession(
+                sid="s-ki-a",
+                client=SimpleNamespace(alive=lambda: True, close=_raise_ki),
+                exe="/bin/agy", cwd="/tmp", full_access=True, managed_home=ki_home_a,
+                mcp_signature=(), hello={}, append_meta=None, elicitation_advertised=False,
+                events=ev_stub, idle_deadline=time.monotonic() - 1.0,
+                sandbox="identity", exe_fingerprint="fp-ki",
+            )
+            ki_b = acp_client._PooledSession(
+                sid="s-ki-b",
+                client=SimpleNamespace(alive=lambda: True, close=lambda: b_closed_ev.set()),
+                exe="/bin/agy", cwd="/tmp", full_access=True, managed_home=ki_home_b,
+                mcp_signature=(), hello={}, append_meta=None, elicitation_advertised=False,
+                events=ev_stub, idle_deadline=time.monotonic() - 1.0,
+                sandbox="identity", exe_fingerprint="fp-ki",
+            )
+            with ki_pool._lock:
+                ki_pool._idle["s-ki-a"] = ki_a
+                ki_pool._idle["s-ki-b"] = ki_b
+            with self.assertRaises(KeyboardInterrupt):
+                ki_pool.checkout(
+                    "s-other", exe="/bin/agy", cwd="/tmp", full_access=True,
+                    managed_home=ki_home_a, mcp_signature=(), elicitation_advertised=False,
+                    sandbox="off", exe_fingerprint="fp-ki",
+                )
+            self.assertTrue(b_closed_ev.wait(2.0), "async batch must still be dispatched after sync KeyboardInterrupt")
+            # wait_home MUST NOT wedge for either home_a or home_b
+            acp_client._HOME_CLOSE_BARRIER.wait_home(ki_home_a, exclude_mode="off")
+            acp_client._HOME_CLOSE_BARRIER.wait_home(ki_home_b, exclude_mode="off")
+
+        # 14. During off-mode Popen spawn window, concurrent identity checkin MUST NOT enter idle pool
+        #     and MUST NOT start close() until Popen completes
+        with tempfile.TemporaryDirectory() as sp_tmp:
+            sp_home = Path(sp_tmp) / "accounts" / "homes" / ("7" * 32)
+            sp_work = Path(sp_tmp) / "work"
+            sp_home.mkdir(parents=True)
+            sp_work.mkdir()
+            os.chmod(sp_home, 0o700)
+            sp_home_str = str(sp_home.resolve())
+
+            in_popen = threading.Event()
+            release_popen = threading.Event()
+            popen_exited = threading.Event()
+            ident_close_started = threading.Event()
+            ident_close_saw_popen_done = []
+
+            def _fake_popen(*_a, **_kw):
+                in_popen.set()
+                release_popen.wait(2.0)
+                popen_exited.set()
+                return SimpleNamespace(stdin=None, stdout=None, stderr=None, poll=lambda: None, pid=99999)
+
+            def _fake_resolve_off(*_a, **_kw):
+                return ["/bin/agy", "acp"], {"HOME": sp_home_str, "AGY_CLI_FORCE_FILE_TOKEN_STORAGE": "true"}, "off", "fp-off", None
+
+            sp_pool = acp_client._SessionPool()
+            sp_pw = acp_client._PrewarmSlot()
+            off_err = []
+
+            def _run_off_enter():
+                try:
+                    with patch.object(acp_client, "_POOL", sp_pool), \
+                         patch.object(acp_client, "_PREWARM", sp_pw), \
+                         patch.object(account_runtime, "resolve_command", side_effect=_fake_resolve_off), \
+                         patch.object(acp_client.subprocess, "Popen", side_effect=_fake_popen):
+                        c_sp = acp_client.Connection(str(sp_work), managed_home=str(sp_home), sandbox="off")
+                        c_sp.__enter__()
+                        c_sp._closed = True
+                except BaseException as exc:
+                    off_err.append(exc)
+
+            off_t = threading.Thread(target=_run_off_enter, daemon=True)
+            off_t.start()
+            self.assertTrue(in_popen.wait(2.0), "off launch must reach Popen")
+
+            def _ident_close():
+                ident_close_saw_popen_done.append(popen_exited.is_set())
+                ident_close_started.set()
+
+            checkin_res = []
+            def _run_ident_checkin():
+                ident_entry = acp_client._PooledSession(
+                    sid="s-sp-ident",
+                    client=SimpleNamespace(alive=lambda: True, close=_ident_close),
+                    exe="/bin/agy", cwd=str(sp_work.resolve()), full_access=True,
+                    managed_home=sp_home_str, mcp_signature=(), hello={}, append_meta=None,
+                    elicitation_advertised=False, events=ev_stub, idle_deadline=time.monotonic() + 60,
+                    sandbox="identity", exe_fingerprint="fp-id",
+                )
+                checkin_res.append(sp_pool.checkin(ident_entry))
+
+            ci_t = threading.Thread(target=_run_ident_checkin, daemon=True)
+            ci_t.start()
+            time.sleep(0.08)
+            self.assertFalse(ident_close_started.is_set(), "identity close must not start during off Popen spawn gate")
+            release_popen.set()
+            off_t.join(2.0)
+            ci_t.join(2.0)
+            self.assertEqual(off_err, [])
+            self.assertTrue(ident_close_started.wait(2.0))
+            self.assertEqual(checkin_res, [False])
+            self.assertEqual(sp_pool.session_ids(), ())
+            self.assertEqual(ident_close_saw_popen_done, [True])
+
+        # 15. Timeout path where _POOL.checkin(warm) rejects MUST NOT call client.close() a second time
+        with tempfile.TemporaryDirectory() as to_tmp:
+            to_home = Path(to_tmp) / "accounts" / "homes" / ("8" * 32)
+            to_work = Path(to_tmp) / "work"
+            to_home.mkdir(parents=True)
+            to_work.mkdir()
+            os.chmod(to_home, 0o700)
+            close_calls = []
+            close_done_ev = threading.Event()
+
+            class _TimeoutClient:
+                effective_sandbox_mode = "identity"
+                exe_fingerprint = "fp-to"
+                _last_exchange_dirty_steer = False
+
+                def __init__(self, cwd, *_a, **_kw):
+                    self.cwd = str(cwd)
+                    self._closed = False
+
+                def __enter__(self):
+                    return self
+
+                def __exit__(self, *_a):
+                    return False
+
+                def alive(self):
+                    return True
+
+                def close(self):
+                    close_calls.append(1)
+                    self._closed = True
+                    close_done_ev.set()
+
+                def initialize(self, **_kw):
+                    return {}
+
+                def request(self, method, *_a, **_kw):
+                    if method == "session/new":
+                        return {"sessionId": "s-to-reject"}
+                    return {}
+
+            to_pool = acp_client._SessionPool()
+            # Force checkin rejection via generation bump during prompt
+            def _bump_and_timeout(*_a, **_kw):
+                with to_pool._lock:
+                    to_pool._generation += 1
+                raise acp_client.PromptTimedOut("timed out", cancel_acked=True, late_outcome="cancelled_acked")
+
+            to_pw = acp_client._PrewarmSlot()
+            with patch.object(acp_client, "_POOL", to_pool), \
+                 patch.object(acp_client, "_PREWARM", to_pw), \
+                 patch.object(to_pw, "warm_async"), \
+                 patch.object(acp_client, "Connection", _TimeoutClient), \
+                 patch.object(acp_client, "_DEFAULT_CONNECTION", _TimeoutClient), \
+                 patch.object(acp_client._Events, "prompt", side_effect=_bump_and_timeout), \
+                 patch.object(account_runtime, "effective_sandbox_state", return_value=("identity", "fp-to")), \
+                 patch.object(acp_client, "runtime_settings", return_value={
+                     **rt_no_pool, "session_pool": True, "pool_idle_ttl_seconds": 60.0,
+                     "sandbox_mode": "identity", "sandbox": False,
+                 }):
+                with self.assertRaises(acp_client.PromptTimedOut):
+                    acp_client.chat_turn(
+                        text="hi", cwd=str(to_work), full_access=True,
+                        managed_home=str(to_home), sandbox_mode="identity",
+                    )
+            self.assertTrue(close_done_ev.wait(2.0))
+            time.sleep(0.05)
+            self.assertEqual(close_calls, [1], "rejected timeout checkin must close client exactly once via tracked barrier")
+
 
 if __name__ == "__main__":
     unittest.main()

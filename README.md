@@ -192,9 +192,9 @@ hermes plugins adopt agy-acp-spike
 
 | 环境变量 | 说明 | 默认值 |
 | :--- | :--- | :--- |
-| `HERMES_AGY_SANDBOX` | 是否向 `agy acp` 传递 `--sandbox`（`true`/`false`）；与 `prewarm` 互斥：开启 `sandbox` 时会自动跳过后台预热 | `true` |
+| `HERMES_AGY_SANDBOX` | 三档沙箱模式：`true`/`strict`（严格工作区沙箱，系统号传 `--sandbox`）、`identity`（托管账号纯内核 Keychain/跨 profile 账号/信号 Seatbelt 隔离，不含任何 `no-sandbox` 豁免；系统号无托管 Seatbelt 自动按 `strict` 处理）、`false`/`off`（**v0.5.0 起托管号无 `sandbox-exec`**，原 `false` 仅保留内核身份隔离请改写为 `identity`；通过 `AGY_CLI_FORCE_FILE_TOKEN_STORAGE=true` + 凭据树无软链/硬链校验 + 启动器私有 `.verified-bins` 下 Google 签名 `0500` 验证副本绑定隔离账号，任一门禁不满足自动 fail-closed 回退 `identity`）。`strict` 模式下跳过后台预热 | `true` (`strict`) |
 | `HERMES_AGY_INCLUDE_DEFAULT_CUSTOMIZATIONS` | 系统账号下是否继承 `~/.gemini/config/plugins/` 桌面端扩展（默认 `false` 隔离，避免重复加载插件与放大后台复审；托管沙箱账号始终强制隔离） | `false` |
-| `HERMES_AGY_PREWARM` | 控制网关启动后是否后台预热空闲 `agy acp` 进程（仅在 `sandbox=false` 时生效） | 网关中当 `sandbox=false` 时开启 |
+| `HERMES_AGY_PREWARM` | 控制网关启动后是否后台预热空闲 `agy acp` 进程（仅在 `sandbox` 为 `identity`/`off`/`false` 时生效） | 网关中非 `strict` 时开启 |
 | `HERMES_AGY_SESSION_POOL` | 启用/禁用按会话复用的 ACP 进程池（`true`/`false`） | 随 `pool_idle_ttl_seconds > 0` 自动启用 |
 | `HERMES_AGY_POOL_IDLE_TTL` | 进程池空闲进程回收 TTL（秒），设为 `0` 关闭进程池 | `300` |
 | `HERMES_AGY_IDLE_TIMEOUT` | 单轮 ACP 无活跃工具时的流式空闲超时（秒，下限 `5`；传 `0`/`none` 关闭） | 无上限 |
