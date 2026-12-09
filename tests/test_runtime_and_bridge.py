@@ -3378,7 +3378,8 @@ class TestTimeoutToolIdlePoolAndTranscriptFixes(unittest.TestCase):
 
         # 8. Reuse paths (pool & prewarm) MUST enforce cred integrity across ALL managed modes
         #    and MUST NOT downgrade off -> identity to reuse an idle identity worker
-        with tempfile.TemporaryDirectory() as ci_tmp:
+        _outside_tmp = "/tmp" if os.path.isdir("/tmp") else None
+        with tempfile.TemporaryDirectory(dir=_outside_tmp) as ci_tmp:
             ci_root = Path(ci_tmp)
             ci_home = ci_root / "accounts" / "homes" / ("e" * 32)
             ci_work = ci_root / "work"
@@ -3466,7 +3467,7 @@ class TestTimeoutToolIdlePoolAndTranscriptFixes(unittest.TestCase):
             self.assertEqual(pw2_closed, [True])
 
         # 9. Switching to 'off' synchronously closes mismatched strict/identity worker in checkout & prewarm.take
-        with tempfile.TemporaryDirectory() as sc_tmp:
+        with tempfile.TemporaryDirectory(dir=_outside_tmp) as sc_tmp:
             sc_home = Path(sc_tmp) / "accounts" / "homes" / ("f" * 32)
             sc_work = Path(sc_tmp) / "work"
             sc_home.mkdir(parents=True)
@@ -3526,7 +3527,7 @@ class TestTimeoutToolIdlePoolAndTranscriptFixes(unittest.TestCase):
             self.assertEqual(pw_sync_closed, [caller_tid])
 
         # 10. .launch.lock failure (EISDIR / flock OSError) MUST fail closed and NEVER launch 'off'
-        with tempfile.TemporaryDirectory() as lk_tmp:
+        with tempfile.TemporaryDirectory(dir=_outside_tmp) as lk_tmp:
             lk_home = Path(lk_tmp) / "accounts" / "homes" / ("9" * 32)
             lk_work = Path(lk_tmp) / "work"
             lk_home.mkdir(parents=True)
@@ -3578,7 +3579,7 @@ class TestTimeoutToolIdlePoolAndTranscriptFixes(unittest.TestCase):
             self.assertEqual(popen_called, [])
 
         # 11. Second-check TOCTOU failure inside effective_sandbox_state MUST still evict pool & prewarm
-        with tempfile.TemporaryDirectory() as t2_tmp:
+        with tempfile.TemporaryDirectory(dir=_outside_tmp) as t2_tmp:
             t2_root = Path(t2_tmp)
             t2_home = t2_root / "accounts" / "homes" / ("d" * 32)
             t2_work = t2_root / "work"
@@ -3627,7 +3628,7 @@ class TestTimeoutToolIdlePoolAndTranscriptFixes(unittest.TestCase):
 
         # 12. In-flight reaper close (popped out of pool/prewarm before Connection.__enter__) MUST block
         #     off-mode eviction & launch until the old strict/identity worker has finished closing
-        with tempfile.TemporaryDirectory() as rp_tmp:
+        with tempfile.TemporaryDirectory(dir=_outside_tmp) as rp_tmp:
             rp_home = Path(rp_tmp) / "accounts" / "homes" / ("c" * 32)
             rp_work = Path(rp_tmp) / "work"
             rp_home.mkdir(parents=True)
@@ -3682,7 +3683,7 @@ class TestTimeoutToolIdlePoolAndTranscriptFixes(unittest.TestCase):
             self.assertEqual(resolve_observed_done, [True])
 
         # 13. Checkout KeyboardInterrupt during sync close MUST still release/dispatch async batch tokens
-        with tempfile.TemporaryDirectory() as ki_tmp:
+        with tempfile.TemporaryDirectory(dir=_outside_tmp) as ki_tmp:
             ki_home_a = str((Path(ki_tmp) / "accounts" / "homes" / ("a" * 32)).resolve())
             ki_home_b = str((Path(ki_tmp) / "accounts" / "homes" / ("b" * 32)).resolve())
             ki_pool = acp_client._SessionPool()
@@ -3723,7 +3724,7 @@ class TestTimeoutToolIdlePoolAndTranscriptFixes(unittest.TestCase):
 
         # 14. During off-mode Popen spawn window, concurrent identity checkin MUST NOT enter idle pool
         #     and MUST NOT start close() until Popen completes
-        with tempfile.TemporaryDirectory() as sp_tmp:
+        with tempfile.TemporaryDirectory(dir=_outside_tmp) as sp_tmp:
             sp_home = Path(sp_tmp) / "accounts" / "homes" / ("7" * 32)
             sp_work = Path(sp_tmp) / "work"
             sp_home.mkdir(parents=True)
@@ -3796,7 +3797,7 @@ class TestTimeoutToolIdlePoolAndTranscriptFixes(unittest.TestCase):
             self.assertEqual(ident_close_saw_popen_done, [True])
 
         # 15. Timeout path where _POOL.checkin(warm) rejects MUST NOT call client.close() a second time
-        with tempfile.TemporaryDirectory() as to_tmp:
+        with tempfile.TemporaryDirectory(dir=_outside_tmp) as to_tmp:
             to_home = Path(to_tmp) / "accounts" / "homes" / ("8" * 32)
             to_work = Path(to_tmp) / "work"
             to_home.mkdir(parents=True)

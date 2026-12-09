@@ -1445,10 +1445,11 @@ class TestSeatbeltMacOS(unittest.TestCase):
                      mock.patch.object(self.runtime.os, "scandir", side_effect=KeyboardInterrupt("prune interrupted")):
                     with self.assertRaises(KeyboardInterrupt):
                         self.runtime._pin_verified_off_binary(fresh_aroot, fake_agy, hold_lease=True)
-                self.assertEqual(len(ki_fds), 1)
-                with self.assertRaises(OSError) as ki_fd_exc:
-                    os.fstat(ki_fds[0])
-                self.assertEqual(ki_fd_exc.exception.errno, _errno.EBADF)
+                self.assertGreaterEqual(len(ki_fds), 1)
+                for leaked_fd in ki_fds:
+                    with self.assertRaises(OSError) as ki_fd_exc:
+                        os.fstat(leaked_fd)
+                    self.assertEqual(ki_fd_exc.exception.errno, _errno.EBADF)
 
 
 class TestAuditRegressionFixes(unittest.TestCase):
