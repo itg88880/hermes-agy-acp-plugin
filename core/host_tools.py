@@ -86,7 +86,7 @@ started can finish after it: that belongs in ``acp_client`` (not owned here).
 from __future__ import annotations
 
 import atexit
-from dataclasses import is_dataclass
+from dataclasses import dataclass, field, is_dataclass
 import hashlib
 import inspect
 import json
@@ -97,11 +97,13 @@ import secrets
 from collections.abc import Mapping
 from contextlib import ExitStack, contextmanager, nullcontext, suppress
 from contextvars import copy_context
-from threading import RLock
+from threading import Event, RLock, Thread, current_thread
 from time import monotonic, time
 from types import SimpleNamespace
 
 from hermes_constants import get_hermes_home
+
+from .result_budget import MAX_RESULT_BYTES, bound_json_field, bound_result_text, result_json, utf8_size
 
 logger = logging.getLogger(__name__)
 
@@ -122,9 +124,6 @@ def _turn_ttl() -> float:
         return max(float(_TURN_TTL), float(val))
     except Exception:
         return float(_TURN_TTL)
-#: One result larger than this is trimmed for the ACP frame, with a marker (the full text stays in
-#: the host's own tool-result spill file when the dispatcher spilled it).
-_MAX_RESULT_CHARS = 12_000
 _SESSION_DIGEST_MAX_CHARS = 8_000
 _MAX_AUDIT = 200
 #: Host calls one turn may dispatch (a model looping on reads cannot starve the prompt budget).
@@ -152,8 +151,24 @@ _MODES = frozenset({"read", "write"})
 #: MCP class token in an authorization entry: that server's read-only-annotated tools only.
 _MCP_READ_TOKEN = "read"
 _MAX_MCP_SERVERS = 8
+_MAX_ALLOW_TOOLS = 24
+_MAX_TOOL_DESC_BYTES = 1350
+_HOST_CALL_SYNC_WAIT = 85.0
+_HOST_AWAIT_DEFAULT_WAIT = 85
+_HOST_AWAIT_MAX_WAIT = 165
+_MAX_ASYNC_HOST_JOBS = 32
+_HANDLE_RE = re.compile(r"[A-Za-z0-9_-]{43}")
+_NATIVE_OVERLAP_DENY = frozenset({
+    "terminal", "process_manage", "execute_code", "read_file", "write_file",
+    "patch", "search_files", "web_search", "web_extract", "browser_exec",
+    "browser_cdp", "browser_dialog", "browser_vault", "delegate_task", "computer_use",
+})
+_META_TOOL_NAMES = frozenset({
+    "host_tool_search", "host_tool_describe", "host_tool_call", "host_await_result",
+})
+_HERMES_DEFER_DENY = frozenset({"tool_search", "tool_describe", "tool_call"})
+_ALLOW_TIERS = frozenset({"read", "write"})
 
-_TRUNCATED = "\n\n[trimmed by the host tool bridge: the result exceeded its size bound]"
 _DEDUPED = "[identical call already answered earlier in this turn; the host did not run it again]"
 
 _STRICT_NAME = re.compile(r"[A-Za-z0-9_.:@/-]{1,64}")
@@ -297,6 +312,255 @@ def _settings() -> tuple[str | None, dict[str, frozenset[str]], bool]:
     return mode, _parse_grants(entry.get("host_tools_mcp")), entry.get("host_tools_sessions") is True
 
 
+def _parse_allow_tools(raw) -> dict[str, str]:
+    """Parse ``host_tools_allow`` specs (``tool``, ``tool:read``, ``tool:write``), capped at 24."""
+    allow: dict[str, str] = {}
+    if not isinstance(raw, list):
+        return allow
+    for spec in raw:
+        if not isinstance(spec, str):
+            continue
+        cleaned = spec.strip()
+        if not cleaned:
+            continue
+        tool, sep, cls = cleaned.partition(":")
+        tool = tool.strip()
+        if not _STRICT_NAME.fullmatch(tool):
+            continue
+        if (
+            tool.startswith(_MCP_PREFIX)
+            or tool in _NATIVE_OVERLAP_DENY
+            or tool in _META_TOOL_NAMES
+            or tool in _HERMES_DEFER_DENY
+        ):
+            continue
+        if sep:
+            norm_cls = cls.strip().lower()
+            if norm_cls not in _ALLOW_TIERS:
+                continue
+            tier = norm_cls
+        else:
+            tier = "write"
+        if tool not in allow and len(allow) >= _MAX_ALLOW_TOOLS:
+            continue
+        allow[tool] = "write" if allow.get(tool) == "write" else tier
+    return allow
+
+
+def _allow_settings() -> tuple[dict[str, str], bool]:
+    """Return ``(allow_tiers, deferred_enabled)`` from ``plugins.entries.agy-acp-spike``."""
+    try:
+        from hermes_cli.config import load_config_readonly
+
+        cfg = load_config_readonly()
+    except Exception:
+        return {}, True
+    entry = ((cfg.get("plugins") or {}).get("entries") or {}).get("agy-acp-spike")
+    if not isinstance(entry, Mapping):
+        return {}, True
+    allow = _parse_allow_tools(entry.get("host_tools_allow"))
+    raw_def = entry.get("host_tools_deferred")
+    if raw_def is False or (isinstance(raw_def, str) and raw_def.strip().lower() in ("false", "0", "no", "off")):
+        deferred = False
+    else:
+        deferred = True
+    return allow, deferred
+
+
+def _cap_description_bytes(text: str, max_bytes: int = _MAX_TOOL_DESC_BYTES) -> str:
+    """Cap a tool description to at most *max_bytes* UTF-8 bytes."""
+    if utf8_size(text) <= max_bytes:
+        return text
+    suffix = "…"
+    budget = max(0, max_bytes - utf8_size(suffix))
+    if budget == 0:
+        return ""
+    lo, hi = 0, len(text)
+    while lo < hi:
+        mid = (lo + hi + 1) // 2
+        if utf8_size(text[:mid]) <= budget:
+            lo = mid
+        else:
+            hi = mid - 1
+    return text[:lo] + suffix
+
+
+def _registry_entry(name: str):
+    try:
+        from tools.registry import registry
+
+        return registry.get_entry(name)
+    except Exception:
+        return None
+
+
+def _registry_all_entries() -> list:
+    try:
+        from tools.registry import registry
+
+        return list(registry.get_all_entries() or ())
+    except Exception:
+        return []
+
+
+def _mcp_server_untrusted(server: str) -> bool:
+    """Return True when caller's scope treats *server* as untrusted (fails closed on errors)."""
+    try:
+        try:
+            from tools.mcp import models as mcp_models
+        except ImportError:
+            return False
+
+        store = mcp_models.get_runtime_store()
+        try:
+            from tools.mcp import policy as mcp_policy
+
+            untrusted_fn = getattr(mcp_policy, "_untrusted", None)
+            if callable(untrusted_fn) and getattr(mcp_policy, "_store", None) is store:
+                return bool(untrusted_fn(server))
+        except ImportError:
+            pass
+
+        with store.lock:
+            key_fn = getattr(mcp_models, "_server_key", None) or getattr(mcp_models, "_resolve_server_key")
+            key = key_fn(server)
+            trust = store.trust_levels.get(key)
+        if trust is None:
+            return False
+        full_sentinel = getattr(mcp_models, "_TRUST_FULL", "full")
+        untrusted_sentinel = getattr(mcp_models, "_TRUST_UNTRUSTED", "untrusted")
+        return trust == untrusted_sentinel or trust != full_sentinel
+    except Exception:
+        return True
+
+
+def _parked_mcp_catalog(grants: Mapping[str, frozenset[str]] | None = None) -> dict[str, dict]:
+    """Return ``{tool_name: metadata}`` for transiently parked MCP tools visible and granted in scope."""
+    out: dict[str, dict] = {}
+    if not grants:
+        return out
+    try:
+        try:
+            from tools.mcp import manager as mcp_mgr
+        except ImportError:
+            mcp_mgr = None
+        try:
+            from tools.mcp import models as mcp_models
+        except ImportError:
+            mcp_models = None
+        try:
+            from tools.mcp.schema import mcp_prefixed_tool_name
+        except ImportError:
+            mcp_prefixed_tool_name = None
+
+        get_store = getattr(mcp_mgr, "get_runtime_store", None) if mcp_mgr is not None else None
+        if not callable(get_store) and mcp_models is not None:
+            get_store = getattr(mcp_models, "get_runtime_store", None)
+        if not callable(get_store):
+            return out
+        store = get_store()
+        if store is None:
+            return out
+
+        current_scope = mcp_models._mcp_registry_scope() if (mcp_models and hasattr(mcp_models, "_mcp_registry_scope")) else None
+        visible_fn = getattr(mcp_models, "_server_visible_in_scope", None) if mcp_models is not None else None
+
+        candidates: list[tuple[str, str, str, dict]] = []
+        lock = getattr(store, "lock", None)
+        with (lock if lock is not None else nullcontext()):
+            servers = dict(getattr(store, "servers", None) or {})
+            for key, srv in servers.items():
+                if callable(visible_fn):
+                    try:
+                        if not visible_fn(key, current_scope):
+                            continue
+                    except Exception:
+                        pass
+                srv_name = str(getattr(srv, "name", None) or key)
+                if srv_name not in grants:
+                    continue
+                parked_names = set(getattr(srv, "_parked_tool_names", None) or ())
+                adopter_tools = getattr(srv, "_adopter_tool_names", None)
+                if isinstance(adopter_tools, Mapping) and current_scope in adopter_tools:
+                    parked_names |= set(adopter_tools.get(current_scope) or ())
+                if not parked_names:
+                    continue
+                tool_objs: dict[str, object] = {}
+                for raw_tool in (getattr(srv, "_tools", None) or ()):
+                    raw_name = getattr(raw_tool, "name", None) if not isinstance(raw_tool, Mapping) else raw_tool.get("name")
+                    if not isinstance(raw_name, str) or not raw_name:
+                        continue
+                    prefixed = (
+                        mcp_prefixed_tool_name(srv_name, raw_name)
+                        if callable(mcp_prefixed_tool_name)
+                        else f"{_MCP_PREFIX}{srv_name}__{raw_name}"
+                    )
+                    tool_objs[prefixed] = raw_tool
+                for tname in sorted(parked_names):
+                    if (
+                        not isinstance(tname, str)
+                        or not tname.startswith(_MCP_PREFIX)
+                        or tname in _NATIVE_OVERLAP_DENY
+                        or tname in _META_TOOL_NAMES
+                        or tname in _HERMES_DEFER_DENY
+                    ):
+                        continue
+                    raw_obj = tool_objs.get(tname)
+                    if isinstance(raw_obj, Mapping):
+                        desc = str(raw_obj.get("description") or "")
+                        params = raw_obj.get("inputSchema") or raw_obj.get("input_schema")
+                    elif raw_obj is not None:
+                        desc = str(getattr(raw_obj, "description", "") or "")
+                        params = getattr(raw_obj, "inputSchema", None) or getattr(raw_obj, "input_schema", None)
+                    else:
+                        desc = f"Parked MCP tool on {srv_name}"
+                        params = None
+                    candidates.append((
+                        tname,
+                        srv_name,
+                        desc or tname,
+                        params if isinstance(params, dict) else {"type": "object", "properties": {}},
+                    ))
+        trusted_cache: dict[str, bool] = {}
+        for tname, srv_name, desc, params in candidates:
+            is_untrusted = trusted_cache.get(srv_name)
+            if is_untrusted is None:
+                is_untrusted = _mcp_server_untrusted(srv_name)
+                trusted_cache[srv_name] = is_untrusted
+            if is_untrusted:
+                continue
+            out[tname] = {
+                "name": tname,
+                "server": srv_name,
+                "description": desc,
+                "parameters": params,
+                "read_only": _mcp_read_only(tname, server=srv_name),
+                "parked": True,
+            }
+    except Exception:
+        return out
+    return out
+
+
+def _lookup_parked_mcp_tool_name(name: str) -> str | None:
+    try:
+        from tools.mcp.manager import lookup_parked_mcp_tool
+
+        res = lookup_parked_mcp_tool(name)
+        return res if isinstance(res, str) and res else None
+    except Exception:
+        return None
+
+
+def _try_revive_parked_mcp_tool(name: str) -> str | None:
+    try:
+        from tools.mcp.manager import try_revive_parked_tool
+
+        return try_revive_parked_tool(name)
+    except Exception as exc:
+        return f"Failed to revive parked MCP tool '{name}': {type(exc).__name__}."
+
+
 def _parse_grants(raw) -> dict[str, frozenset[str]]:
     """``{server: tokens}`` from ``["notes", "docs:read", "notes:search,list"]``.
 
@@ -356,24 +620,36 @@ def session_refusal(agent, session_id: str) -> str | None:
 # ── MCP read-only classification ──────────────────────────────────────────────────────────────
 
 
-def _mcp_read_only(tool_name: str) -> bool:
+def _mcp_read_only(tool_name: str, *, server: str | None = None) -> bool:
     """True only for a MCP tool discovery marked ``readOnlyHint: true``; anything else fails closed.
 
     Same evidence the MCP trust gate uses, so a call AGY sees as read-only is one Hermes would
-    also run without asking. The registry name is regenerated from the raw name because discovery
-    may have clamped it, and unsanitized names cannot be parsed back out of it. The hint must be
-    the boolean ``True``: a server that sends ``"false"`` or ``1`` is not read-only by accident.
+    also run without asking. Uses caller-scope trust (``_server_key`` / ``policy._untrusted``)
+    and connection-owner hints (``_resolve_server_key``), matching Hermes ``tools/mcp/policy.py``.
     """
     try:
-        from tools import mcp_tool as core
-        from tools.mcp_tool_schema import mcp_prefixed_tool_name
-        from tools.mcp_tool_scope import _resolve_server_key
-
-        server = core._mcp_tool_server_names.get(tool_name)
-        if not server:
+        resolved_server = server if server is not None else _mcp_server(tool_name)
+        if not resolved_server:
             return False
-        hints = core._tool_read_only_hints.get(_resolve_server_key(server)) or {}
-        matches = [flag for raw, flag in hints.items() if mcp_prefixed_tool_name(server, raw) == tool_name]
+        try:
+            from tools.mcp import models as mcp_models
+            from tools.mcp.schema import mcp_prefixed_tool_name
+        except ImportError:
+            from tools import mcp_tool as core
+            from tools.mcp_tool_schema import mcp_prefixed_tool_name
+            from tools.mcp_tool_scope import _resolve_server_key
+
+            hints = core._tool_read_only_hints.get(_resolve_server_key(resolved_server)) or {}
+            matches = [flag for raw, flag in hints.items() if mcp_prefixed_tool_name(resolved_server, raw) == tool_name]
+            return bool(matches) and all(flag is True for flag in matches)
+
+        if _mcp_server_untrusted(resolved_server):
+            return False
+        store = mcp_models.get_runtime_store()
+        with store.lock:
+            hint_key = mcp_models._resolve_server_key(resolved_server)
+            hints = dict(store.tool_read_only_hints.get(hint_key) or {})
+        matches = [flag for raw, flag in hints.items() if mcp_prefixed_tool_name(resolved_server, raw) == tool_name]
         return bool(matches) and all(flag is True for flag in matches)
     except Exception:
         return False
@@ -381,14 +657,39 @@ def _mcp_read_only(tool_name: str) -> bool:
 
 def _mcp_server(tool_name: str) -> str | None:
     try:
-        from tools import mcp_tool as core
+        # Prefer current-scope registry attribution (toolset == "mcp-<server>") so colliding
+        # normalized names across profiles (e.g. read-srv vs read_srv) never misattribute.
+        entry = _registry_entry(tool_name)
+        if entry is not None:
+            toolset = getattr(entry, "toolset", None)
+            if isinstance(toolset, str) and toolset.startswith("mcp-") and len(toolset) > 4:
+                return toolset[4:]
+            return None
+        try:
+            from tools.mcp.models import get_runtime_store
+        except ImportError:
+            from tools import mcp_tool as core
 
-        return core._mcp_tool_server_names.get(tool_name)
+            return core._mcp_tool_server_names.get(tool_name)
+
+        store = get_runtime_store()
+        with store.lock:
+            return store.tool_server_names.get(tool_name)
     except Exception:
         return None
 
 
 # ── one turn's scope ─────────────────────────────────────────────────────────────────────────
+
+
+@dataclass
+class _AsyncHostJob:
+    handle: str
+    tool: str
+    done: Event
+    cancel_event: Event = field(default_factory=Event)
+    thread: Thread | None = None
+    result: dict | None = None
 
 
 class Scope:
@@ -398,7 +699,8 @@ class Scope:
     credential or handle. The MCP caller only ever names an allowlisted tool and its arguments.
     """
 
-    def __init__(self, agent, session_id: str, mode: str, servers=(), *, sessions: bool = False):
+    def __init__(self, agent, session_id: str, mode: str, servers=(), *, sessions: bool = False,
+                 allow=None, deferred: bool | None = None):
         self.agent = agent
         self.session_id = session_id
         self.mode = mode
@@ -406,6 +708,15 @@ class Scope:
         self.grants: dict[str, frozenset[str]] = (
             dict(servers) if isinstance(servers, Mapping) else _parse_grants(list(servers)))
         self.sessions = sessions
+        if allow is None:
+            self.allow: dict[str, str] = {}
+        elif isinstance(allow, Mapping):
+            self.allow = _parse_allow_tools(
+                [f"{k}:{v}" if v in _ALLOW_TIERS else str(k) for k, v in allow.items()]
+            )
+        else:
+            self.allow = _parse_allow_tools(list(allow))
+        self.deferred: bool = (mode in _MODES) if deferred is None else (bool(deferred) and mode in _MODES)
         self.home = get_hermes_home().resolve()
         #: The process-level home too: a turn may bind an override, so only a move of the process
         #: home proves the profile really changed under the worker.
@@ -419,14 +730,26 @@ class Scope:
         self.deadline = monotonic() + _turn_ttl()
         self._state = RLock()
         self._run = RLock()
+        self._async_lock = RLock()
+        self._closed_event = Event()
         self.revoked: str | None = None
         self.closed = False
         self.audit: list[dict] = []
         self._calls = 0
         self._waiting = 0
         self._answered: dict[str, str] = {}
+        self._async_jobs: dict[str, _AsyncHostJob] = {}
+        self._active_deferred_call: tuple[bool, bool] | None = None
         #: One cumulative allowance for human waits on this scope (see :meth:`_extend_for_wait`).
         self.wait_left = _wait_cap()
+
+    @property
+    def _closed(self) -> bool:
+        return self.closed
+
+    @_closed.setter
+    def _closed(self, value: bool) -> None:
+        self.closed = bool(value)
 
     # ── classification ───────────────────────────────────────────────────────────────────────
 
@@ -434,6 +757,10 @@ class Scope:
         """Every class *name* could resolve to on this turn (empty: not carried at all)."""
         if not isinstance(name, str) or not name:
             return frozenset()
+        if name in _NATIVE_OVERLAP_DENY or name in _META_TOOL_NAMES or name in _HERMES_DEFER_DENY:
+            return frozenset()
+        if name.startswith(_MCP_PREFIX):
+            return self._mcp_classes(name)
         if name in READ_TOOLS:
             return frozenset({"read"})
         if name in UPDATE_TOOLS:
@@ -442,23 +769,33 @@ class Scope:
             return frozenset({"read"}) if self.sessions else frozenset()
         if name in WRITE_TOOLS:
             return frozenset({"write"})
-        return self._mcp_classes(name)
+        if name in self.allow:
+            return frozenset({self.allow[name]})
+        return frozenset()
 
-    def _mcp_classes(self, name: str) -> frozenset[str]:
-        """Class from the operator's grant *and* the server's own hint — never from the call."""
+    def _mcp_classes(
+        self,
+        name: str,
+        *,
+        server: str | None = None,
+        read_only: bool | None = None,
+    ) -> frozenset[str]:
+        """Class from the operator's grant, caller trust, *and* connection hints — never from the call."""
         if not name.startswith(_MCP_PREFIX):
             return frozenset()
-        server = _mcp_server(name)
-        if server is None or server not in self.grants:
+        resolved_server = server if server is not None else _mcp_server(name)
+        if not resolved_server or resolved_server not in self.grants:
             return frozenset()
-        tokens = self.grants[server]
-        read_only = _mcp_read_only(name)
+        if _mcp_server_untrusted(resolved_server):
+            return frozenset()
+        tokens = self.grants[resolved_server]
+        ro = _mcp_read_only(name, server=resolved_server) if read_only is None else bool(read_only)
         if not tokens:  # whole server authorized
-            return frozenset({"read"} if read_only else {"write"})
-        bare = name[len(_MCP_PREFIX) + len(server) + 2:]
+            return frozenset({"read"} if ro else {"write"})
+        bare = name[len(_MCP_PREFIX) + len(resolved_server) + 2:]
         if name in tokens or bare in tokens:  # named tool (registry or raw form)
-            return frozenset({"read"} if read_only else {"write"})
-        if _MCP_READ_TOKEN in tokens and read_only:
+            return frozenset({"read"} if ro else {"write"})
+        if _MCP_READ_TOKEN in tokens and ro:
             return frozenset({"read"})
         return frozenset()
 
@@ -497,13 +834,24 @@ class Scope:
         which is what ``tools/list`` publishes — there an update is still listable, it just
         cannot be used in read mode.
         """
-        if getattr(self.agent, "valid_tool_names", None) is not None \
-                and name not in (self.agent.valid_tool_names or ()):
+        if not isinstance(name, str) or not name:
             return None
-        from tools.hosted_tool_policy import hosted_tool_refusal
+        if name in _NATIVE_OVERLAP_DENY or name in _META_TOOL_NAMES or name in _HERMES_DEFER_DENY:
+            return None
+        valid_names = getattr(self.agent, "valid_tool_names", None)
+        entry = _registry_entry(name)
+        if name in self.allow and not name.startswith(_MCP_PREFIX):
+            if valid_names is not None and name not in (valid_names or ()) and entry is None:
+                return None
+            if entry is not None and getattr(entry, "toolset", None) in (getattr(self.agent, "disabled_toolsets", None) or ()):
+                return None
+        else:
+            if valid_names is not None and name not in (valid_names or ()):
+                return None
+            from tools.hosted_tool_policy import hosted_tool_refusal
 
-        if hosted_tool_refusal(name) is not None:
-            return None
+            if hosted_tool_refusal(name) is not None:
+                return None
         if arguments is None:
             tier = self.tier(name)
         else:
@@ -512,15 +860,143 @@ class Scope:
 
     def allowed(self) -> list[tuple[str, str]]:
         """``(name, class)`` for this turn right now, sorted; the list ``tools/list`` serves."""
+        valid_names = getattr(self.agent, "valid_tool_names", None)
+        candidates = set(valid_names or ()) | {n for n in self.allow if not n.startswith(_MCP_PREFIX)}
+        if valid_names is None and not candidates:
+            candidates = {getattr(e, "name", "") for e in _registry_all_entries() if getattr(e, "name", "")}
         out = []
-        for name in sorted(getattr(self.agent, "valid_tool_names", None) or ()):
+        for name in sorted(candidates):
             tier = self._live_tier(name)
             if tier is not None:
                 out.append((name, tier))
         return out
 
+    def _find_parked_mcp(self, name: str) -> dict | None:
+        if not isinstance(name, str) or not name.startswith(_MCP_PREFIX):
+            return None
+        if name in _NATIVE_OVERLAP_DENY or name in _META_TOOL_NAMES or name in _HERMES_DEFER_DENY:
+            return None
+        catalog = _parked_mcp_catalog(self.grants)
+        if name in catalog:
+            return catalog[name] if self._mcp_classes(name, server=catalog[name]["server"]) else None
+        srv_name = _lookup_parked_mcp_tool_name(name)
+        if srv_name is None or srv_name not in self.grants or _mcp_server_untrusted(srv_name):
+            return None
+        if not self._mcp_classes(name, server=srv_name):
+            return None
+        return {
+            "name": name,
+            "server": srv_name,
+            "description": f"Parked MCP tool on {srv_name}",
+            "parameters": {"type": "object", "properties": {}},
+            "read_only": _mcp_read_only(name, server=srv_name),
+            "parked": True,
+        }
+
+    def _deferred_tier(
+        self,
+        name: str,
+        arguments=None,
+        *,
+        include_unadmitted: bool = False,
+        allow_revived: bool = False,
+    ) -> str | None:
+        """Resolve policy tier for deferred search/describe/call without leaking denied tools."""
+        if not isinstance(name, str) or not name:
+            return None
+        if name in _NATIVE_OVERLAP_DENY or name in _META_TOOL_NAMES or name in _HERMES_DEFER_DENY:
+            return None
+        if name in SESSION_TOOLS and not self.sessions and name not in self.allow:
+            return None
+        entry = _registry_entry(name)
+        valid_names = getattr(self.agent, "valid_tool_names", None)
+        in_valid = valid_names is not None and name in (valid_names or ())
+        if name.startswith(_MCP_PREFIX):
+            parked_info = None if (entry is not None or in_valid) else self._find_parked_mcp(name)
+            if entry is None and not in_valid and parked_info is None and not allow_revived:
+                return None
+            if entry is not None and getattr(entry, "toolset", None) in (getattr(self.agent, "disabled_toolsets", None) or ()):
+                return None
+            server = (
+                _mcp_server(name)
+                or (parked_info["server"] if parked_info is not None else None)
+                or _lookup_parked_mcp_tool_name(name)
+            )
+            if not server:
+                return None
+            classes = self._mcp_classes(name, server=server)
+            if len(classes) != 1:
+                return None
+            tier = next(iter(classes))
+        else:
+            if entry is None and not in_valid and not allow_revived:
+                return None
+            if entry is not None and getattr(entry, "toolset", None) in (getattr(self.agent, "disabled_toolsets", None) or ()):
+                return None
+            if name in READ_TOOLS:
+                tier = "read"
+            elif name in UPDATE_TOOLS:
+                if arguments is None:
+                    tier = "update"
+                else:
+                    todos = arguments.get("todos") if isinstance(arguments, Mapping) else None
+                    tier = "update" if todos is not None else "read"
+            elif name in SESSION_TOOLS:
+                tier = "read"
+            elif name in WRITE_TOOLS:
+                tier = "write"
+            elif name in self.allow:
+                tier = self.allow[name]
+            else:
+                tier = "write"
+        if not include_unadmitted and not self.admits(tier):
+            return None
+        return tier
+
+    def _deferred_candidates(self, *, exclude_hot: bool = True) -> list[dict]:
+        """Collect searchable non-denied host & parked MCP tool metadata."""
+        hot_names = {name for name, _ in self.allowed() if _registry_entry(name) is not None and isinstance(getattr(_registry_entry(name), "schema", None), dict)} if exclude_hot else set()
+        seen: set[str] = set()
+        rows: list[dict] = []
+        for entry in _registry_all_entries():
+            name = getattr(entry, "name", None)
+            if not isinstance(name, str) or not name or name in seen or name in hot_names:
+                continue
+            tier = self._deferred_tier(name, include_unadmitted=True)
+            if tier is None:
+                continue
+            schema = getattr(entry, "schema", None)
+            raw_desc = (schema.get("description") if isinstance(schema, dict) else None) or getattr(entry, "description", "") or name
+            seen.add(name)
+            rows.append({
+                "name": name,
+                "description": str(raw_desc),
+                "tier": tier,
+                "parked": False,
+                "toolset": str(getattr(entry, "toolset", "") or ""),
+            })
+        for name, info in sorted(_parked_mcp_catalog(self.grants).items()):
+            if name in seen or name in hot_names:
+                continue
+            tier = self._deferred_tier(name, include_unadmitted=True)
+            if tier is None:
+                continue
+            seen.add(name)
+            rows.append({
+                "name": name,
+                "description": str(info.get("description") or name),
+                "tier": tier,
+                "parked": True,
+                "toolset": str(info.get("server") or ""),
+            })
+        rows.sort(key=lambda r: r["name"])
+        return rows
+
+    def _has_deferred_candidates(self) -> bool:
+        return bool(self._deferred_candidates(exclude_hot=False))
+
     def schemas(self) -> list[dict]:
-        """MCP ``Tool`` bodies for :meth:`allowed`; tools without a registry schema are skipped."""
+        """MCP ``Tool`` bodies for :meth:`allowed` plus deferred/await meta-tools; descriptions capped at 1,350B."""
         from .host_context import sanitize_outbound_text, sanitize_schema
         from tools.registry import registry
 
@@ -550,11 +1026,88 @@ class Scope:
             # A dual tool is not read-only: it can move the list, so it must not wear the hint.
             tools.append({
                 "name": name,
-                "description": description,
+                "description": _cap_description_bytes(description),
                 "inputSchema": parameters,
                 "annotations": {"readOnlyHint": tier == "read", "destructiveHint": tier == "write",
                                 "idempotentHint": tier == "read"},
             })
+
+        if self.deferred:
+            tools.extend([
+                {
+                    "name": "host_tool_search",
+                    "description": _cap_description_bytes(
+                        "[host, read-only] Search additional host tools and parked MCP tools not listed "
+                        "directly here. Returns [{name, description, tier, parked}]."
+                    ),
+                    "inputSchema": {
+                        "type": "object",
+                        "properties": {
+                            "query": {"type": "string", "description": "Keyword or substring to search available host and parked MCP tools."},
+                            "limit": {"type": "integer", "minimum": 1, "maximum": 25, "description": "Max results to return (default 8)."},
+                        },
+                        "required": ["query"],
+                        "additionalProperties": False,
+                    },
+                    "annotations": {"readOnlyHint": True, "destructiveHint": False, "idempotentHint": True},
+                },
+                {
+                    "name": "host_tool_describe",
+                    "description": _cap_description_bytes(
+                        "[host, read-only] Inspect the full JSON parameter schema and description for one "
+                        "discovered host or parked MCP tool."
+                    ),
+                    "inputSchema": {
+                        "type": "object",
+                        "properties": {
+                            "name": {"type": "string", "minLength": 1, "description": "Exact tool name to inspect."},
+                        },
+                        "required": ["name"],
+                        "additionalProperties": False,
+                    },
+                    "annotations": {"readOnlyHint": True, "destructiveHint": False, "idempotentHint": True},
+                },
+                {
+                    "name": "host_tool_call",
+                    "description": _cap_description_bytes(
+                        "[host, calls discovered tool] Invoke one discovered host or parked MCP tool by name "
+                        "with arguments (revives parked MCP tools when needed; write tools enforce approval)."
+                    ),
+                    "inputSchema": {
+                        "type": "object",
+                        "properties": {
+                            "name": {"type": "string", "minLength": 1, "description": "Exact tool name to invoke."},
+                            "arguments": {"type": "object", "description": "JSON object of arguments for the target tool."},
+                        },
+                        "required": ["name"],
+                        "additionalProperties": False,
+                    },
+                    "annotations": {"readOnlyHint": False, "destructiveHint": False, "idempotentHint": False},
+                },
+            ])
+
+        tools.append({
+            "name": "host_await_result",
+            "description": _cap_description_bytes(
+                "[host, read-only] Poll or wait for completion of a host tool call that returned "
+                "status='running' with an opaque handle."
+            ),
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "handle": {"type": "string", "pattern": "^[A-Za-z0-9_-]{43}$", "description": "Opaque handle from a running host tool call."},
+                    "wait_seconds": {
+                        "type": "integer",
+                        "minimum": 0,
+                        "maximum": _HOST_AWAIT_MAX_WAIT,
+                        "description": f"Seconds to wait before returning if still running (default {_HOST_AWAIT_DEFAULT_WAIT}, max {_HOST_AWAIT_MAX_WAIT}).",
+                    },
+                },
+                "required": ["handle"],
+                "additionalProperties": False,
+            },
+            "annotations": {"readOnlyHint": True, "destructiveHint": False, "idempotentHint": True},
+        })
         return tools
 
     # ── liveness ─────────────────────────────────────────────────────────────────────────────
@@ -563,7 +1116,7 @@ class Scope:
         """Codes, checked before and after the run lock: revocation is seen by the next call."""
         if self.revoked:
             return self.revoked
-        if self.closed or monotonic() >= self.deadline:
+        if self.closed or self._closed_event.is_set() or monotonic() >= self.deadline:
             return "SCOPE_CLOSED"
         if getattr(self.agent, "_interrupt_requested", False):
             return "TURN_INTERRUPTED"
@@ -581,19 +1134,38 @@ class Scope:
         self._record(name="-", tier=None, decision="revoked", status="revoked", error_type=reason)
 
     def close(self) -> None:
-        with self._state:
-            self.closed = True
+        with self._async_lock:
+            with self._state:
+                self.closed = True
+            self._closed_event.set()
+            jobs = list(self._async_jobs.values())
+            self._async_jobs.clear()
+            for job in jobs:
+                job.cancel_event.set()
+                job.done.set()
+        join_deadline = monotonic() + 0.5
+        me = current_thread()
+        for job in jobs:
+            thread = job.thread
+            if thread is not None and thread is not me and thread.is_alive():
+                remaining = max(0.0, join_deadline - monotonic())
+                if remaining > 0:
+                    thread.join(timeout=remaining)
 
     # ── audit ────────────────────────────────────────────────────────────────────────────────
 
     def _record(self, *, name, tier, decision, status, error_type="", duration_ms=0) -> None:
         """One structured line per call. Arguments and results never ride the audit."""
+        if self.closed or self._closed_event.is_set():
+            return
         label, verified = _safe_name(name)
         row = {"ts": time(), "name": label, "tier": tier, "decision": decision,
                "status": status, "error_type": error_type, "duration_ms": duration_ms}
         if not verified:
             row["unverified"] = True
         with self._state:
+            if self.closed or self._closed_event.is_set():
+                return
             self.audit.append(row)
             if len(self.audit) > _MAX_AUDIT:
                 del self.audit[0]
@@ -604,15 +1176,340 @@ class Scope:
 
     def call(self, name, arguments) -> dict:
         """Serve one ``tools/call``. Runs in a copy of the turn's context on a worker thread."""
+        return self._call_in_context(self._dispatch_call, name, arguments)
+
+    def _dispatch_call(self, name, arguments) -> dict:
+        if name == "host_await_result":
+            return self._host_await_result(arguments)
+        if name == "host_tool_search":
+            return self._host_tool_search(arguments)
+        if name == "host_tool_describe":
+            return self._host_tool_describe(arguments)
+        if name == "host_tool_call":
+            return self._dispatch_host_tool_call(arguments)
+        return self._dispatch_direct_call(name, arguments)
+
+    def _call_in_context(self, fn, *args) -> dict:
         restored, previous = self._install_approval()
         try:
-            return self.context.copy().run(self._call, name, arguments)
+            return self.context.copy().run(fn, *args)
         finally:
             if restored:
                 with suppress(Exception):
                     from tools.terminal_tool import set_approval_callback
 
                     set_approval_callback(previous)
+
+    def _host_tool_search(self, arguments) -> dict:
+        from .host_context import sanitize_outbound_text
+
+        started = monotonic()
+        dead = self._dead_reason()
+        if dead:
+            payload = _object_error(dead, f"The host tool bridge is closed ({dead}).")
+            self._record(name="host_tool_search", tier="read", decision="refused", status="refused", error_type=dead)
+            return payload
+        if not self.deferred:
+            payload = _object_error("TOOL_NOT_PERMITTED", "Deferred host tool catalog is disabled for this turn.")
+            self._record(name="host_tool_search", tier="read", decision="refused", status="refused", error_type="TOOL_NOT_PERMITTED")
+            return payload
+        if arguments is None:
+            arguments = {}
+        if not isinstance(arguments, dict) or not set(arguments).issubset({"query", "limit"}):
+            payload = _object_error("INVALID_ARGUMENTS", "Expected {query: string, limit?: integer}.")
+            self._record(name="host_tool_search", tier="read", decision="refused", status="error", error_type="INVALID_ARGUMENTS")
+            return payload
+        raw_query = arguments.get("query", "")
+        if not isinstance(raw_query, str):
+            payload = _object_error("INVALID_ARGUMENTS", "query must be a string.")
+            self._record(name="host_tool_search", tier="read", decision="refused", status="error", error_type="INVALID_ARGUMENTS")
+            return payload
+        raw_limit = arguments.get("limit", 8)
+        if isinstance(raw_limit, bool) or not isinstance(raw_limit, int):
+            payload = _object_error("INVALID_ARGUMENTS", "limit must be an integer.")
+            self._record(name="host_tool_search", tier="read", decision="refused", status="error", error_type="INVALID_ARGUMENTS")
+            return payload
+        limit = max(1, min(raw_limit, 25))
+        tokens = [tok for tok in raw_query.strip().lower().split() if tok]
+        candidates = self._deferred_candidates(exclude_hot=True)
+        scored: list[tuple[int, str, dict]] = []
+        for row in candidates:
+            name_l = row["name"].lower()
+            desc_l = row["description"].lower()
+            ts_l = row["toolset"].lower()
+            haystack = f"{name_l} {ts_l} {desc_l}"
+            if not tokens:
+                score = 0
+            else:
+                if not all(tok in haystack for tok in tokens):
+                    continue
+                q_l = raw_query.strip().lower()
+                if name_l == q_l:
+                    score = 100
+                elif q_l in name_l:
+                    score = 60
+                else:
+                    score = sum(10 if tok in name_l else (4 if tok in ts_l else 1) for tok in tokens)
+            scored.append((-score, row["name"], row))
+        scored.sort(key=lambda item: (item[0], item[1]))
+        total_matches = len(scored)
+        packed: list[dict] = []
+        for _, _, row in scored[:limit]:
+            clean_desc = sanitize_outbound_text(" ".join(row["description"].split()))
+            item = {
+                "name": row["name"],
+                "description": _cap_description_bytes(clean_desc, 320),
+                "tier": row["tier"],
+                "parked": bool(row["parked"]),
+            }
+            candidate_json = result_json({"tools": packed + [item], "total": total_matches})
+            if utf8_size(candidate_json) > MAX_RESULT_BYTES:
+                break
+            packed.append(item)
+        self._record(
+            name="host_tool_search", tier="read", decision="allow", status="ok",
+            duration_ms=int((monotonic() - started) * 1000),
+        )
+        return {"content": result_json({"tools": packed, "total": total_matches})}
+
+    def _host_tool_describe(self, arguments) -> dict:
+        from .host_context import sanitize_outbound_text, sanitize_schema
+
+        started = monotonic()
+        dead = self._dead_reason()
+        if dead:
+            self._record(name="host_tool_describe", tier="read", decision="refused", status="refused", error_type=dead)
+            return _object_error(dead, f"The host tool bridge is closed ({dead}).")
+        if not self.deferred:
+            self._record(name="host_tool_describe", tier="read", decision="refused", status="refused", error_type="TOOL_NOT_PERMITTED")
+            return _object_error("TOOL_NOT_PERMITTED", "Deferred host tool catalog is disabled for this turn.")
+        if not isinstance(arguments, dict) or not set(arguments).issubset({"name"}):
+            self._record(name="host_tool_describe", tier="read", decision="refused", status="error", error_type="INVALID_ARGUMENTS")
+            return _object_error("INVALID_ARGUMENTS", "Expected {name: string}.")
+        target_name = arguments.get("name")
+        if not isinstance(target_name, str) or not target_name.strip():
+            self._record(name="host_tool_describe", tier="read", decision="refused", status="error", error_type="INVALID_ARGUMENTS")
+            return _object_error("INVALID_ARGUMENTS", "name must be a non-empty string.")
+        target_name = target_name.strip()
+        tier = self._deferred_tier(target_name, None, include_unadmitted=True)
+        if tier is None:
+            self._record(name="host_tool_describe", tier="read", decision="refused", status="refused", error_type="TOOL_NOT_PERMITTED")
+            return _object_error("TOOL_NOT_PERMITTED", f"'{_shown(*_safe_name(target_name))}' is not available on this turn.")
+        entry = _registry_entry(target_name)
+        parked = False
+        if entry is not None:
+            schema = getattr(entry, "schema", None)
+            raw_desc = (schema.get("description") if isinstance(schema, dict) else None) or getattr(entry, "description", "") or target_name
+            raw_params = (schema.get("parameters") if isinstance(schema, dict) else None) or {"type": "object", "properties": {}}
+        else:
+            parked_info = self._find_parked_mcp(target_name)
+            if parked_info is not None:
+                parked = True
+                raw_desc = parked_info.get("description") or target_name
+                raw_params = parked_info.get("parameters") or {"type": "object", "properties": {}}
+            else:
+                raw_desc = target_name
+                raw_params = {"type": "object", "properties": {}}
+        payload = {
+            "name": target_name,
+            "description": sanitize_outbound_text(str(raw_desc)),
+            "parameters": sanitize_schema(raw_params if isinstance(raw_params, dict) else {"type": "object", "properties": {}}),
+            "tier": tier,
+            "parked": parked,
+            "admitted": self.admits(tier),
+        }
+        if utf8_size(result_json(payload)) > MAX_RESULT_BYTES:
+            payload["description"] = bound_json_field(payload, "description")
+        self._record(
+            name="host_tool_describe", tier="read", decision="allow", status="ok",
+            duration_ms=int((monotonic() - started) * 1000),
+        )
+        return {"content": result_json(payload)}
+
+    def _dispatch_host_tool_call(self, arguments) -> dict:
+        dead = self._dead_reason()
+        if dead:
+            self._record(name="host_tool_call", tier=None, decision="refused", status="refused", error_type=dead)
+            return _object_error(dead, f"The host tool bridge is closed ({dead}).")
+        if not self.deferred:
+            self._record(name="host_tool_call", tier=None, decision="refused", status="refused", error_type="TOOL_NOT_PERMITTED")
+            return _object_error("TOOL_NOT_PERMITTED", "Deferred host tool catalog is disabled for this turn.")
+        if not isinstance(arguments, dict) or not set(arguments).issubset({"name", "arguments"}):
+            self._record(name="host_tool_call", tier=None, decision="refused", status="error", error_type="INVALID_ARGUMENTS")
+            return _object_error("INVALID_ARGUMENTS", "Expected {name: string, arguments?: object}.")
+        target_name = arguments.get("name")
+        if not isinstance(target_name, str) or not target_name.strip():
+            self._record(name="host_tool_call", tier=None, decision="refused", status="error", error_type="INVALID_ARGUMENTS")
+            return _object_error("INVALID_ARGUMENTS", "name must be a non-empty string.")
+        target_name = target_name.strip()
+        target_args = arguments.get("arguments")
+        if target_args is None:
+            target_args = {}
+        if not isinstance(target_args, dict):
+            self._record(name=target_name, tier=None, decision="refused", status="error", error_type="INVALID_ARGUMENTS")
+            return _object_error("INVALID_ARGUMENTS", "Tool arguments must be a JSON object.")
+
+        raw_tier = self._deferred_tier(target_name, target_args, include_unadmitted=True)
+        if raw_tier is None:
+            payload = self._refusal(target_name, target_args, None)
+            self._record(name=target_name, tier=None, decision="refused", status="refused", error_type=payload["error"])
+            return payload
+        if not self.admits(raw_tier):
+            payload = self._refusal(target_name, target_args, raw_tier)
+            self._record(name=target_name, tier=raw_tier, decision="refused", status="refused", error_type=payload["error"])
+            return payload
+
+        is_parked = _registry_entry(target_name) is None and self._find_parked_mcp(target_name) is not None
+        return self._run_with_sync_wait(target_name, target_args, allow_deferred=True, revive_parked=is_parked)
+
+    def _dispatch_direct_call(self, name, arguments) -> dict:
+        dead = self._dead_reason()
+        if dead:
+            self._record(name=str(name), tier=None, decision="refused", status="refused", error_type=dead)
+            return _object_error(dead, f"The host tool bridge is closed ({dead}).")
+        if arguments is None:
+            arguments = {}
+        if not isinstance(arguments, dict):
+            self._record(name=str(name), tier=None, decision="refused", status="error", error_type="INVALID_ARGUMENTS")
+            return _object_error("INVALID_ARGUMENTS", "Tool arguments must be a JSON object.")
+
+        tier = self._live_tier(name, arguments)
+        if tier is None:
+            payload = self._refusal(str(name), arguments, self.resolve(str(name), arguments))
+            self._record(name=str(name), tier=None, decision="refused", status="refused", error_type=payload["error"])
+            return payload
+
+        key = _dedup_key(name, arguments)
+        if tier == "read" and key is not None:
+            with self._state:
+                cached = self._answered.get(key)
+            if cached is not None:
+                self._record(name=str(name), tier=tier, decision="allow", status="deduplicated")
+                return {"content": f"{_DEDUPED}\n{cached}"}
+
+        return self._run_with_sync_wait(str(name), arguments, allow_deferred=False, revive_parked=False)
+
+    def _run_with_sync_wait(self, name: str, arguments: dict, *, allow_deferred: bool, revive_parked: bool) -> dict:
+        job = _AsyncHostJob(handle=secrets.token_urlsafe(32), tool=name, done=Event(), cancel_event=Event())
+        copied_ctx = self.context.copy()
+
+        def _worker():
+            restored, previous = self._install_approval()
+            try:
+                if self._closed_event.is_set() or job.cancel_event.is_set():
+                    dead = self._dead_reason() or "SCOPE_CLOSED"
+                    job.result = _object_error(dead, f"The host tool bridge is closed ({dead}).")
+                    return
+                job.result = copied_ctx.run(
+                    self._call,
+                    name,
+                    arguments,
+                    allow_deferred=allow_deferred,
+                    revive_parked=revive_parked,
+                    cancel_event=job.cancel_event,
+                )
+            except BaseException as exc:
+                if not (self._closed_event.is_set() or job.cancel_event.is_set()):
+                    logger.warning("%s %s async worker failed", _LOG, _safe_name(name)[0], exc_info=True)
+                job.result = _object_error("HOST_TOOL_FAILED", f"The host tool failed: {type(exc).__name__}.")
+            finally:
+                if restored:
+                    with suppress(Exception):
+                        from tools.terminal_tool import set_approval_callback
+
+                        set_approval_callback(previous)
+                job.done.set()
+
+        with self._async_lock:
+            if self._closed or self._closed_event.is_set():
+                dead = self._dead_reason() or "SCOPE_CLOSED"
+                return _object_error(dead, f"The host tool bridge is closed ({dead}).")
+            if len(self._async_jobs) >= _MAX_ASYNC_HOST_JOBS:
+                self._record(name=name, tier=None, decision="refused", status="refused", error_type="TOOL_BUSY")
+                return _object_error("TOOL_BUSY", "Too many async host tool calls are currently running; await existing handles first.")
+            thread = Thread(target=_worker, name=f"hermes-agy-host-{name[:20]}", daemon=True)
+            job.thread = thread
+            self._async_jobs[job.handle] = job
+
+        try:
+            thread.start()
+        except BaseException:
+            with self._async_lock:
+                self._async_jobs.pop(job.handle, None)
+            raise
+
+        returned_running = False
+        try:
+            sync_wait = max(0.0, float(_HOST_CALL_SYNC_WAIT))
+            with _host_wait_ctx(self.session_id):
+                finished = job.done.wait(timeout=sync_wait)
+            if self._closed or self._closed_event.is_set():
+                dead = self._dead_reason() or "SCOPE_CLOSED"
+                return _object_error(dead, f"The host tool bridge is closed ({dead}).")
+            if finished:
+                return dict(job.result) if isinstance(job.result, dict) else _object_error("EMPTY_RESULT", "The host tool returned nothing.")
+
+            with self._async_lock:
+                if self._closed or self._closed_event.is_set():
+                    dead = self._dead_reason() or "SCOPE_CLOSED"
+                    return _object_error(dead, f"The host tool bridge is closed ({dead}).")
+                returned_running = True
+                return {
+                    "status": "running",
+                    "handle": job.handle,
+                    "tool": name,
+                    "message": f"Still running; call host_await_result(handle={job.handle!r}) to wait for completion",
+                }
+        finally:
+            if not returned_running:
+                with self._async_lock:
+                    self._async_jobs.pop(job.handle, None)
+
+    def _host_await_result(self, arguments) -> dict:
+        dead = self._dead_reason()
+        if dead:
+            return _object_error(dead, f"The host tool bridge is closed ({dead}).")
+        if not isinstance(arguments, dict) or not set(arguments).issubset({"handle", "wait_seconds"}):
+            return _object_error("INVALID_ARGUMENTS", "Expected {handle: string, wait_seconds?: integer}.")
+        handle = arguments.get("handle")
+        if not isinstance(handle, str):
+            return _object_error("INVALID_ARGUMENTS", "handle must be a string.")
+        if not _HANDLE_RE.fullmatch(handle):
+            return _object_error("UNKNOWN_HANDLE", "Unknown host tool handle.")
+        wait_raw = arguments.get("wait_seconds", _HOST_AWAIT_DEFAULT_WAIT)
+        if isinstance(wait_raw, bool) or not isinstance(wait_raw, (int, float)):
+            return _object_error("INVALID_ARGUMENTS", "wait_seconds must be a number.")
+        wait_secs = max(0.0, min(float(wait_raw), float(_HOST_AWAIT_MAX_WAIT)))
+        with self._async_lock:
+            if self._closed or self._closed_event.is_set():
+                dead = self._dead_reason() or "SCOPE_CLOSED"
+                return _object_error(dead, f"The host tool bridge is closed ({dead}).")
+            job = self._async_jobs.get(handle)
+        if job is None:
+            return _object_error("UNKNOWN_HANDLE", "Unknown or expired host tool handle.")
+
+        remaining = max(0.0, self.deadline - monotonic())
+        effective_wait = min(wait_secs, remaining)
+        if not job.done.is_set() and effective_wait > 0:
+            with _host_wait_ctx(self.session_id):
+                job.done.wait(timeout=effective_wait)
+
+        with self._async_lock:
+            if self._closed or self._closed_event.is_set():
+                dead = self._dead_reason() or "SCOPE_CLOSED"
+                return _object_error(dead, f"The host tool bridge is closed ({dead}).")
+            dead = self._dead_reason()
+            if dead:
+                return _object_error(dead, f"The host tool bridge is closed ({dead}).")
+            if not job.done.is_set():
+                return {
+                    "status": "running",
+                    "handle": job.handle,
+                    "tool": job.tool,
+                    "message": f"Still running; call host_await_result(handle={job.handle!r}) to wait for completion",
+                }
+            self._async_jobs.pop(handle, None)
+        return dict(job.result) if isinstance(job.result, dict) else _object_error("EMPTY_RESULT", "The host tool returned nothing.")
 
     def _install_approval(self) -> tuple[bool, object]:
         """Bind the turn's approval callback on THIS thread: ``(installed, value to restore)``.
@@ -636,6 +1533,8 @@ class Scope:
         with self._state:
             if self.revoked:
                 return self.revoked
+            if self.closed or self._closed_event.is_set():
+                return "SCOPE_CLOSED"
             if self._calls >= _MAX_CALLS:
                 return "TURN_BUDGET_EXHAUSTED"
             if self._waiting >= _MAX_WAITING:
@@ -667,15 +1566,28 @@ class Scope:
             f"'{_shown(label, verified)}' is not on this turn's host tool allowlist.",
         )
 
-    def _call(self, name, arguments) -> dict:
+    def _call(
+        self,
+        name,
+        arguments,
+        *,
+        allow_deferred: bool = False,
+        revive_parked: bool = False,
+        cancel_event: Event | None = None,
+    ) -> dict:
         started = monotonic()
         ctx: dict[str, str | None] = {"tier": None}
 
         def done(payload: dict, *, decision="allow", status="ok", error_type="") -> dict:
-            self._record(name=str(name), tier=ctx["tier"], decision=decision, status=status,
-                         error_type=error_type, duration_ms=int((monotonic() - started) * 1000))
+            if not (self._closed_event.is_set() or (cancel_event is not None and cancel_event.is_set())):
+                self._record(name=str(name), tier=ctx["tier"], decision=decision, status=status,
+                             error_type=error_type, duration_ms=int((monotonic() - started) * 1000))
             return payload
 
+        if self._closed_event.is_set() or (cancel_event is not None and cancel_event.is_set()):
+            dead = self._dead_reason() or "SCOPE_CLOSED"
+            return done(_object_error(dead, f"The host tool bridge is closed ({dead})."),
+                        decision="refused", status="refused", error_type=dead)
         dead = self._dead_reason()
         if dead:
             return done(_object_error(dead, f"The host tool bridge is closed ({dead})."),
@@ -686,9 +1598,14 @@ class Scope:
             return done(_object_error("INVALID_ARGUMENTS", "Tool arguments must be a JSON object."),
                         decision="refused", status="error", error_type="INVALID_ARGUMENTS")
 
-        ctx["tier"] = self._live_tier(name, arguments)
+        if allow_deferred:
+            ctx["tier"] = self._deferred_tier(name, arguments, allow_revived=False)
+            raw_tier = self._deferred_tier(name, arguments, include_unadmitted=True, allow_revived=False)
+        else:
+            ctx["tier"] = self._live_tier(name, arguments)
+            raw_tier = self.resolve(name, arguments)
         if ctx["tier"] is None:
-            payload = self._refusal(name, arguments, self.resolve(name, arguments))
+            payload = self._refusal(name, arguments, raw_tier)
             return done(payload, decision="refused", status="refused", error_type=payload["error"])
 
         key = _dedup_key(name, arguments)
@@ -710,39 +1627,99 @@ class Scope:
                         error_type=busy)
         try:
             with _host_wait_ctx(self.session_id):
-                return self._serve(name, arguments, ctx, key, done)
+                return self._serve(
+                    name,
+                    arguments,
+                    ctx,
+                    key,
+                    done,
+                    allow_deferred=allow_deferred,
+                    revive_parked=revive_parked,
+                    cancel_event=cancel_event,
+                )
         finally:
             self._release()
 
-    def _serve(self, name, arguments, ctx, key, done) -> dict:
+    def _serve(
+        self,
+        name,
+        arguments,
+        ctx,
+        key,
+        done,
+        *,
+        allow_deferred: bool = False,
+        revive_parked: bool = False,
+        cancel_event: Event | None = None,
+    ) -> dict:
         """Dispatch one admitted call under the run lock and classify what came back."""
         try:
             with self._run:  # one host call at a time: shared transcript rows, mutating tools
+                if self._closed_event.is_set() or (cancel_event is not None and cancel_event.is_set()):
+                    dead = self._dead_reason() or "SCOPE_CLOSED"
+                    return done(_object_error(dead, f"The host tool bridge is closed ({dead})."),
+                                decision="refused", status="refused", error_type=dead)
                 dead = self._dead_reason()
                 if dead:  # a call queued behind another must not start on a fenced scope
                     return done(_object_error(dead, f"The host tool bridge is closed ({dead})."),
                                 decision="refused", status="refused", error_type=dead)
-                live = self._live_tier(name, arguments)  # the toolset may have shrunk meanwhile
+                if allow_deferred:
+                    live = self._deferred_tier(name, arguments, allow_revived=False)
+                    raw_tier = self._deferred_tier(name, arguments, include_unadmitted=True, allow_revived=False)
+                else:
+                    live = self._live_tier(name, arguments)  # the toolset may have shrunk meanwhile
+                    raw_tier = self.resolve(name, arguments)
                 if live is None:
-                    payload = self._refusal(name, arguments, self.resolve(name, arguments))
+                    payload = self._refusal(name, arguments, raw_tier)
                     return done(payload, decision="refused", status="refused", error_type=payload["error"])
+                if revive_parked and _registry_entry(name) is None:
+                    if self._closed_event.is_set() or (cancel_event is not None and cancel_event.is_set()):
+                        dead = self._dead_reason() or "SCOPE_CLOSED"
+                        return done(_object_error(dead, f"The host tool bridge is closed ({dead})."),
+                                    decision="refused", status="refused", error_type=dead)
+                    revive_err = _try_revive_parked_mcp_tool(name)
+                    if isinstance(revive_err, str) and revive_err:
+                        return done(_object_error("TOOL_UNAVAILABLE", revive_err),
+                                    decision="refused", status="error", error_type="TOOL_UNAVAILABLE")
+                    if allow_deferred:
+                        live = self._deferred_tier(name, arguments, allow_revived=True)
+                        raw_tier = self._deferred_tier(name, arguments, include_unadmitted=True, allow_revived=True)
+                        if live is None:
+                            payload = self._refusal(name, arguments, raw_tier)
+                            return done(payload, decision="refused", status="refused", error_type=payload["error"])
                 ctx["tier"] = live
-                managed, denied, aborted, effective = self._run_through_executor(name, arguments, live)
+                self._active_deferred_call = (allow_deferred, revive_parked)
+                try:
+                    managed, denied, aborted, effective = self._run_through_executor(name, arguments, live)
+                finally:
+                    self._active_deferred_call = None
                 ctx["tier"] = effective
+                if self._closed_event.is_set() or (cancel_event is not None and cancel_event.is_set()):
+                    dead = self._dead_reason() or "SCOPE_CLOSED"
+                    return done(_object_error(dead, f"The host tool bridge is closed ({dead})."),
+                                decision="refused", status="refused", error_type=dead)
         except InterruptedError:
             return done(_object_error("TURN_INTERRUPTED", "The turn was stopped while the tool ran."),
                         decision="allow", status="cancelled", error_type="TURN_INTERRUPTED")
         except BaseException as exc:  # a host tool must never take the ACP bridge down
+            if self._closed_event.is_set() or (cancel_event is not None and cancel_event.is_set()):
+                dead = self._dead_reason() or "SCOPE_CLOSED"
+                return done(_object_error(dead, f"The host tool bridge is closed ({dead})."),
+                            decision="refused", status="refused", error_type=dead)
             logger.warning("%s %s raised", _LOG, _safe_name(name)[0], exc_info=True)
             return done(_object_error("HOST_TOOL_FAILED", f"The host tool failed: {type(exc).__name__}."),
                         decision="allow", status="error", error_type="HOST_TOOL_FAILED")
 
-        text = _as_text_for_tool(name, getattr(managed, "result", ""))
+        if self._closed_event.is_set() or (cancel_event is not None and cancel_event.is_set()):
+            dead = self._dead_reason() or "SCOPE_CLOSED"
+            return done(_object_error(dead, f"The host tool bridge is closed ({dead})."),
+                        decision="refused", status="refused", error_type=dead)
         if aborted:
             # Stopped between admission and the dispatcher: nothing ran, and the answer says
             # whether asking again can help — never a result the tool never produced.
             payload = aborted[0]
             return done(payload, decision="refused", status="refused", error_type=payload["error"])
+        text = _raw_result_text(getattr(managed, "result", ""))
         if _is_marker(managed.result, "_ToolTimeoutResult"):
             return done(_object_error("TOOL_TIMEOUT", text or "The host call timed out."),
                         decision="allow", status="timeout", error_type="TOOL_TIMEOUT")
@@ -760,6 +1737,7 @@ class Scope:
                         decision="blocked", status="blocked", error_type="BLOCKED")
         if not text.strip():
             return done(_object_error("EMPTY_RESULT", "The host tool returned nothing."))
+        text = _as_text_for_tool(name, text)
         if ctx["tier"] == "read" and name in READ_TOOLS and monotonic() < self.deadline:
             # Keyed on the arguments that actually ran (the pipeline may have rewritten them), and
             # only while the turn can still serve a hit: a cached row outliving the turn is dead
@@ -768,7 +1746,7 @@ class Scope:
             final_key = _dedup_key(name, ran if isinstance(ran, dict) else arguments)
             if final_key is not None:
                 with self._state:
-                    if len(self._answered) < _MAX_DEDUP:
+                    if not (self.closed or self._closed_event.is_set()) and len(self._answered) < _MAX_DEDUP:
                         self._answered[final_key] = text
         return done({"content": text})
 
@@ -812,10 +1790,16 @@ class Scope:
             if dead:
                 aborted.append(_object_error(dead, f"The host tool bridge is closed ({dead})."))
                 return json.dumps(aborted[-1])
-            live = self._live_tier(name, next_args)
+            allow_deferred, allow_revived = self._active_deferred_call or (False, False)
+            if allow_deferred:
+                live = self._deferred_tier(name, next_args, allow_revived=allow_revived)
+                raw_tier = self._deferred_tier(name, next_args, include_unadmitted=True, allow_revived=allow_revived)
+            else:
+                live = self._live_tier(name, next_args)
+                raw_tier = self.resolve(name, next_args)
             if live is None:
                 aborted.append(_retryable(
-                    self._refusal(name, next_args, self.resolve(name, next_args))))
+                    self._refusal(name, next_args, raw_tier)))
                 return json.dumps(aborted[-1])
             effective[0] = live
             if live in ("update", "write"):
@@ -829,10 +1813,15 @@ class Scope:
                     return json.dumps(aborted[-1])
                 # ...and the approval itself may have taken long enough for the toolset or the
                 # class to change, so liveness is asked once more before the dispatcher.
-                live = self._live_tier(name, next_args)
+                if allow_deferred:
+                    live = self._deferred_tier(name, next_args, allow_revived=allow_revived)
+                    raw_tier = self._deferred_tier(name, next_args, include_unadmitted=True, allow_revived=allow_revived)
+                else:
+                    live = self._live_tier(name, next_args)
+                    raw_tier = self.resolve(name, next_args)
                 if live is None:
                     aborted.append(_retryable(
-                        self._refusal(name, next_args, self.resolve(name, next_args))))
+                        self._refusal(name, next_args, raw_tier)))
                     return json.dumps(aborted[-1])
                 effective[0] = live
             if name == "vision_analyze":
@@ -937,7 +1926,7 @@ class Scope:
         if elapsed <= 0:
             return
         with self._state:
-            if self.revoked or self.closed:
+            if self.revoked or self.closed or self._closed_event.is_set():
                 return
             credit = min(elapsed, self.wait_left)
             if credit <= 0:
@@ -1175,48 +2164,45 @@ def _raw_result_text(result) -> str:
     return str(result)
 
 
-def _as_text(result) -> str:
-    """ACP text for one host result: content is already the dispatcher's model-facing string."""
-    text = _raw_result_text(result)
-    if len(text) > _MAX_RESULT_CHARS:
-        text = text[:_MAX_RESULT_CHARS] + _TRUNCATED
-    return text
-
-
-def _as_text_for_tool(name: str, result) -> str:
-    """Bound *result* for ACP, keeping paginated ``session_digest`` JSON cursors exact."""
-    text = _raw_result_text(result)
-    if len(text) <= _MAX_RESULT_CHARS:
+def _as_text_for_tool(name: str, text: str) -> str:
+    """Keep paginated digest JSON intact; only its digest can be shortened."""
+    if name != "session_digest":
+        return bound_result_text(text)
+    if utf8_size(text) <= MAX_RESULT_BYTES:
         return text
-    if name == "session_digest":
-        try:
-            data = json.loads(text)
-        except (TypeError, ValueError):
-            data = None
-        if isinstance(data, dict) and data.get("action") == "digest" and isinstance(data.get("digest"), str):
-            full_digest = data["digest"]
-            offset = max(0, int(data.get("offset") or 0))
-            total_chars = max(offset + len(full_digest), int(data.get("total_chars") or 0))
-            lo, hi = 0, len(full_digest)
-            best_json: str | None = None
-            while lo <= hi:
-                mid = (lo + hi) // 2
-                cand = dict(data)
-                cand["digest"] = full_digest[:mid]
-                cand["returned_chars"] = mid
-                new_next = offset + mid
-                has_more = new_next < total_chars
-                cand["has_more"] = has_more
-                cand["next_offset"] = new_next if has_more else None
-                encoded = json.dumps(cand, ensure_ascii=False)
-                if len(encoded) <= _MAX_RESULT_CHARS:
-                    best_json = encoded
-                    lo = mid + 1
-                else:
-                    hi = mid - 1
-            if best_json is not None and hi >= 0:
-                return best_json
-    return text[:_MAX_RESULT_CHARS] + _TRUNCATED
+    try:
+        data = json.loads(text)
+    except ValueError:
+        return bound_result_text(text)
+    if not (isinstance(data, dict) and data.get("action") == "digest" and isinstance(data.get("digest"), str)):
+        return bound_result_text(text)
+
+    digest = data["digest"]
+    offset = max(0, int(data.get("offset") or 0))
+    total_chars = max(offset + len(digest), int(data.get("total_chars") or 0))
+
+    def page(count: int) -> str:
+        end = offset + count
+        has_more = end < total_chars
+        return result_json({**data, "digest": digest[:count], "returned_chars": count,
+                            "has_more": has_more, "next_offset": end if has_more else None})
+
+    # Try the full page before bisecting: on the last page `null` may be shorter than an offset.
+    full_page = page(len(digest))
+    if utf8_size(full_page) <= MAX_RESULT_BYTES:
+        return full_page
+    lo, hi = 1, len(digest) - 1
+    best = None
+    while lo <= hi:
+        mid = (lo + hi) // 2
+        candidate = page(mid)
+        if utf8_size(candidate) <= MAX_RESULT_BYTES:
+            best = candidate
+            lo = mid + 1
+        else:
+            hi = mid - 1
+    # Never send broken JSON or a cursor that points back at this same page.
+    return best if best is not None else result_json({"error": "Session digest metadata exceeds the bridge result budget."})
 
 
 # ── live scopes (revocation and audit without handing the object around) ─────────────────────
@@ -1288,7 +2274,9 @@ class _SessionRelay:
     def _schemas(self) -> list[dict]:
         with self._lock:
             scope = self._scope
-        return scope.schemas() if scope is not None else []
+        if scope is None:
+            return []
+        return scope.context.copy().run(scope.schemas)
 
     def _call(self, name: str, arguments: dict) -> dict:
         with self._lock:
@@ -1382,6 +2370,7 @@ def host_tools_mcp(agent, request, *, preserve_bearer: bool = False):
     turn. The parent appends these to the same ``mcp_servers`` list it already passes.
     """
     mode, grants, sessions = _settings()
+    allow, deferred = _allow_settings()
     req_sid = str(getattr(request, "session_id", "") or "")
     refusal = session_refusal(agent, req_sid)
     if mode is None or refusal is not None:
@@ -1392,8 +2381,8 @@ def host_tools_mcp(agent, request, *, preserve_bearer: bool = False):
         yield []
         return
 
-    scope = Scope(agent, request.session_id, mode, grants, sessions=sessions)
-    if not scope.allowed():
+    scope = Scope(agent, request.session_id, mode, grants, sessions=sessions, allow=allow, deferred=deferred)
+    if not scope.allowed() and not (scope.deferred and scope._has_deferred_candidates()):
         logger.info("%s bridge not opened: no allowlisted host tool on this turn", _LOG)
         scope.close()
         if req_sid:
@@ -1441,8 +2430,8 @@ def host_tools_mcp(agent, request, *, preserve_bearer: bool = False):
         try:
             yield [descriptor]
         finally:
-            relay.unbind(scope)
             scope.close()
+            relay.unbind(scope)
     finally:
         # An overlapping turn may already have replaced the entry: only drop our own.
         if _LIVE.get(key) is scope:

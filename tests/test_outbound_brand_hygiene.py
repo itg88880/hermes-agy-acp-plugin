@@ -254,6 +254,49 @@ class TestOutboundBrandHygiene(unittest.TestCase):
         self.assertIsNotNone(m, "turn_routing_notes block missing from adapter.py")
         self.assertNotIn("hermes", m.group(1).lower(), "adapter.py turn_routing_notes mentions Hermes")
 
+    def test_escape_bare_slash_commands_in_memory_replay_and_fallback_append(self) -> None:
+        raw_mem = (
+            "- 上下文接近 150k 时提示 /compact 或开新会话。\n"
+            "- 推荐 /grill-me 与 /swarm 协作；已转义的 `/compact` 不应重复包裹。\n"
+            "- 保留路径 /Users/xuejian/a.py、/etc/sysctl.conf、https://example.com/compact、40/80/160。\n"
+            "```\n/compact\n```\n"
+            "/plan 位于行首也应转义\n"
+        )
+        cleaned = self.hc._clean_memory_text(raw_mem)
+        self.assertIn("提示 `/compact` 或开新会话", cleaned)
+        self.assertIn("推荐 `/grill-me` 与 `/swarm` 协作", cleaned)
+        self.assertIn("已转义的 `/compact` 不应重复包裹", cleaned)
+        self.assertNotIn("``/compact``", cleaned)
+        self.assertIn("`/plan` 位于行首也应转义", cleaned)
+        # Paths, URLs, ratios, and fenced code blocks must stay untouched.
+        self.assertIn("/Users/xuejian/a.py", cleaned)
+        self.assertIn("/etc/sysctl.conf", cleaned)
+        self.assertIn("https://example.com/compact", cleaned)
+        self.assertIn("40/80/160", cleaned)
+        self.assertIn("```\n/compact\n```", cleaned)
+
+        # Replayed history rows must also escape bare slash commands.
+        rendered = self.hc._render_rows(
+            [
+                {"role": "user", "content": "帮我看看 /compact 为什么触发"},
+                {"role": "assistant", "content": "可以单独发 /compact 触发压缩，日志在 /var/log/a.log"},
+            ],
+            truncated=False,
+        )
+        self.assertIn("帮我看看 `/compact` 为什么触发", rendered)
+        self.assertIn("可以单独发 `/compact` 触发压缩", rendered)
+        self.assertIn("/var/log/a.log", rendered)
+
+        # turn_text must escape fallback plan.append when append_ok=False while leaving real user text raw.
+        plan = self.hc.Plan(
+            append="Use /goal for overnight tasks.",
+            preamble="<context-reference kind=\"turn\">\n先 `/compact` 再继续\n</context-reference>",
+            stable_delivered_before=False,
+        )
+        prompt_fallback = self.hc.turn_text(plan, "/compact", append_ok=False)
+        self.assertIn("Use `/goal` for overnight tasks.", prompt_fallback)
+        self.assertTrue(prompt_fallback.endswith("\n\n/compact"))
+
 
 if __name__ == "__main__":
     unittest.main()

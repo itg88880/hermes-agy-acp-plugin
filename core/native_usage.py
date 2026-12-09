@@ -316,13 +316,25 @@ def _compact_planner_row(obj: dict[str, Any]) -> dict[str, Any]:
     """Keep only the minimal numeric/settlement fields needed for turn usage accounting."""
     tool_calls = obj.get("tool_calls")
     content = obj.get("content")
+    output_tokens = _coerce(obj.get("output_tokens"))
+    reasoning_tokens = _coerce(obj.get("reasoning_tokens"))
+    reasoning_source = "transcript" if reasoning_tokens is not None else "unknown"
+    if reasoning_tokens is None:
+        thinking = obj.get("thinking")
+        if isinstance(thinking, str) and thinking.strip():
+            reasoning_tokens = estimate_text_tokens(thinking)
+            if output_tokens is not None:
+                reasoning_tokens = min(reasoning_tokens, max(0, output_tokens - estimate_text_tokens(content)))
+            reasoning_source = "transcript_estimate"
     return {
         "type": "PLANNER_RESPONSE",
         "step_index": obj.get("step_index"),
-        "input_tokens": obj.get("input_tokens"),
-        "cache_read_tokens": obj.get("cache_read_tokens"),
-        "output_tokens": obj.get("output_tokens"),
-        "reasoning_tokens": obj.get("reasoning_tokens"),
+        "input_tokens": _coerce(obj.get("input_tokens")),
+        "cache_read_tokens": _coerce(obj.get("cache_read_tokens")),
+        "cache_write_tokens": _coerce(obj.get("cache_write_tokens")),
+        "output_tokens": output_tokens,
+        "reasoning_tokens": reasoning_tokens,
+        "reasoning_tokens_source": reasoning_source,
         "tool_calls": [None] * len(tool_calls) if isinstance(tool_calls, list) else None,
         "content": "1" if isinstance(content, str) and bool(content.strip()) else "",
     }
@@ -477,6 +489,15 @@ def _transcript_turn_settled(
     return True
 
 
+def _turn_token_source(step_sources: set[str]) -> str:
+    """Summarize provenance without implying that a known subtotal covers missing steps."""
+    known = step_sources - {"unknown"}
+    if not known:
+        return "unknown"
+    source = next(iter(known)) if len(known) == 1 else "mixed"
+    return f"partial_{source}" if "unknown" in step_sources else source
+
+
 def collect_turn_usage(
     agy_session_id: Any,
     *,
@@ -492,7 +513,11 @@ def collect_turn_usage(
     managed_home: Any = None,
 ) -> Optional[dict[str, Any]]:
     """Collect real per-step token counts from ``transcript.jsonl`` (or estimate from streamed text)
-    together with pure model generation duration for ``t/s`` and ``state.db`` accounting."""
+    together with pure model generation duration for ``t/s`` and ``state.db`` accounting.
+
+    Token amounts stay numeric for the host. The per-field sources distinguish a reported
+    zero from unknown (numeric fallback zero) and a known subtotal from a complete count.
+    """
     path = transcript_path(agy_session_id, managed_home)
     planner_rows: list[dict[str, Any]] = []
     if path is not None:
@@ -520,39 +545,44 @@ def collect_turn_usage(
                 break
             time.sleep(0.025)
 
-    eff_gen = round(max(0.05, float(gen_seconds or 0.0)), 4)
+    raw_gen = float(gen_seconds or 0.0)
+    eff_gen = round(raw_gen, 4) if raw_gen > 0.0 else 0.0
     if planner_rows:
         input_tokens = 0
         cache_read_tokens = 0
+        cache_write_tokens = 0
         output_tokens = 0
         reasoning_tokens = 0
+        cache_write_sources: set[str] = set()
+        reasoning_sources: set[str] = set()
         transcript_tools = 0
         last_prompt_tokens = 0
         for row in planner_rows:
-            in_tok = _coerce(row.get("input_tokens")) or 0
-            cache_tok = _coerce(row.get("cache_read_tokens")) or 0
-            out_tok = _coerce(row.get("output_tokens")) or 0
+            in_tok = row["input_tokens"] or 0
+            cache_tok = row["cache_read_tokens"] or 0
+            write_tok = row["cache_write_tokens"]
+            out_tok = row["output_tokens"] or 0
             input_tokens += in_tok
             cache_read_tokens += cache_tok
+            cache_write_tokens += write_tok or 0
+            cache_write_sources.add("transcript" if write_tok is not None else "unknown")
             output_tokens += out_tok
-            last_prompt_tokens = in_tok + cache_tok + out_tok
+            # Reasoning is a breakdown of output, not additional output or context.
+            reasoning_tokens += row["reasoning_tokens"] or 0
+            reasoning_sources.add(row["reasoning_tokens_source"])
+            last_prompt_tokens = in_tok + cache_tok + (write_tok or 0) + out_tok
             tcs = row.get("tool_calls")
             if isinstance(tcs, list):
                 transcript_tools += len(tcs)
-            thinking_text = row.get("thinking")
-            if isinstance(thinking_text, str) and thinking_text:
-                est_think = estimate_text_tokens(thinking_text)
-                est_content = estimate_text_tokens(row.get("content") or "")
-                if out_tok > 0:
-                    est_think = min(est_think, max(0, out_tok - min(out_tok, est_content)))
-                reasoning_tokens += max(0, est_think)
         return {
             "api_calls": len(planner_rows),
             "input_tokens": input_tokens,
             "cache_read_tokens": cache_read_tokens,
-            "cache_write_tokens": 0,
+            "cache_write_tokens": cache_write_tokens,
+            "cache_write_tokens_source": _turn_token_source(cache_write_sources),
             "output_tokens": output_tokens,
             "reasoning_tokens": reasoning_tokens,
+            "reasoning_tokens_source": _turn_token_source(reasoning_sources),
             "tool_calls": max(int(tool_calls or 0), transcript_tools),
             "last_prompt_tokens": last_prompt_tokens,
             "generation_seconds": eff_gen,
@@ -573,8 +603,10 @@ def collect_turn_usage(
         "input_tokens": 0,
         "cache_read_tokens": 0,
         "cache_write_tokens": 0,
+        "cache_write_tokens_source": "unknown",
         "output_tokens": est_output,
         "reasoning_tokens": est_reasoning,
+        "reasoning_tokens_source": "stream_estimate" if thought_chars > 0 else "unknown",
         "tool_calls": max(0, int(tool_calls or 0)),
         "last_prompt_tokens": 0,
         "generation_seconds": eff_gen,

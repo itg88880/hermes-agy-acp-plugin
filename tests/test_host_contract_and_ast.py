@@ -303,6 +303,23 @@ class TestStaticAndContractGates(unittest.TestCase):
         ok, reason = host_tools.check_executor_gate_contract()
         self.assertTrue(ok, f"Executor gate contract drift: {reason}")
 
+    def test_hermes_mcp_store_and_elicitation_contract(self) -> None:
+        hermes_root = next((p for p in HERMES_CANDIDATES if p is not None and (p / "hermes_cli").is_dir()), None)
+        if hermes_root is None:
+            self.skipTest("Local hermes-agent checkout not present")
+        if str(hermes_root) not in sys.path:
+            sys.path.insert(0, str(hermes_root))
+        import importlib
+        mcp_models = importlib.import_module("tools.mcp.models")
+        mcp_schema = importlib.import_module("tools.mcp.schema")
+        mcp_elicitation = importlib.import_module("tools.mcp.elicitation")
+        store = mcp_models.get_runtime_store()
+        for attr in ("lock", "tool_server_names", "tool_read_only_hints", "trust_levels"):
+            self.assertTrue(hasattr(store, attr), f"MCP runtime store missing {attr}")
+        self.assertTrue(callable(getattr(mcp_models, "_resolve_server_key", None)))
+        self.assertTrue(callable(getattr(mcp_schema, "mcp_prefixed_tool_name", None)))
+        self.assertTrue(callable(getattr(mcp_elicitation, "ask_form", None)))
+
 
 if __name__ == "__main__":
     unittest.main()

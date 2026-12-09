@@ -210,6 +210,102 @@ class TestManagedSandboxAndSelectors(unittest.TestCase):
             self.assertEqual(len(seen_argv), 1)
             self.assertNotIn("--include-default-customizations=false", seen_argv[0])
 
+    def test_passthrough_env_normalization_filters_reserved_and_invalid(self):
+        norm = acp_client._normalize_passthrough_env([
+            "TINYFISH_API_KEY",
+            "GH_TOKEN",
+            "TINYFISH_API_KEY",
+            "HOME",
+            "CFFIXED_USER_HOME",
+            "PATH",
+            "HERMES_ACP_MANAGED",
+            "HERMES_DASHBOARD_BASIC_AUTH_PASSWORD",
+            "API_SERVER_KEY",
+            "DYLD_INSERT_LIBRARIES",
+            "ANTIGRAVITY_APP_DATA_DIR",
+            "bad-name",
+            "1INVALID",
+            "",
+            "CLOUDFLARE_API_TOKEN",
+        ])
+        self.assertEqual(norm, ("TINYFISH_API_KEY", "GH_TOKEN", "CLOUDFLARE_API_TOKEN"))
+        self.assertEqual(
+            acp_client._normalize_passthrough_env("TINYFISH_API_KEY, HOME, GH_TOKEN"),
+            ("TINYFISH_API_KEY", "GH_TOKEN"),
+        )
+
+    def test_passthrough_env_forwarded_to_managed_and_unmanaged_agy_without_clobber(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp) / "homes" / ("a" * 32)
+            home.mkdir(parents=True, mode=0o700)
+            work = Path(tmp) / "work"
+            work.mkdir()
+            seen_envs: list[dict[str, str]] = []
+
+            class _DummyProc:
+                stdin = io.BytesIO()
+                stdout = io.BytesIO()
+                stderr = None
+                pid = 999999
+
+                def poll(self):
+                    return 0
+
+                def wait(self, timeout=None):
+                    return 0
+
+            def fake_command(mhome, argv_tail, *, workspace=None, **_kw):
+                return ["/bin/echo", *argv_tail], {"HOME": str(mhome), "CFFIXED_USER_HOME": str(mhome), "PATH": "/usr/bin"}
+
+            def fake_popen(argv, **kwargs):
+                seen_envs.append(dict(kwargs.get("env") or {}))
+                return _DummyProc()
+
+            fake_rt = {
+                "sandbox": False,
+                "cloud_code_url": "",
+                "passthrough_env": ("TINYFISH_API_KEY", "GH_TOKEN", "HOME", "API_SERVER_KEY"),
+            }
+            host_env = {
+                "TINYFISH_API_KEY": "sk-tinyfish-unit-test",
+                "GH_TOKEN": "ghp_unit_test_token",
+                "API_SERVER_KEY": "should-not-leak",
+                "HOME": "/Users/real-host",
+            }
+            with patch.dict(os.environ, host_env, clear=False), \
+                 patch.object(acp_client, "runtime_settings", return_value=fake_rt), \
+                 patch.object(account_runtime, "command", side_effect=fake_command), \
+                 patch.object(acp_client.subprocess, "Popen", side_effect=fake_popen):
+                c1 = acp_client.Connection(str(work), managed_home=str(home), sandbox=False)
+                c1.__enter__()
+                c1._closed = True
+
+                c2 = acp_client.Connection(str(work), managed_home=None, sandbox=False)
+                c2.__enter__()
+                c2._closed = True
+
+            self.assertEqual(len(seen_envs), 2)
+            # Managed home preserves isolated HOME while receiving allowed keys
+            self.assertEqual(seen_envs[0]["HOME"], str(home))
+            self.assertEqual(seen_envs[0]["TINYFISH_API_KEY"], "sk-tinyfish-unit-test")
+            self.assertEqual(seen_envs[0]["GH_TOKEN"], "ghp_unit_test_token")
+            self.assertNotIn("API_SERVER_KEY", seen_envs[0])
+            # Unmanaged home also receives allowed keys and blocks sensitive ones
+            self.assertEqual(seen_envs[1]["TINYFISH_API_KEY"], "sk-tinyfish-unit-test")
+            self.assertEqual(seen_envs[1]["GH_TOKEN"], "ghp_unit_test_token")
+            self.assertNotIn("API_SERVER_KEY", seen_envs[1])
+
+    def test_proxy_signature_tracks_passthrough_env_via_hash_not_plaintext(self):
+        with patch.object(acp_client, "runtime_settings", return_value={"passthrough_env": ("TINYFISH_API_KEY",)}):
+            with patch.dict(os.environ, {"TINYFISH_API_KEY": "sk-tinyfish-alpha"}, clear=False):
+                sig1 = acp_client._proxy_signature()
+            with patch.dict(os.environ, {"TINYFISH_API_KEY": "sk-tinyfish-beta"}, clear=False):
+                sig2 = acp_client._proxy_signature()
+        self.assertNotEqual(sig1, sig2)
+        self.assertNotIn("sk-tinyfish-alpha", repr(sig1))
+        self.assertNotIn("sk-tinyfish-beta", repr(sig2))
+        self.assertTrue(any(k == "__PASSTHROUGH_SHA256__" for k, _ in sig1))
+
     def test_receive_and_drain_idle_support_fd_ge_1024(self):
         with tempfile.TemporaryDirectory() as tmp:
             pipe = _PipeTransport()
@@ -2050,38 +2146,38 @@ class TestTimeoutToolIdlePoolAndTranscriptFixes(unittest.TestCase):
                     include_default_customizations=False,
                     cloud_code_url="",
                 )
-                entry = acp_client._PooledSession(
-                    sid="s-warm-to",
-                    client=fake_conn,
-                    exe=str(Path.home() / ".gemini/bin/agy"),
-                    cwd=str(Path(tmp).resolve()),
-                    full_access=False,
-                    managed_home=None,
-                    mcp_signature=acp_client._mcp_signature(None),
-                    hello=hello,
-                    append_meta=None,
-                    elicitation_advertised=False,
-                    events=seed_ev,
-                    idle_deadline=time.monotonic() + 300.0,
-                    applied_model="m1",
-                    applied_thought=None,
-                    sandbox=False,
-                    cloud_code_url="",
-                    proxy_sig=acp_client._proxy_signature(),
-                    generation=acp_client._POOL.generation(),
-                    include_default_customizations=False,
-                )
-                self.assertTrue(acp_client._POOL.checkin(entry))
+                with patch.object(acp_client, "runtime_settings", return_value=rs):
+                    entry = acp_client._PooledSession(
+                        sid="s-warm-to",
+                        client=fake_conn,
+                        exe=str(Path.home() / ".gemini/bin/agy"),
+                        cwd=str(Path(tmp).resolve()),
+                        full_access=False,
+                        managed_home=None,
+                        mcp_signature=acp_client._mcp_signature(None),
+                        hello=hello,
+                        append_meta=None,
+                        elicitation_advertised=False,
+                        events=seed_ev,
+                        idle_deadline=time.monotonic() + 300.0,
+                        applied_model="m1",
+                        applied_thought=None,
+                        sandbox=False,
+                        cloud_code_url="",
+                        proxy_sig=acp_client._proxy_signature(),
+                        generation=acp_client._POOL.generation(),
+                        include_default_customizations=False,
+                    )
+                    self.assertTrue(acp_client._POOL.checkin(entry))
 
-                # 1. Clean cancelled_acked timeout keeps the warm process in _POOL
-                with patch.object(acp_client, "runtime_settings", return_value=rs), \
-                     patch.object(
-                         acp_client._Events,
-                         "prompt",
-                         side_effect=acp_client.PromptTimedOut("timed out", cancel_acked=True, late_outcome="cancelled_acked"),
-                     ):
-                    with self.assertRaises(acp_client.PromptTimedOut) as ctx:
-                        acp_client.chat_turn(text="hi", cwd=tmp, session_id="s-warm-to", model="m1")
+                    # 1. Clean cancelled_acked timeout keeps the warm process in _POOL
+                    with patch.object(
+                        acp_client._Events,
+                        "prompt",
+                        side_effect=acp_client.PromptTimedOut("timed out", cancel_acked=True, late_outcome="cancelled_acked"),
+                    ):
+                        with self.assertRaises(acp_client.PromptTimedOut) as ctx:
+                            acp_client.chat_turn(text="hi", cwd=tmp, session_id="s-warm-to", model="m1")
                 self.assertTrue(ctx.exception.pooled_after)
                 self.assertTrue(acp_client.has_pooled_session("s-warm-to"))
 
@@ -2275,6 +2371,655 @@ class TestTimeoutToolIdlePoolAndTranscriptFixes(unittest.TestCase):
         finally:
             watcher.finish_turn(cancelled=False)
         self.assertFalse(approval_timer.host_wait_active("sess-watch-keepalive"))
+
+    def test_verification_required_notice_rejected_as_error_while_normal_warning_prose_passes(self):
+        # 1. Single-chunk and split-chunk official notices must be held (zero leakage) and
+        #    reported as official errors instead of streamed as assistant text.
+        for chunks in (
+            ["\u26a0 Verification Required\n"],
+            ["\u26a0 ", "Verification ", "Required"],
+            ["\u26a0 Verification Required", "\nVerify your account to continue."],
+            ["\u26a0 Verification Required", "\r\nVerify your account to continue."],
+            ["\u26a0 Verification Required: ", "Verify your account to continue."],
+            ["\u26a0 Verification Required:  ", "Verify your account to continue."],
+            ["Verify ", "your account to continue."],
+            ["Verify your account to continue."],
+        ):
+            emitted: list[str] = []
+            ev = acp_client._Events(SimpleNamespace(), None, emitted.append, None)
+            for ch in chunks:
+                ev._handle_message_chunk(ch)
+            err = ev.finalize_reply("end_turn")
+            self.assertIsNotNone(err, f"expected official error for chunks={chunks!r}")
+            self.assertEqual(emitted, [], f"official notice must not stream text for chunks={chunks!r}")
+            self.assertEqual(ev.pieces, [])
+            self.assertIsNotNone(acp_client._VERIFICATION_NOTICE_RE.fullmatch(err))
+
+        # 1b. All other declared official notices must also classify identically across chunk splits
+        #     (including double-space splits after ':' and multiline splits for rebuild-agent errors).
+        for chunks in (
+            ["API key not valid. ", "Please pass a valid API key."],
+            ["Agent execution error: ", "failed to create Gemini client: bad key"],
+            ["Agent execution error: failed to create Gemini client:  ", "bad key"],
+            ["Agent connection was lost and ", "could not be re-established: Failed to rebuild agent: boom"],
+            ["Agent connection was lost and could not be re-established: Failed to rebuild agent: ", "line1\n", "line2"],
+            ["Agent connection was lost and could not be re-established: Failed to rebuild agent: ", "\n", "line2"],
+        ):
+            emitted_other: list[str] = []
+            ev_other = acp_client._Events(SimpleNamespace(), None, emitted_other.append, None)
+            for ch in chunks:
+                ev_other._handle_message_chunk(ch)
+            err_other = ev_other.finalize_reply("end_turn")
+            self.assertIsNotNone(err_other, f"expected official error for split chunks={chunks!r}")
+            self.assertEqual(emitted_other, [], f"split official notice leaked text: {chunks!r}")
+            self.assertEqual(ev_other.pieces, [])
+
+        # 2. On cancel (explicit stop_reason='cancelled' OR session/cancel already sent before end_turn),
+        #    a confirmed official notice must be discarded rather than emitted as partial reply.
+        for stop_reason, cancel_at in (("cancelled", None), ("end_turn", 123.4)):
+            emitted_cancel: list[str] = []
+            ev_cancel = acp_client._Events(SimpleNamespace(), None, emitted_cancel.append, None)
+            ev_cancel._cancel_at = cancel_at
+            ev_cancel._handle_message_chunk("\u26a0 Verification Required")
+            self.assertIsNone(ev_cancel.finalize_reply(stop_reason))
+            self.assertEqual(emitted_cancel, [])
+            self.assertEqual(ev_cancel.pieces, [])
+
+        # 3. Normal assistant prose starting with "⚠ " / "Verify " / "Agent " or mentioning VALIDATION_REQUIRED
+        #    must flush immediately on divergence and return official_error=None.
+        for chunks in (
+            ["\u26a0 ", "注意：配置文件缺少字段。"],
+            ["\u26a0 ", "The test fixture should contain VALIDATION_REQUIRED before approval."],
+            ["\u26a0 HTTP 403: ", "VALIDATION_REQUIRED"],
+            ["Verify ", "the patch first."],
+            ["Agent ", "completed the refactor cleanly."],
+            ["\u26a0 Verification Required", "\n\n这是 Google 403 校验报错说明。"],
+        ):
+            emitted_ok: list[str] = []
+            ev_ok = acp_client._Events(SimpleNamespace(), None, emitted_ok.append, None)
+            for ch in chunks:
+                ev_ok._handle_message_chunk(ch)
+            # Must already have flushed before finalize_reply (no end-of-turn stall).
+            self.assertEqual("".join(emitted_ok), "".join(chunks), f"normal prose stalled: {chunks!r}")
+            err_ok = ev_ok.finalize_reply("end_turn")
+            self.assertIsNone(err_ok, f"normal prose wrongly flagged as error: {chunks!r}")
+
+        # 4. Safe stderr hints and adapter error sanitization never leak validation_url / plt= tokens.
+        raw_url = "https://accounts.google.com/v3/signin/continue?plt=SECRET_PLT_TOKEN"
+        hints = acp_client._safe_stderr_hints(
+            f"HTTP 403 PERMISSION_DENIED reason=VALIDATION_REQUIRED Verify your account to continue. {raw_url}"
+        )
+        self.assertIn("403", hints)
+        self.assertIn("VALIDATION_REQUIRED", hints)
+        self.assertIn("needs_verification", hints)
+        self.assertNotIn("SECRET_PLT_TOKEN", hints)
+        self.assertNotIn("https://", hints)
+
+        sanitized = adapter._sanitize_error_text(f"Verify your account: {raw_url}")
+        self.assertNotIn("SECRET_PLT_TOKEN", sanitized)
+        self.assertNotIn("plt=", sanitized)
+
+        # 5. Subagent watcher registry record includes v1.0.0 roster fields (goal_preview, owner_profile_home).
+        subagent_watch = importlib.import_module(f"{_PKG_NAME}.subagents.subagent_watch")
+        recorded: list[dict] = []
+        fake_reg = SimpleNamespace(_register_subagent=recorded.append)
+        parent_agent = SimpleNamespace(_session_db=None, persistence=None)
+        proxy = SimpleNamespace(_session_db=None, persistence=None)
+        with (
+            patch.object(subagent_watch, "_load_subagent_registry", return_value=fake_reg),
+            patch.object(subagent_watch, "_derive_roster_owner_home", return_value="/tmp/hermes-profile"),
+        ):
+            rec = subagent_watch._registry_register(
+                parent_agent,
+                proxy,
+                subagent_id="sa-roster-1",
+                goal="  inspect   repo \n and  summarize  ",
+                model="gemini-4-neon",
+                parent_session_id="parent-1",
+            )
+        self.assertIsNotNone(rec)
+        self.assertEqual(rec["goal_preview"], "inspect repo and summarize")
+        self.assertEqual(rec["owner_profile_home"], "/tmp/hermes-profile")
+
+        # 6. End-to-end adapter.run_turn regression across normal reply, confirmed cancel,
+        #    side-effect-free verification_required, and locally interrupted verification_required.
+        with tempfile.TemporaryDirectory() as tmp:
+            def _run_adapter(acp_return: dict, *, interrupt_requested: bool = False) -> dict:
+                db = _FakeDB()
+                ag = SimpleNamespace(
+                    _session_db=db, provider="agy-acp", session_id="hs-rt",
+                    _interrupt_requested=interrupt_requested, _fire_stream_delta=lambda _t: None,
+                )
+                req = SimpleNamespace(
+                    session_id="hs-rt", cwd=tmp, model="gemini-4-neon", text="hello", media=(),
+                    context=SimpleNamespace(profile_home=tmp, history=(), current_row_id="r1", turn_memory="", user_id="u1"),
+                )
+                with (
+                    patch.dict(os.environ, {"HERMES_HOME": tmp}),
+                    patch.object(adapter, "_resolve_binary", return_value="/bin/agy"),
+                    patch.object(account_runtime, "route_for_turn", return_value=("system", None)),
+                    patch.object(host_tools, "_settings", return_value=(None, {}, False)),
+                    patch.object(host_tools, "host_tools_mcp", lambda a, r: nullcontext([])),
+                    patch.object(host_context, "prepare", return_value=host_context.Plan(append=None, current_row_id="r1", watermark={})),
+                    patch.object(acp_client, "chat_turn", return_value=acp_return),
+                ):
+                    return adapter.run_turn(ag, req)
+
+            r_ok = _run_adapter({"session_id": "agy-1", "text": "all good", "stop_reason": "end_turn", "prompt_sent": True})
+            self.assertEqual(r_ok["final_response"], "all good")
+            self.assertFalse(r_ok["interrupted"])
+            self.assertNotIn("error", r_ok)
+
+            r_can = _run_adapter({"session_id": "agy-1", "text": "", "stop_reason": "cancelled", "prompt_sent": True})
+            self.assertEqual(r_can["stop_reason"], "cancelled")
+            self.assertTrue(r_can["interrupted"])
+
+            r_verif = _run_adapter({
+                "session_id": "agy-1", "text": "", "stop_reason": "error", "upstream_stop_reason": "end_turn",
+                "error": "raw https://accounts.google.com/v3/signin/continue?plt=LEAK",
+                "error_code": "verification_required", "has_side_effects": False, "prompt_sent": True,
+            })
+            self.assertEqual(r_verif["final_response"], "")
+            self.assertEqual(r_verif["error_code"], "verification_required")
+            self.assertFalse(r_verif["has_side_effects"])
+            self.assertFalse(r_verif["interrupted"])
+            self.assertNotIn("LEAK", r_verif["error"])
+            self.assertNotIn("plt=", r_verif["error"])
+
+            r_verif_int = _run_adapter({
+                "session_id": "agy-1", "text": "", "stop_reason": "error", "upstream_stop_reason": "end_turn",
+                "error": "Verification Required", "error_code": "verification_required",
+                "has_side_effects": False, "prompt_sent": True,
+            }, interrupt_requested=True)
+            self.assertTrue(r_verif_int["interrupted"])
+
+    def test_gen_clock_excludes_post_tool_and_post_permission_ttft(self):
+        fake_clock = [100.0]
+
+        class _StubClient:
+            def send(self, _msg):
+                pass
+
+        ev = acp_client._Events(_StubClient(), None, lambda _t: None, lambda _p: "allow", None)
+        ev.sid = "s-clock"
+        ev.in_prompt = True
+
+        with patch.object(acp_client.time, "monotonic", side_effect=lambda: fake_clock[0]):
+            # 1. Initial text streams for 2.0s
+            ev.handle({"method": "session/update", "params": {"sessionId": "s-clock", "update": {
+                "sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "a"},
+            }}})
+            fake_clock[0] = 102.0
+            # 2. Tool starts -> clock pauses (+2.0s accumulated)
+            ev.handle({"method": "session/update", "params": {"sessionId": "s-clock", "update": {
+                "sessionUpdate": "tool_call", "toolCallId": "tc1", "status": "in_progress",
+            }}})
+            self.assertAlmostEqual(ev._gen_accum_s, 2.0, places=6)
+            self.assertIsNone(ev._gen_started_mono)
+
+            # 3. Tool completes at t=110 -> clock MUST stay paused during 8.0s post-tool TTFT
+            fake_clock[0] = 110.0
+            ev.handle({"method": "session/update", "params": {"sessionId": "s-clock", "update": {
+                "sessionUpdate": "tool_call_update", "toolCallId": "tc1", "status": "completed",
+            }}})
+            self.assertIsNone(ev._gen_started_mono)
+
+            # 4. Next model chunk arrives at t=118.0 and streams until t=121.0 (+3.0s)
+            fake_clock[0] = 118.0
+            ev.handle({"method": "session/update", "params": {"sessionId": "s-clock", "update": {
+                "sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "b"},
+            }}})
+            self.assertEqual(ev._gen_started_mono, 118.0)
+            fake_clock[0] = 121.0
+            ev._pause_gen_clock()
+            self.assertAlmostEqual(ev._gen_accum_s, 5.0, places=6)
+
+            # 5. Permission wait pauses clock and does NOT eagerly resume on return
+            fake_clock[0] = 122.0
+            ev.handle({"method": "session/update", "params": {"sessionId": "s-clock", "update": {
+                "sessionUpdate": "agent_thought_chunk", "content": {"type": "text", "text": "t"},
+            }}})
+            fake_clock[0] = 123.5
+            ev._pause_gen_clock()
+            self.assertAlmostEqual(ev._gen_accum_s, 6.5, places=6)
+            self.assertIsNone(ev._gen_started_mono)
+
+    def test_lowercase_proxy_env_forwarded_and_no_proxy_merged(self):
+        self.assertEqual(
+            acp_client._merge_no_proxy("corp.local,localhost", "internal.lan,LOCALHOST", "localhost,127.0.0.1,::1"),
+            "corp.local,localhost,internal.lan,127.0.0.1,::1",
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            homes = root / "accounts" / "homes"
+            homes.mkdir(parents=True, mode=0o700)
+            home = homes / ("a" * 32)
+            home.mkdir(mode=0o700)
+            os.chmod(home, 0o700)
+            work = root / "workspace"
+            work.mkdir()
+            env_vars = {
+                "HOME": str(Path.home()),
+                "https_proxy": "http://127.0.0.1:7890",
+                "http_proxy": "http://127.0.0.1:7891",
+                "all_proxy": "socks5://127.0.0.1:7892",
+                "no_proxy": "corp.local",
+                "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
+            }
+            with patch.dict(os.environ, env_vars, clear=True):
+                _cmd, m_env = account_runtime.command(home, ["acp"], workspace=str(work), restrict_workspace=False)
+                self.assertEqual(m_env.get("https_proxy"), "http://127.0.0.1:7890")
+                self.assertEqual(m_env.get("http_proxy"), "http://127.0.0.1:7891")
+                self.assertEqual(m_env.get("all_proxy"), "socks5://127.0.0.1:7892")
+                self.assertEqual(m_env.get("no_proxy"), "corp.local")
+
+                captured = {}
+
+                class _FakePopen:
+                    stdin = io.BytesIO()
+                    stdout = io.BytesIO()
+                    stderr = None
+                    pid = 99999
+
+                    def __init__(self, argv, **kwargs):
+                        captured["env"] = dict(kwargs.get("env") or {})
+
+                rs = dict(
+                    sandbox=False,
+                    include_default_customizations=False,
+                    passthrough_env=[],
+                    cloud_code_url="",
+                )
+                with patch.object(acp_client, "runtime_settings", return_value=rs), \
+                     patch.object(acp_client, "_reachable_cloud_code_url", return_value=None), \
+                     patch.object(acp_client.subprocess, "Popen", _FakePopen):
+                    conn = acp_client.Connection(str(work), http_mcp=True, sandbox=False, include_default_customizations=False)
+                    conn.__enter__()
+                self.assertEqual(captured["env"].get("https_proxy"), "http://127.0.0.1:7890")
+                self.assertEqual(captured["env"].get("http_proxy"), "http://127.0.0.1:7891")
+                self.assertEqual(captured["env"].get("all_proxy"), "socks5://127.0.0.1:7892")
+                self.assertEqual(captured["env"].get("NO_PROXY"), "corp.local,localhost,127.0.0.1,::1")
+                self.assertEqual(captured["env"].get("no_proxy"), "corp.local,localhost,127.0.0.1,::1")
+
+            # Independent NO_PROXY vs no_proxy: no_proxy=* must NOT pollute NO_PROXY!
+            split_env = {
+                "HOME": str(Path.home()),
+                "NO_PROXY": "corp.local",
+                "no_proxy": "*",
+                "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
+            }
+            with patch.dict(os.environ, split_env, clear=True):
+                captured_split = {}
+
+                class _FakePopenSplit:
+                    stdin = io.BytesIO()
+                    stdout = io.BytesIO()
+                    stderr = None
+                    pid = 99998
+
+                    def __init__(self, argv, **kwargs):
+                        captured_split["env"] = dict(kwargs.get("env") or {})
+
+                with patch.object(acp_client, "runtime_settings", return_value=rs), \
+                     patch.object(acp_client, "_reachable_cloud_code_url", return_value=None), \
+                     patch.object(acp_client.subprocess, "Popen", _FakePopenSplit):
+                    conn2 = acp_client.Connection(str(work), http_mcp=True, sandbox=False, include_default_customizations=False)
+                    conn2.__enter__()
+                self.assertEqual(captured_split["env"].get("NO_PROXY"), "corp.local,localhost,127.0.0.1,::1")
+                self.assertEqual(captured_split["env"].get("no_proxy"), "*,localhost,127.0.0.1,::1")
+
+    def test_single_chunk_zero_duration_never_emits_inflated_tps_and_cancel_pauses_clock(self):
+        from agy_acp_spike_rt_pkg.core import native_usage
+
+        fake_clock = [200.0]
+
+        class _StubClient:
+            def send(self, _msg):
+                pass
+
+        ev = acp_client._Events(_StubClient(), None, lambda _t: None, lambda _p: "allow", None)
+        ev.sid = "s-zero"
+        ev.in_prompt = True
+        with patch.object(acp_client.time, "monotonic", side_effect=lambda: fake_clock[0]):
+            ev.handle({"method": "session/update", "params": {"sessionId": "s-zero", "update": {
+                "sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "one-shot reply" * 20},
+            }}})
+            # Immediate seal_primary at same timestamp -> _gen_accum_s == 0.0
+            ev._pause_gen_clock()
+            self.assertEqual(ev._gen_accum_s, 0.0)
+            self.assertIsNone(ev._last_chunk_mono)
+        u = native_usage.collect_turn_usage(
+            "s-zero",
+            managed_home=None,
+            after_step=None,
+            started_at=1000.0,
+            ended_at=1001.0,
+            first_chunk_at=1001.0,
+            gen_seconds=0.0,
+            thought_chars=0,
+            text_chars=300,
+            tool_calls=0,
+        )
+        self.assertIsNotNone(u)
+        self.assertEqual(u["generation_seconds"], 0.0)
+
+    def test_host_tools_mcp_v1_runtime_store_lookup_and_fail_closed(self):
+        import contextvars
+        from contextvars import ContextVar
+
+        fake_store = SimpleNamespace(
+            lock=threading.Lock(),
+            tool_server_names={
+                "mcp__codegraph__codegraph_explore": "codegraph",
+                "mcp__codegraph__codegraph_mutate": "codegraph",
+                "mcp__untrusted__read": "untrusted_srv",
+                "mcp__read_srv__lookup": "read_srv",  # global collision simulation
+            },
+            tool_read_only_hints={
+                ("owner", "codegraph"): {"codegraph_explore": True, "codegraph_mutate": False},
+                ("owner", "untrusted_srv"): {"read": True},
+                ("owner", "read_srv"): {"lookup": True},
+                ("owner", "read-srv"): {"lookup": True},
+            },
+            trust_levels={
+                ("caller", "codegraph"): "full",
+                ("owner", "codegraph"): "untrusted",
+                ("caller", "untrusted_srv"): "untrusted",
+                ("owner", "untrusted_srv"): "full",
+                ("caller", "read-srv"): "full",
+            },
+        )
+        fake_models = SimpleNamespace(
+            get_runtime_store=lambda: fake_store,
+            _resolve_server_key=lambda name: ("owner", name),
+            _server_key=lambda name: ("caller", name),
+            _TRUST_FULL="full",
+            _TRUST_UNTRUSTED="untrusted",
+        )
+        fake_schema = SimpleNamespace(
+            mcp_prefixed_tool_name=lambda srv, raw: f"mcp__{srv.replace('-', '_')}__{raw}",
+        )
+        fake_mcp_pkg = SimpleNamespace(models=fake_models, schema=fake_schema)
+        # Simulate scoped registry where mcp__read_srv__lookup actually belongs to "read-srv"!
+        scoped_entries = {
+            "mcp__codegraph__codegraph_explore": SimpleNamespace(toolset="mcp-codegraph"),
+            "mcp__codegraph__codegraph_mutate": SimpleNamespace(toolset="mcp-codegraph"),
+            "mcp__untrusted__read": SimpleNamespace(toolset="mcp-untrusted_srv"),
+            "mcp__read_srv__lookup": SimpleNamespace(toolset="mcp-read-srv"),
+        }
+        with patch.dict(sys.modules, {
+            "tools.mcp": fake_mcp_pkg,
+            "tools.mcp.models": fake_models,
+            "tools.mcp.schema": fake_schema,
+        }), patch.object(host_tools, "_registry_entry", side_effect=lambda n: scoped_entries.get(n)):
+            # 1. Cross-profile server attribution uses scoped registry toolset, NOT colliding global dict
+            self.assertEqual(host_tools._mcp_server("mcp__read_srv__lookup"), "read-srv")
+            self.assertEqual(host_tools._mcp_server("mcp__codegraph__codegraph_explore"), "codegraph")
+            self.assertIsNone(host_tools._mcp_server("mcp__unknown__foo"))
+            # 2. Caller trust ("full") wins over owner trust ("untrusted") for codegraph, and vice versa for untrusted_srv
+            self.assertTrue(host_tools._mcp_read_only("mcp__codegraph__codegraph_explore"))
+            self.assertFalse(host_tools._mcp_read_only("mcp__codegraph__codegraph_mutate"))
+            self.assertFalse(host_tools._mcp_read_only("mcp__untrusted__read"))
+            self.assertFalse(host_tools._mcp_read_only("mcp__unknown__foo"))
+
+        # 3. _SessionRelay._schemas executes inside scope.context (routed profile ContextVar visible on HTTP worker!)
+        profile_var: ContextVar[str] = ContextVar("test_profile_scope", default="unset")
+        seen_profiles: list[str] = []
+
+        class _FakeScope:
+            def __init__(self):
+                self.context = contextvars.copy_context()
+
+            def schemas(self):
+                seen_profiles.append(profile_var.get())
+                return [{"name": "mcp__codegraph__codegraph_explore"}]
+
+        tok = profile_var.set("routed-profile")
+        try:
+            fake_scope = _FakeScope()
+        finally:
+            profile_var.reset(tok)
+        relay = object.__new__(host_tools._SessionRelay)
+        relay._lock = threading.RLock()
+        relay._scope = fake_scope
+        out_schemas = relay._schemas()
+        self.assertEqual(out_schemas, [{"name": "mcp__codegraph__codegraph_explore"}])
+        self.assertEqual(seen_profiles, ["routed-profile"])
+
+    def test_gen_clock_commentary_during_active_tool_and_ignores_late_chunks_after_cancel(self):
+        clock = _FakeClock(200.0)
+        ev = acp_client._Events(SimpleNamespace(), None, lambda _t: None, None)
+        ev.sid = "s-gen"
+        ev.in_prompt = True
+        ev._active_tools.add("tc-1")
+        with patch.object(acp_client.time, "monotonic", side_effect=clock):
+            ev._note_chunk_gen_clock()
+            clock.advance(1.0)
+            ev._note_chunk_gen_clock()
+            clock.advance(1.0)
+            ev._note_chunk_gen_clock()
+        self.assertAlmostEqual(ev._gen_accum_s, 2.0, places=3)
+
+        # Late chunks after cancel / cleanup / primary_sealed must never advance clock
+        ev._cancel_at = clock()
+        with patch.object(acp_client.time, "monotonic", side_effect=clock):
+            clock.advance(1.0)
+            ev._note_chunk_gen_clock()
+        self.assertAlmostEqual(ev._gen_accum_s, 2.0, places=3)
+
+    def test_delegation_bridge_runtime_settings_and_frozen_prefix_routing_hint(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = {"plugins": {"entries": {"agy-acp-spike": {"delegation_bridge": True}}}}
+            with patch("hermes_cli.config.load_config_readonly", return_value=cfg):
+                rt = acp_client.runtime_settings()
+            self.assertTrue(rt["delegation_bridge"])
+
+            db = _FakeDB()
+            ag = SimpleNamespace(
+                _session_db=db,
+                provider="agy-acp",
+                session_id="hs-del-hint",
+                model="m",
+                platform="cli",
+                _interrupt_requested=False,
+                _fire_stream_delta=lambda _t: None,
+                skip_context_files=True,
+            )
+            req = SimpleNamespace(
+                session_id="hs-del-hint",
+                text="hello",
+                cwd=tmp,
+                model="m",
+                media=(),
+                context=SimpleNamespace(profile_home=tmp, history=(), current_row_id="r1", turn_memory="", user_id="u1"),
+            )
+            seen_appends: list[str] = []
+
+            def fake_chat(**kw):
+                seen_appends.append(str(kw.get("system_prompt_append") or ""))
+                kw["delivery"]["prompt_sent"] = True
+                kw["on_session"]("sid-del-1")
+                return {
+                    "session_id": "sid-del-1", "text": "ok", "stop_reason": "end_turn",
+                    "prompt_sent": True, "pooled": False, "model": "m", "instructions": "meta",
+                }
+
+            with patch.dict(os.environ, {"HERMES_HOME": tmp}), \
+                 patch.object(adapter, "_resolve_binary", return_value="/bin/agy"), \
+                 patch.object(account_runtime, "route_for_turn", return_value=("system", None)), \
+                 patch.object(host_tools, "_settings", return_value=(None, {}, False)), \
+                 patch.object(host_tools, "host_tools_mcp", lambda a, r, **k: nullcontext([])), \
+                 patch.object(acp_client, "runtime_settings", return_value={"sandbox": True, "delegation_bridge": True}), \
+                 patch.object(acp_client, "chat_turn", side_effect=fake_chat):
+                adapter.run_turn(ag, req)
+
+            self.assertIn("delegate_launch", seen_appends[0])
+
+            # Subsequent turn with delegation_bridge=False keeps the already-frozen prefix cleanly
+            req2 = SimpleNamespace(
+                session_id="hs-del-hint",
+                text="next",
+                cwd=tmp,
+                model="m",
+                media=(),
+                context=SimpleNamespace(profile_home=tmp, history=(), current_row_id="r2", turn_memory="", user_id="u1"),
+            )
+            with patch.dict(os.environ, {"HERMES_HOME": tmp}), \
+                 patch.object(adapter, "_resolve_binary", return_value="/bin/agy"), \
+                 patch.object(account_runtime, "route_for_turn", return_value=("system", None)), \
+                 patch.object(host_tools, "_settings", return_value=(None, {}, False)), \
+                 patch.object(host_tools, "host_tools_mcp", lambda a, r, **k: nullcontext([])), \
+                 patch.object(acp_client, "runtime_settings", return_value={"sandbox": True, "delegation_bridge": False}), \
+                 patch.object(acp_client, "chat_turn", side_effect=fake_chat):
+                adapter.run_turn(ag, req2)
+            self.assertEqual(seen_appends[1], seen_appends[0])
+
+    def test_uppercase_error_codes_normalized_and_failover_store_uses_real_api(self):
+        host_shim = importlib.import_module(f"{_PKG_NAME}.core.host_shim")
+        account_store = importlib.import_module(f"{_PKG_NAME}.accounts.account_store")
+        self.assertEqual(adapter._normalize_error_code("AUTH"), "auth")
+        self.assertEqual(adapter._normalize_error_code("RESOURCE_EXHAUSTED"), "quota_exhausted")
+        self.assertEqual(adapter._normalize_error_code("VALIDATION_REQUIRED"), "verification_required")
+        self.assertEqual(adapter._normalize_error_code("UNAUTHENTICATED"), "auth")
+
+        # host_shim._finish_whole_turn normalizes uppercase error_code to native error boundary
+        outcome = host_shim.WholeTurnOutcome(error="bad auth", error_code="RESOURCE_EXHAUSTED")
+        conv_mod = SimpleNamespace(_finalize_from_state=lambda _a, _s: {"final_response": ""})
+        s = SimpleNamespace(messages=[], interrupted=False, failed=False, final_response="")
+        fin = host_shim._finish_whole_turn(conv_mod, SimpleNamespace(), s, outcome)
+        self.assertEqual(fin["error_code"], "quota_exhausted")
+        self.assertEqual(fin["failure_reason"], "rate_limit")
+
+        # _resolve_failover_store uses store.exists and _cached_quota_by_account reads dict rows
+        with tempfile.TemporaryDirectory() as tmp:
+            store = account_store.get_store(tmp)
+            self.assertIsNone(adapter._resolve_failover_store(SimpleNamespace(_profile_home=tmp), SimpleNamespace(context=None)))
+            fake_store = SimpleNamespace(exists=True, profile=tmp, accounts=lambda: [{"id": "a" * 32, "label": "Work"}])
+            with patch.object(account_store, "get_store", return_value=fake_store):
+                self.assertIs(adapter._resolve_failover_store(SimpleNamespace(_profile_home=tmp), SimpleNamespace(context=None)), fake_store)
+            self.assertEqual(adapter._cached_quota_by_account(fake_store), {})
+
+        # run_turn invokes notify_verification_required AFTER try_peer_failover with switched/target_account_id
+        failover_mod = importlib.import_module(f"{_PKG_NAME}.accounts.failover")
+        events_order: list[tuple] = []
+
+        def fake_inner(_ag, _req, *, route_override=None, failover_out=None):
+            if route_override is None and isinstance(failover_out, dict):
+                failover_out.update({
+                    "eligible": True,
+                    "account_id": "a" * 32,
+                    "model": "m",
+                    "agy_session_id": "",
+                    "error_code": "verification_required",
+                    "error_text": "Verification Required",
+                })
+                return {"final_response": "", "error": "Verification Required", "error_code": "verification_required"}
+            return {"final_response": "recovered", "stop_reason": "end_turn"}
+
+        def fake_try_peer(**_kw):
+            events_order.append(("try_peer_failover",))
+            return {"switched": True, "mode": "fresh_route", "target_account_id": "b" * 32, "target_home": None}
+
+        def fake_notify(aid, lbl="", **kw):
+            events_order.append(("notify", aid, lbl, kw.get("switched"), kw.get("target_account_id")))
+            return True
+
+        fake_store_v = SimpleNamespace(exists=True, profile="/tmp", accounts=lambda: [{"id": "a" * 32, "label": "Primary"}])
+        with patch.object(adapter, "_resolve_failover_store", return_value=fake_store_v), \
+             patch.object(adapter, "_cached_quota_by_account", return_value={}), \
+             patch.object(adapter, "_turn_lease_ctx", lambda *_a, **_kw: nullcontext()), \
+             patch.object(adapter, "_run_turn_inner", side_effect=fake_inner), \
+             patch.object(failover_mod, "try_peer_failover", side_effect=fake_try_peer), \
+             patch.object(failover_mod, "notify_verification_required", side_effect=fake_notify):
+            out_v = adapter.run_turn(SimpleNamespace(platform="cli", _interrupt_requested=False), SimpleNamespace(session_id="hs-nv", model="m", context=None))
+        self.assertEqual(out_v["final_response"], "recovered")
+        self.assertEqual(events_order, [("try_peer_failover",), ("notify", "a" * 32, "Primary", True, "b" * 32)])
+
+    def test_non_pooled_chat_turn_passes_proxy_url_to_connection(self):
+        seen_proxy_urls: list[str | None] = []
+
+        class _FakeConn:
+            def __init__(self, cwd, *, full_access=False, managed_home=None, http_mcp=False, proxy_url=None, **_kw):
+                self.cwd = str(cwd)
+                seen_proxy_urls.append(proxy_url)
+
+            def initialize(self, *, client_capabilities=None):
+                return {"protocolVersion": 1, "agentCapabilities": {}}
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *exc):
+                return False
+
+            def request(self, method, params, handle=None, tick=None, timeout=None, **kw):
+                if method == "initialize":
+                    return {"protocolVersion": 1, "agentCapabilities": {}}
+                if method == "session/new":
+                    return {"sessionId": "sid-np-proxy"}
+                if method == "session/prompt":
+                    on_sending = kw.get("on_sending")
+                    if callable(on_sending):
+                        on_sending()
+                    return {"stopReason": "end_turn"}
+                return {}
+
+        with tempfile.TemporaryDirectory() as tmp:
+            with patch.object(acp_client, "runtime_settings", return_value={
+                "idle_timeout_seconds": 10,
+                "tool_idle_timeout_seconds": 10,
+                "max_turn_seconds": 30,
+                "pool_idle_ttl_seconds": 0,
+                "session_pool": False,
+                "sandbox": False,
+                "include_default_customizations": False,
+                "passthrough_env": [],
+                "cloud_code_url": "",
+            }), patch.object(acp_client, "Connection", _FakeConn):
+                res = acp_client.chat_turn(
+                    text="hello",
+                    cwd=tmp,
+                    proxy_url="http://127.0.0.1:8899",
+                )
+        self.assertEqual(res["stop_reason"], "end_turn")
+        self.assertEqual(seen_proxy_urls, ["http://127.0.0.1:8899"])
+
+    def test_repeated_in_progress_tool_updates_preserve_last_chunk_mono_for_commentary(self):
+        clock = _FakeClock(200.0)
+        ev = acp_client._Events(SimpleNamespace(), None, lambda _t: None, lambda _p: "allow", None)
+        ev.sid = "s-prog-clock"
+        ev.in_prompt = True
+
+        with patch.object(acp_client.time, "monotonic", side_effect=clock):
+            # 1. Start active tool tc1
+            ev.handle({"method": "session/update", "params": {"sessionId": "s-prog-clock", "update": {
+                "sessionUpdate": "tool_call", "toolCallId": "tc1", "status": "in_progress",
+            }}})
+            # 2. Commentary chunk 1 arrives during active tool at t=200.0
+            ev.handle({"method": "session/update", "params": {"sessionId": "s-prog-clock", "update": {
+                "sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "part1 "},
+            }}})
+            self.assertEqual(ev._last_chunk_mono, 200.0)
+
+            # 3. Repeated in_progress update for ALREADY-active tc1 at t=200.5 must NOT wipe _last_chunk_mono
+            clock.advance(0.5)
+            ev.handle({"method": "session/update", "params": {"sessionId": "s-prog-clock", "update": {
+                "sessionUpdate": "tool_call_update", "toolCallId": "tc1", "status": "in_progress",
+            }}})
+            self.assertEqual(ev._last_chunk_mono, 200.0)
+
+            # 4. Commentary chunk 2 arrives at t=201.0 -> full 1.0s interval counted
+            clock.advance(0.5)
+            ev.handle({"method": "session/update", "params": {"sessionId": "s-prog-clock", "update": {
+                "sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "part2"},
+            }}})
+            self.assertAlmostEqual(ev._gen_accum_s, 1.0, places=6)
+
+            # 5. Starting a NEW tool tc2 while tc1 is active DOES clear _last_chunk_mono
+            ev.handle({"method": "session/update", "params": {"sessionId": "s-prog-clock", "update": {
+                "sessionUpdate": "tool_call", "toolCallId": "tc2", "status": "pending",
+            }}})
+            self.assertIsNone(ev._last_chunk_mono)
 
 
 if __name__ == "__main__":

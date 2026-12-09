@@ -351,9 +351,31 @@ def _end_text_segment(agent: Any, text: str) -> None:
         pass
 
 
+_URL_QUERY_RE = re.compile(r'(https?://[^\s"\'<>)\]#?]+)[?#][^\s"\'<>)\]]*')
+_VERIFICATION_REQUIRED_ERROR = (
+    "AGY account requires Google verification (VALIDATION_REQUIRED). "
+    "Verify the active AGY account or switch accounts."
+)
+
+
+_ERROR_CODE_ALIASES = {
+    "resource_exhausted": "quota_exhausted",
+    "validation_required": "verification_required",
+    "unauthenticated": "auth",
+}
+
+
+def _normalize_error_code(code: Any) -> str:
+    norm = str(code or "").strip().lower()
+    if not norm:
+        return ""
+    return _ERROR_CODE_ALIASES.get(norm, norm)
+
+
 def _sanitize_error_text(raw: Any) -> str:
     from ..features import activity
-    return activity.sanitize(str(raw or "").strip(), _MAX_ERROR_CHARS)
+    scrubbed = _URL_QUERY_RE.sub(r"\1?<redacted>", str(raw or "").strip())
+    return activity.sanitize(scrubbed, _MAX_ERROR_CHARS)
 
 
 def _option_id(options: list[dict[str, Any]], *, kind: str) -> Optional[str]:
@@ -369,9 +391,39 @@ _FOREGROUND_PLATFORMS = frozenset({
 })
 
 
+def _has_active_pre_tool_hooks() -> bool:
+    """True when hosted room / Pulse policy or registered ``pre_tool_call`` callbacks are active."""
+    try:
+        from gateway.hosted_room_execution_policy import current_room_execution_policy
+        if current_room_execution_policy() is not None:
+            return True
+    except Exception:
+        pass
+    try:
+        from hermes_cli.plugins import get_plugin_manager
+        mgr = get_plugin_manager()
+    except Exception:
+        return False
+    if mgr is None:
+        return False
+    has_hook_fn = getattr(mgr, "has_hook", None)
+    if callable(has_hook_fn):
+        try:
+            if bool(has_hook_fn("pre_tool_call")):
+                return True
+        except Exception:
+            pass
+    hooks_map = getattr(mgr, "_hooks", None)
+    if isinstance(hooks_map, dict) and bool(hooks_map.get("pre_tool_call")):
+        return True
+    return False
+
+
 def full_access(agent: Any) -> bool:
     """Read the owning foreground chat's effective policy for this launch, never persist it."""
     if getattr(agent, 'platform', None) not in _FOREGROUND_PLATFORMS or getattr(agent, '_parent_session_id', None):
+        return False
+    if _has_active_pre_tool_hooks():
         return False
     try:
         from gateway.hosted_room_execution_policy import current_room_execution_policy
@@ -473,9 +525,12 @@ def _elicitation(agent: Any, params: dict[str, Any]) -> dict[str, Any]:
         _notify_unsupported_form(agent, "agy requested form input, but no interactive question surface is available")
         return {"action": "cancel"}
     try:
-        from tools.mcp_elicitation_form import ask_form
+        try:
+            from tools.mcp.elicitation import ask_form
+        except ImportError:
+            from tools.mcp_elicitation_form import ask_form
     except ImportError as exc:
-        logger.warning("agy acp: tools.mcp_elicitation_form.ask_form unavailable (%s); cancelling form", exc)
+        logger.warning("agy acp: tools.mcp.elicitation.ask_form unavailable (%s); cancelling form", exc)
         _notify_unsupported_form(agent, "agy requested form input, but host form UI is unavailable")
         return {"action": "cancel"}
 
@@ -583,6 +638,582 @@ def _is_host_bridge_mcp_call(
     return False
 
 
+_DESTRUCTIVE_FILE_TOOL_NAMES = frozenset({
+    "write_file",
+    "write_to_file",
+    "edit_file",
+    "replace_file_content",
+    "multi_replace_file_content",
+    "delete_file",
+    "remove_file",
+    "move_file",
+    "rename_file",
+    "patch",
+    "apply_edits",
+    "fast_apply_edits",
+    "mcp_agy-fast_fast_apply_edits",
+})
+
+
+def _invoke_host_hook(agent: Any, hook_name: str, **kwargs: Any) -> list[Any]:
+    """Fail-open dispatch to Hermes ``PluginManager.invoke_hook`` (never breaks a turn)."""
+    try:
+        from hermes_cli.plugins import get_plugin_manager
+
+        mgr = get_plugin_manager()
+        if mgr is None or not callable(getattr(mgr, "invoke_hook", None)):
+            return []
+        return list(mgr.invoke_hook(hook_name, **kwargs) or ())
+    except ImportError:
+        return []
+    except Exception:
+        logger.debug("agy acp: host hook %s failed", hook_name, exc_info=True)
+        return []
+
+
+def _check_pre_tool_call_veto(
+    agent: Any,
+    *,
+    tool_name: str,
+    args: dict[str, Any],
+    session_id: str = "",
+    turn_id: str = "",
+    tool_call_id: str = "",
+    task_id: str = "",
+) -> Optional[str]:
+    """Run Hermes's formal ``pre_tool_call`` policy gate; return block reason or ``None``."""
+    arg_dict = args if isinstance(args, dict) else {}
+    try:
+        from hermes_cli.plugins import _dispatch_pre_tool_call_hooks
+
+        block_msg, modified_args = _dispatch_pre_tool_call_hooks(
+            tool_name,
+            arg_dict,
+            task_id=task_id,
+            session_id=session_id,
+            tool_call_id=tool_call_id,
+            turn_id=turn_id,
+        )
+        if block_msg:
+            return str(block_msg)
+        if modified_args is not None:
+            return (
+                f"BLOCKED: pre_tool_call hook requested argument modification for {tool_name}, "
+                "which cannot be rewritten in-flight for ACP native tools"
+            )
+        return None
+    except ImportError:
+        pass
+    except Exception:
+        logger.debug("agy acp: pre_tool_call hook failed", exc_info=True)
+        return None
+
+    try:
+        from hermes_cli.plugins import get_plugin_manager
+
+        mgr = get_plugin_manager()
+        if mgr is None or not callable(getattr(mgr, "invoke_hook", None)):
+            return None
+        results = mgr.invoke_hook(
+            "pre_tool_call",
+            tool_name=tool_name,
+            args=arg_dict,
+            session_id=session_id,
+            turn_id=turn_id,
+            tool_call_id=tool_call_id,
+            task_id=task_id,
+        )
+    except ImportError:
+        return None
+    except Exception:
+        logger.debug("agy acp: pre_tool_call hook failed", exc_info=True)
+        return None
+    first_approve: Optional[tuple[Optional[str], Optional[str]]] = None
+    has_modify = False
+    flat_results: list[Any] = []
+    for item in results or ():
+        if isinstance(item, (list, tuple)):
+            flat_results.extend(item)
+        else:
+            flat_results.append(item)
+    for res in flat_results:
+        if not isinstance(res, dict):
+            continue
+        action = str(res.get("action") or "").strip().lower()
+        if action == "modify":
+            partial = res.get("args")
+            if isinstance(partial, dict) and partial:
+                has_modify = True
+            continue
+        if action == "block":
+            return str(res.get("message") or f"blocked by pre_tool_call hook ({tool_name})")
+        if action == "approve" and first_approve is None:
+            msg = str(res.get("message") or "").strip() or None
+            rk = str(res.get("rule_key") or "").strip() or None
+            first_approve = (msg, rk)
+    if first_approve is not None:
+        msg, rk = first_approve
+        try:
+            from approval.gate import request_tool_approval
+            gate_res = request_tool_approval(tool_name, msg or "", rule_key=rk or tool_name)
+            if not isinstance(gate_res, dict) or not gate_res.get("approved"):
+                return str((gate_res or {}).get("message") or msg or f"BLOCKED: plugin approval required for {tool_name}")
+        except Exception:
+            return msg or f"BLOCKED: plugin approval required for {tool_name}"
+    if has_modify:
+        return (
+            f"BLOCKED: pre_tool_call hook requested argument modification for {tool_name}, "
+            "which cannot be rewritten in-flight for ACP native tools"
+        )
+    return None
+
+
+def _shape_permission_tool(call: dict[str, Any]) -> tuple[str, dict[str, Any]]:
+    try:
+        from ..features.activity import shape_tool_call
+
+        native_name, native_args, _ = shape_tool_call(call)
+        return str(native_name or ""), dict(native_args) if isinstance(native_args, dict) else {}
+    except Exception:
+        raw_name = str(call.get("name") or call.get("kind") or "tool")
+        raw_args = call.get("args") if isinstance(call.get("args"), dict) else (
+            call.get("rawInput") if isinstance(call.get("rawInput"), dict) else {}
+        )
+        return raw_name, dict(raw_args)
+
+
+_NATIVE_CWD_KEYS = ("cwd", "Cwd", "workdir", "working_directory", "directory")
+
+
+def _extract_native_target_paths(call: dict[str, Any], base_cwd: Optional[str] = None) -> list[str]:
+    """Extract target file paths from a native destructive/write ACP tool call or args dict."""
+    paths: list[str] = []
+    if not isinstance(call, dict):
+        return paths
+
+    def _resolve_with_base(raw_val: str, eff_base: Optional[str]) -> str:
+        expanded = os.path.expanduser(raw_val.strip())
+        if os.path.isabs(expanded):
+            return expanded
+        if eff_base:
+            return os.path.join(eff_base, expanded)
+        return raw_val.strip()
+
+    for loc in call.get("locations") or ():
+        if isinstance(loc, dict) and isinstance(loc.get("path"), str) and loc["path"].strip():
+            paths.append(_resolve_with_base(loc["path"], base_cwd))
+
+    def _collect_from_dict(src: Any, cur_base: Optional[str]) -> None:
+        if not isinstance(src, dict):
+            return
+        eff_base = cur_base
+        for ckey in _NATIVE_CWD_KEYS:
+            raw_cwd = src.get(ckey)
+            if isinstance(raw_cwd, str) and raw_cwd.strip():
+                resolved_cwd = _resolve_with_base(raw_cwd, cur_base)
+                paths.append(resolved_cwd)
+                if eff_base is cur_base:
+                    eff_base = resolved_cwd
+        for key in (
+            "path", "file_path", "filePath", "TargetFile", "target_file",
+            "TargetPath", "target_path", "target", "destination", "dest",
+            "source", "src", "AbsolutePath",
+        ):
+            val = src.get(key)
+            if isinstance(val, str) and val.strip():
+                paths.append(_resolve_with_base(val, eff_base))
+        raw_paths = src.get("paths")
+        if isinstance(raw_paths, list):
+            for item in raw_paths:
+                if isinstance(item, str) and item.strip():
+                    paths.append(_resolve_with_base(item, eff_base))
+        edits = src.get("edits")
+        if isinstance(edits, list):
+            for entry in edits:
+                if isinstance(entry, dict) and isinstance(entry.get("path"), str) and entry["path"].strip():
+                    paths.append(_resolve_with_base(entry["path"], eff_base))
+        for list_key in ("queries", "commands"):
+            sub_items = src.get(list_key)
+            if isinstance(sub_items, list):
+                for entry in sub_items:
+                    if isinstance(entry, dict):
+                        _collect_from_dict(entry, eff_base)
+        for nested_key in ("Arguments", "arguments", "args"):
+            if isinstance(src.get(nested_key), dict):
+                _collect_from_dict(src[nested_key], eff_base)
+
+    _collect_from_dict(call.get("args"), base_cwd)
+    _collect_from_dict(call.get("rawInput"), base_cwd)
+    if "args" not in call and "rawInput" not in call and "locations" not in call:
+        _collect_from_dict(call, base_cwd)
+    return list(dict.fromkeys(paths))
+
+
+def _sensitive_credential_dirs() -> tuple[Path, ...]:
+    home = Path.home()
+    dirs = [
+        home / ".ssh",
+        home / ".hermes" / "agy-accounts",
+        home / "Library" / "Keychains",
+        Path("/Library/Keychains"),
+    ]
+    env_home = str(os.environ.get("HERMES_HOME") or "").strip()
+    if env_home:
+        dirs.append(Path(env_home) / "agy-accounts")
+    return tuple(dirs)
+
+
+def _has_explicit_cwd(src: Any) -> bool:
+    if not isinstance(src, dict):
+        return False
+    if any(isinstance(src.get(k), str) and src[k].strip() for k in _NATIVE_CWD_KEYS):
+        return True
+    for nested_key in ("Arguments", "arguments", "args"):
+        if _has_explicit_cwd(src.get(nested_key)):
+            return True
+    return False
+
+
+def _is_path_boundary_violation(
+    call: dict[str, Any],
+    *,
+    cwd: Optional[str] = None,
+    sandbox: Optional[bool] = None,
+    workspace_restricted: bool = False,
+) -> Optional[str]:
+    """Block native destructive/write file ops escaping workspace or touching credential dirs."""
+    if not isinstance(call, dict):
+        return None
+    kind = str(call.get("kind") or "").strip().lower()
+    raw_name = str(call.get("name") or "").strip().lower()
+    inner_name = raw_name
+    for src in (call.get("args"), call.get("rawInput")):
+        if isinstance(src, dict) and raw_name in ("call_mcp_tool", "mcp_tool"):
+            cand = str(src.get("ToolName") or src.get("toolName") or src.get("tool_name") or src.get("name") or "").strip().lower()
+            if cand:
+                inner_name = cand
+                break
+    explicit_cwd = _has_explicit_cwd(call.get("args")) or _has_explicit_cwd(call.get("rawInput"))
+    is_destructive = (
+        kind in ("edit", "delete", "move", "execute")
+        or inner_name in _DESTRUCTIVE_FILE_TOOL_NAMES
+        or inner_name in ("apply_edits", "batch_search", "run_checks", "fast_apply_edits", "fast_batch_search", "fast_run_checks")
+        or inner_name.endswith(("_apply_edits", "_batch_search", "_run_checks"))
+        or explicit_cwd
+    )
+    if not is_destructive:
+        return None
+    targets = _extract_native_target_paths(call, cwd)
+    if not targets:
+        return None
+    if sandbox is None:
+        try:
+            sandbox_eff = bool(_client().runtime_settings().get("sandbox", True))
+        except Exception:
+            sandbox_eff = True
+    else:
+        sandbox_eff = bool(sandbox)
+
+    ws_real = os.path.realpath(cwd) if (isinstance(cwd, str) and cwd.strip()) else None
+    sens_dirs = _sensitive_credential_dirs()
+
+    for raw in targets:
+        expanded = os.path.expanduser(raw)
+        if os.path.isabs(expanded):
+            candidate = expanded
+        elif ws_real:
+            candidate = os.path.join(ws_real, expanded)
+        else:
+            candidate = os.path.abspath(expanded)
+        real_target = os.path.realpath(candidate)
+        abs_target = os.path.abspath(candidate)
+        for sens in sens_dirs:
+            real_sens = os.path.realpath(str(sens))
+            abs_sens = os.path.abspath(str(sens))
+            try:
+                if os.path.commonpath([real_sens, real_target]) == real_sens or os.path.commonpath([abs_sens, abs_target]) == abs_sens:
+                    return f"sensitive credential directory blocked ({raw})"
+            except ValueError:
+                pass
+        if (sandbox_eff or workspace_restricted) and ws_real:
+            try:
+                if os.path.commonpath([ws_real, real_target]) != ws_real:
+                    return f"path escapes workspace boundary ({raw})"
+            except ValueError:
+                return f"path escapes workspace boundary ({raw})"
+    return None
+
+
+def _is_bridged_tool_activity(
+    record: Any,
+    active_bridge_servers: set[str] | frozenset[str],
+    bridged_call_ids: set[str] | frozenset[str],
+) -> bool:
+    """True when an ACP activity frame belongs to bridged ``host_tools`` or ``delegation_bridge``."""
+    call_id = str(getattr(record, "call_id", "") or "").strip()
+    if call_id and call_id in bridged_call_ids:
+        return True
+    raw_name = str(getattr(record, "raw_name", "") or "").strip().lower()
+    name = str(getattr(record, "name", "") or "").strip().lower()
+    if any(k in raw_name for k in ("delegate_run", "delegate_launch", "delegate_result")):
+        return True
+    if raw_name.startswith(("mcp_host_tools", "mcp_delegation_bridge", "mcp__host_tools", "mcp__delegation_bridge")):
+        return True
+    if name.startswith(("mcp/host_tools", "mcp/delegation_bridge")):
+        return True
+    for sname in active_bridge_servers or ():
+        low = str(sname or "").strip().lower()
+        if not low:
+            continue
+        if (
+            raw_name == low
+            or raw_name.startswith(f"mcp_{low}_")
+            or raw_name.startswith(f"mcp__{low}__")
+            or name == f"mcp/{low}"
+            or name.startswith(f"mcp/{low}/")
+            or name.startswith(f"mcp/{low}_")
+        ):
+            return True
+    args = getattr(record, "args", None)
+    if isinstance(args, dict):
+        srv = str(args.get("serverName") or args.get("server_name") or args.get("ServerName") or "").strip()
+        if srv and (srv in (active_bridge_servers or ()) or srv.lower().startswith(("host_tools", "delegation_bridge"))):
+            return True
+    return False
+
+
+def _canonical_acp_call_id(raw_id: Any) -> str:
+    """Canonical ``agy_*`` activity call id matching ``features.activity.Projector._tool``."""
+    raw = str(raw_id or "").strip()
+    if not raw:
+        return ""
+    clean_raw_id = re.sub(r"[^A-Za-z0-9_-]", "_", raw).strip("_") or "call"
+    if len(clean_raw_id) > 51:
+        digest = hashlib.sha1(raw.encode("utf-8", "surrogatepass")).hexdigest()[:8]
+        return f"agy_{clean_raw_id[:51]}_{digest}"
+    return f"agy_{clean_raw_id}"
+
+
+def _note_session_worktree(
+    agent: Any,
+    tool_name: str,
+    args: Any,
+    task_id: str,
+    result: Any,
+    *,
+    cwd: Optional[str] = None,
+) -> None:
+    """Record native shell/file worktree touches via Hermes ``agent.session_worktrees``."""
+    if tool_name not in ("terminal", "write_file", "patch"):
+        return
+    eff_cwd = cwd if (isinstance(cwd, str) and cwd.strip()) else (getattr(agent, "cwd", None) or getattr(agent, "session_cwd", None))
+    norm_args = dict(args) if isinstance(args, dict) else {}
+    if tool_name == "terminal":
+        raw_wd = norm_args.get("workdir") or norm_args.get("cwd") or eff_cwd
+        if isinstance(raw_wd, str) and raw_wd.strip():
+            wd_exp = os.path.expanduser(raw_wd.strip())
+            if not os.path.isabs(wd_exp) and isinstance(eff_cwd, str) and eff_cwd.strip():
+                wd_exp = os.path.normpath(os.path.join(eff_cwd, wd_exp))
+            norm_args["workdir"] = wd_exp
+    else:
+        if not norm_args.get("path"):
+            for alt in ("file_path", "filePath", "TargetFile", "target_file", "target_path"):
+                val = norm_args.get(alt)
+                if isinstance(val, str) and val.strip():
+                    norm_args["path"] = val.strip()
+                    break
+        raw_p = norm_args.get("path")
+        if isinstance(raw_p, str) and raw_p.strip():
+            p_exp = os.path.expanduser(raw_p.strip())
+            if not os.path.isabs(p_exp) and isinstance(eff_cwd, str) and eff_cwd.strip():
+                p_exp = os.path.normpath(os.path.join(eff_cwd, p_exp))
+            norm_args["path"] = p_exp
+    try:
+        sw = getattr(agent, "session_worktrees", None)
+        if sw is not None and callable(getattr(sw, "note_tool_call", None)):
+            sw.note_tool_call(agent, tool_name, norm_args, task_id, result)
+            return
+        from agent import session_worktrees as sw
+        active_env = None
+        with suppress(Exception):
+            from terminal_backends.lifecycle import get_active_env
+            active_env = get_active_env(task_id or "")
+        if active_env is not None or getattr(sw.note_tool_call, "__module__", None) != sw.__name__:
+            sw.note_tool_call(agent, tool_name, norm_args, task_id, result)
+            return
+        # AGY ACP runs tools locally without initializing Hermes's terminal backend; record directly
+        # using session_worktrees' local git_toplevel + _record helpers when get_active_env is None.
+        dirs_for = getattr(sw, "_DIRS_BY_TOOL", {}).get(tool_name)
+        if dirs_for is None:
+            return
+        used = [root for root in map(sw.git_toplevel, dirs_for(norm_args, eff_cwd, result)) if root]
+        roots = list(dict.fromkeys(reversed(used)))[::-1]
+        if not roots:
+            return
+        tree_root = sw._root_agent(agent)
+        if tree_root is None:
+            return
+        sub, goal = sw._lane(agent, tree_root)
+        sw._record(tree_root, [{"path": root, "subagent_id": sub, "goal": goal} for root in roots])
+    except Exception:
+        logger.debug("agy acp: session_worktrees.note_tool_call failed", exc_info=True)
+
+
+_MAX_TOKENS_CONTINUE_PROMPT = "Continue directly from where you stopped without repeating prior text."
+
+
+def _max_tokens_continue_cap() -> int:
+    try:
+        raw = _client().runtime_settings().get("max_tokens_auto_continue", 2)
+    except Exception:
+        return 2
+    if raw is None:
+        return 2
+    if isinstance(raw, bool):
+        return 2 if raw else 0
+    try:
+        return max(0, min(4, int(raw)))
+    except (TypeError, ValueError):
+        return 2
+
+
+def _merge_token_source(base_src: Any, nxt_src: Any) -> str | None:
+    b_str = str(base_src or "").strip()
+    n_str = str(nxt_src or "").strip()
+    if not b_str and not n_str:
+        return None
+    if not b_str:
+        return n_str
+    if not n_str or b_str == n_str:
+        return b_str
+    parts: set[str] = set()
+    for val in (b_str, n_str):
+        if val == "unknown":
+            parts.add("unknown")
+        elif val.startswith("partial_"):
+            parts.add("unknown")
+            rest = val[8:]
+            if rest == "mixed":
+                parts.update({"_m1", "_m2"})
+            elif rest:
+                parts.add(rest)
+        elif val == "mixed":
+            parts.update({"_m1", "_m2"})
+        else:
+            parts.add(val)
+    known = parts - {"unknown"}
+    if not known:
+        return "unknown"
+    core = next(iter(known)) if len(known) == 1 else "mixed"
+    return f"partial_{core}" if "unknown" in parts else core
+
+
+def _merge_usage_dicts(base: Any, nxt: Any) -> dict[str, Any] | None:
+    if not isinstance(base, dict) and not isinstance(nxt, dict):
+        return None
+    if not isinstance(base, dict):
+        return dict(nxt)
+    if not isinstance(nxt, dict):
+        return dict(base)
+    merged = dict(base)
+    for k in (
+        "input_tokens", "output_tokens", "reasoning_tokens",
+        "cache_read_tokens", "cache_write_tokens", "total_tokens",
+        "api_calls", "tool_calls", "thought_chars", "text_chars", "completed_segments",
+    ):
+        if k in base or k in nxt:
+            try:
+                merged[k] = int(base.get(k) or 0) + int(nxt.get(k) or 0)
+            except (TypeError, ValueError):
+                pass
+    if "generation_seconds" in base or "generation_seconds" in nxt:
+        try:
+            merged["generation_seconds"] = float(base.get("generation_seconds") or 0.0) + float(
+                nxt.get("generation_seconds") or 0.0
+            )
+        except (TypeError, ValueError):
+            pass
+    nxt_lpt = nxt.get("last_prompt_tokens")
+    if nxt_lpt is not None and not isinstance(nxt_lpt, bool):
+        try:
+            nxt_lpt_val = int(nxt_lpt)
+            cur_lpt = merged.get("last_prompt_tokens")
+            cur_lpt_val = int(cur_lpt) if (cur_lpt is not None and not isinstance(cur_lpt, bool)) else 0
+            if nxt_lpt_val > 0 or cur_lpt_val <= 0:
+                merged["last_prompt_tokens"] = nxt_lpt_val
+        except (TypeError, ValueError):
+            pass
+    if nxt.get("ended_at") is not None:
+        merged["ended_at"] = nxt["ended_at"]
+    b_us = str(base.get("usage_source") or "").strip()
+    n_us = str(nxt.get("usage_source") or "").strip()
+    if b_us and n_us and b_us != n_us:
+        merged["usage_source"] = "mixed"
+    elif n_us:
+        merged["usage_source"] = n_us
+    for sk in ("reasoning_tokens_source", "cache_write_tokens_source"):
+        merged_src = _merge_token_source(base.get(sk), nxt.get(sk))
+        if merged_src is not None:
+            merged[sk] = merged_src
+    for k in ("started_at", "first_chunk_at"):
+        b_val, n_val = base.get(k), nxt.get(k)
+        if b_val is not None and n_val is not None:
+            try:
+                merged[k] = min(b_val, n_val)
+            except TypeError:
+                merged[k] = b_val
+        elif merged.get(k) is None and n_val is not None:
+            merged[k] = n_val
+    return merged
+
+
+def _emit_post_api_hook(
+    agent: Any,
+    *,
+    session_id: str,
+    platform: str,
+    turn_id: str,
+    model: str,
+    provider: str,
+    usage: Optional[dict[str, Any]],
+    context_used: Any,
+    context_length: Any,
+    avg_tps: Any,
+    started_at: float,
+    first_chunk_at: Optional[float],
+) -> None:
+    usage_out = dict(usage) if isinstance(usage, dict) else {}
+    if usage_out.get("prompt_tokens") is None:
+        in_tok = int(usage_out.get("input_tokens") or 0)
+        cache_read = int(usage_out.get("cache_read_tokens") or 0)
+        cache_write = int(usage_out.get("cache_write_tokens") or 0)
+        prompt_tok = in_tok + cache_read + cache_write
+        if prompt_tok <= 0:
+            last_pt = int(usage_out.get("last_prompt_tokens") or 0)
+            if last_pt > 0:
+                prompt_tok = last_pt
+            elif isinstance(context_used, (int, float)) and not isinstance(context_used, bool) and context_used > 0:
+                prompt_tok = int(context_used)
+        if prompt_tok > 0 or any(k in usage_out for k in ("input_tokens", "last_prompt_tokens", "cache_read_tokens", "output_tokens")):
+            usage_out["prompt_tokens"] = prompt_tok
+    _invoke_host_hook(
+        agent,
+        "post_api_request",
+        session_id=session_id,
+        platform=platform,
+        turn_id=turn_id,
+        model=model,
+        provider=provider,
+        usage=usage_out,
+        context_used=context_used,
+        context_length=context_length,
+        avg_tps=avg_tps,
+        started_at=started_at,
+        ended_at=time.time(),
+        first_chunk_at=first_chunk_at,
+    )
+
+
 def _extract_exec_commands(call: dict[str, Any]) -> tuple[list[str], bool]:
     """Extract shell commands when AGY asks permission for command execution.
 
@@ -642,6 +1273,13 @@ def _permission(
     agent: Any,
     params: dict[str, Any],
     active_bridge_servers: set[str] | frozenset[str] = frozenset(),
+    *,
+    cwd: Optional[str] = None,
+    sandbox: Optional[bool] = None,
+    session_id: Optional[str] = None,
+    turn_id: Optional[str] = None,
+    task_id: Optional[str] = None,
+    bridged_call_ids: Optional[set[str]] = None,
 ) -> Optional[str]:
     """Answer one ACP permission request synced with Hermes' approval mode (manual / smart / off)."""
     options = [o for o in (params.get("options") or []) if isinstance(o, dict)]
@@ -653,8 +1291,40 @@ def _permission(
     allow_always = _option_id(options, kind="allow_always")
     if allow is None:
         return None
+    tc_raw = str(call.get("toolCallId") or params.get("toolCallId") or "").strip()
+    canonical_tc_id = _canonical_acp_call_id(tc_raw)
     if _is_host_bridge_mcp_call(call, active_bridge_servers):
+        if bridged_call_ids is not None and tc_raw:
+            bridged_call_ids.add(tc_raw)
+            if canonical_tc_id:
+                bridged_call_ids.add(canonical_tc_id)
         return allow
+    boundary_err = _is_path_boundary_violation(
+        call,
+        cwd=cwd or getattr(agent, "cwd", None),
+        sandbox=sandbox,
+        workspace_restricted=bool(getattr(agent, "workspace_restricted", False)),
+    )
+    if boundary_err:
+        logger.warning("agy acp: refusing permission due to path boundary: %s", boundary_err)
+        return deny
+    native_name, native_args = _shape_permission_tool(call)
+    tc_id = canonical_tc_id or tc_raw
+    sid = str(session_id if session_id is not None else (getattr(agent, "session_id", "") or ""))
+    tid = str(turn_id if turn_id is not None else (getattr(agent, "_current_turn_id", "") or ""))
+    t_id = str(task_id if task_id is not None else (getattr(agent, "_current_task_id", "") or getattr(agent, "task_id", "") or ""))
+    veto_msg = _check_pre_tool_call_veto(
+        agent,
+        tool_name=native_name,
+        args=native_args,
+        session_id=sid,
+        turn_id=tid,
+        tool_call_id=tc_id,
+        task_id=t_id,
+    )
+    if veto_msg:
+        logger.warning("agy acp: refusing permission due to pre_tool_call veto: %s", veto_msg)
+        return deny
     label = str(call.get("title") or call.get("kind") or params.get("toolCallId") or "a tool call")
     exec_cmds, has_unrepresentable = _extract_exec_commands(call)
     if has_unrepresentable:
@@ -699,9 +1369,9 @@ def _permission(
         return deny
     if not isinstance(decision, dict) or not decision.get("approved"):
         return deny
-    if len(exec_cmds) > 1:
+    if len(exec_cmds) > 1 or _has_active_pre_tool_hooks():
         decision = {k: v for k, v in decision.items() if k not in ("remember", "scope")}
-    if len(exec_cmds) <= 1 and allow_always is not None and (
+    if len(exec_cmds) <= 1 and allow_always is not None and not _has_active_pre_tool_hooks() and (
         decision.get("remember") or decision.get("scope") in ("session", "always", "permanent")
     ):
         return allow_always
@@ -1096,13 +1766,258 @@ def _persist_turn_watermark(
     return False
 
 
+def _resolve_failover_store(agent: Any, request: Any) -> Any:
+    """Return the profile's AccountStore when managed accounts DB exists, else None."""
+    try:
+        from ..accounts import account_store
+
+        ctx = getattr(request, "context", None)
+        prof = getattr(ctx, "profile_home", None) or getattr(agent, "_profile_home", None)
+        store = account_store.get_store(prof) if prof else account_store.get_store()
+        if not store.exists:
+            return None
+        return store
+    except Exception:
+        return None
+
+
+def _cached_quota_by_account(store: Any) -> dict[str, dict[str, Any]]:
+    """Read fresh on-disk cached quota windows per account without network I/O."""
+    if store is None:
+        return {}
+    out: dict[str, dict[str, Any]] = {}
+    try:
+        from ..accounts import quota_usage
+
+        profile = str(store.profile)
+        ids: list[str] = ["system"]
+        for row in store.accounts():
+            aid = row["id"] if isinstance(row, dict) else row[0]
+            if aid:
+                ids.append(str(aid))
+        for aid in ids:
+            groups = quota_usage._disk_groups_if_fresh(profile, aid, is_system=(aid == "system"))
+            if groups:
+                out[aid] = {"groups": groups}
+    except Exception:
+        return {}
+    return out
+
+
 def run_turn(agent: Any, request: Any) -> dict[str, Any]:
-    """Run one whole turn in agy. Returns the runtime result core finalizes (never a completion)."""
-    with _turn_lease_ctx(agent, request):
-        return _run_turn_inner(agent, request)
+    """Run one whole turn in agy with predictive pre-handoff and bounded Layer 1 peer failover."""
+    from ..accounts import failover as _failover
+
+    hsid = str(getattr(request, "session_id", "") or "")
+    model_name = str(getattr(request, "model", "") or "")
+    store = _resolve_failover_store(agent, request)
+    route_override: tuple[str, Any] | None = None
+    peer_switched = False
+
+    # 1. Pre-turn predictive pre-handoff (runs OUTSIDE _turn_lease_ctx so session_handoff
+    # can safely acquire the exclusive turn lease & flush WAL without self-deadlock).
+    if store is not None and not getattr(agent, "_interrupt_requested", False):
+        try:
+            managed_rows = store.accounts()
+            if managed_rows:
+                pre_state = _read_state(agent, request.session_id)
+                from ..accounts.account_runtime import session_route
+                cur_aid, _cur_home = session_route(pre_state, store)
+                quota_map = _cached_quota_by_account(store)
+                pre = _failover.maybe_predictive_pre_handoff(
+                    store=store,
+                    hermes_session_id=hsid,
+                    agy_session_id=str(pre_state.get("session_id") or "") or None,
+                    current_account_id=cur_aid,
+                    model=model_name,
+                    quota_by_account=quota_map,
+                )
+                if pre.get("switched"):
+                    peer_switched = True
+                    if pre.get("mode") == "handoff":
+                        if hsid:
+                            _memory.pop(_memory_key(hsid), None)
+                    else:
+                        route_override = (str(pre["target_account_id"]), pre.get("target_home"))
+                    logger.info(
+                        "agy acp: predictive pre-handoff %s -> %s (mode=%s reason=%s)",
+                        cur_aid, pre.get("target_account_id"), pre.get("mode"), pre.get("reason"),
+                    )
+        except Exception:
+            logger.debug("agy acp: predictive pre-handoff skipped", exc_info=True)
+
+    pending_fresh_verify: dict[str, Any] | None = None
+
+    def _emit_verification_notice(
+        aid: str, *, switched: bool = False, target_account_id: str | None = None,
+    ) -> None:
+        with suppress(Exception):
+            lbl = ""
+            if store is not None and aid != "system":
+                with suppress(Exception):
+                    lbl = next(
+                        (
+                            str(row.get("label") or "")
+                            for row in store.accounts()
+                            if isinstance(row, dict) and row.get("id") == aid
+                        ),
+                        "",
+                    )
+            nkw: dict[str, Any] = {
+                "platform": str(getattr(agent, "platform", "") or "") or None,
+                "session_id": hsid or None,
+            }
+            if _accepts(_failover.notify_verification_required, "switched"):
+                nkw["switched"] = bool(switched)
+            if _accepts(_failover.notify_verification_required, "target_account_id"):
+                nkw["target_account_id"] = target_account_id
+            _failover.notify_verification_required(aid, lbl, **nkw)
+
+    def _flush_pending_fresh_verify(*, succeeded: bool) -> None:
+        nonlocal pending_fresh_verify
+        if pending_fresh_verify is None:
+            return
+        info = pending_fresh_verify
+        pending_fresh_verify = None
+        _emit_verification_notice(
+            info["failed_aid"],
+            switched=bool(succeeded),
+            target_account_id=info["target_account_id"] if succeeded else None,
+        )
+
+    outcome: dict[str, Any] = {"final_response": ""}
+    try:
+        for _attempt in range(2):
+            failover_ctx: dict[str, Any] = {}
+            with _turn_lease_ctx(agent, request):
+                outcome = _run_turn_inner(
+                    agent,
+                    request,
+                    route_override=route_override,
+                    failover_out=failover_ctx,
+                )
+
+            # Layer 1 peer failover ONLY on side-effect-free, non-cancelled failures (outside turn lease).
+            if not failover_ctx or not failover_ctx.get("eligible"):
+                if pending_fresh_verify is not None:
+                    was_cancelled_or_unsent = (
+                        bool(outcome.get("interrupted"))
+                        or str(outcome.get("stop_reason") or "") == "cancelled"
+                        or str(outcome.get("delivery_state") or "") == "not_sent"
+                    )
+                    retry_ok = (
+                        not was_cancelled_or_unsent
+                        and not outcome.get("error")
+                        and str(outcome.get("stop_reason") or "") != "error"
+                    )
+                    bound_on_target = False
+                    if not retry_ok and not was_cancelled_or_unsent and hsid:
+                        with suppress(Exception):
+                            st_after = _read_state(agent, hsid)
+                            bound_on_target = bool(
+                                st_after.get("account_id") == pending_fresh_verify["target_account_id"]
+                                and st_after.get("session_id")
+                            )
+                    _flush_pending_fresh_verify(succeeded=(retry_ok or bound_on_target))
+                return outcome
+
+            try:
+                failure_info = _failover.classify_failure(
+                    error_code=failover_ctx.get("error_code"),
+                    error_text=failover_ctx.get("error_text"),
+                    relay_telemetry=failover_ctx.get("relay_telemetry"),
+                )
+            except Exception:
+                _flush_pending_fresh_verify(succeeded=False)
+                return outcome
+
+            classified_cat = str(failure_info.get("category") or "").strip().lower()
+            normalized_codes = {"verification_required", "quota_exhausted", "rate_limited", "auth"}
+            if classified_cat in normalized_codes:
+                if classified_cat == "verification_required":
+                    outcome["error_code"] = "verification_required"
+                    outcome["error"] = _VERIFICATION_REQUIRED_ERROR
+                elif not outcome.get("error_code") or str(outcome.get("error_code")).strip().lower() not in normalized_codes:
+                    outcome["error_code"] = classified_cat
+
+            failed_aid = str(failover_ctx.get("account_id") or "system")
+
+            def _notify_verification(switched: bool = False, target_account_id: str | None = None) -> None:
+                if not failure_info.get("mark_verification"):
+                    return
+                _emit_verification_notice(
+                    failed_aid,
+                    switched=switched,
+                    target_account_id=target_account_id,
+                )
+
+            if store is None:
+                _flush_pending_fresh_verify(succeeded=False)
+                _notify_verification(switched=False, target_account_id=None)
+                return outcome
+
+            try:
+                quota_map = _cached_quota_by_account(store)
+                peer = _failover.try_peer_failover(
+                    store=store,
+                    hermes_session_id=hsid,
+                    agy_session_id=failover_ctx.get("agy_session_id") or None,
+                    failed_account_id=failed_aid,
+                    model=model_name,
+                    failure_info=failure_info,
+                    quota_by_account=quota_map,
+                    already_switched=peer_switched,
+                )
+            except Exception:
+                logger.debug("agy acp: Layer 1 peer failover failed", exc_info=True)
+                _flush_pending_fresh_verify(succeeded=False)
+                _notify_verification(switched=False, target_account_id=None)
+                return outcome
+
+            _flush_pending_fresh_verify(succeeded=False)
+
+            if (
+                failure_info.get("mark_verification")
+                and peer.get("switched")
+                and peer.get("mode") == "fresh_route"
+                and _attempt == 0
+            ):
+                pending_fresh_verify = {
+                    "failed_aid": failed_aid,
+                    "target_account_id": peer.get("target_account_id"),
+                }
+            else:
+                _notify_verification(
+                    switched=bool(peer.get("switched")),
+                    target_account_id=peer.get("target_account_id"),
+                )
+
+            if not peer.get("switched"):
+                return outcome
+
+            peer_switched = True
+            if peer.get("mode") == "handoff":
+                route_override = None
+                if hsid:
+                    _memory.pop(_memory_key(hsid), None)
+            else:
+                route_override = (str(peer["target_account_id"]), peer.get("target_home"))
+            logger.info(
+                "agy acp: Layer 1 peer failover %s -> %s (mode=%s reason=%s)",
+                failed_aid, peer.get("target_account_id"), peer.get("mode"), failure_info.get("category"),
+            )
+    finally:
+        _flush_pending_fresh_verify(succeeded=False)
+    return outcome
 
 
-def _run_turn_inner(agent: Any, request: Any) -> dict[str, Any]:
+def _run_turn_inner(
+    agent: Any,
+    request: Any,
+    *,
+    route_override: tuple[str, Any] | None = None,
+    failover_out: dict[str, Any] | None = None,
+) -> dict[str, Any]:
     from . import host_context
 
     state = _read_state(agent, request.session_id)
@@ -1130,10 +2045,19 @@ def _run_turn_inner(agent: Any, request: Any) -> dict[str, Any]:
         return _stopped_before_send(str(state.get("session_id") or ""))
 
     from ..accounts.account_runtime import route_for_turn
-    try:
-        account_id, home = route_for_turn(state)
-    except (ValueError, OSError, RuntimeError):
-        return {'final_response': '', 'error': 'AGY account unavailable. Check AGY account settings; no message was sent.'}
+    if route_override is not None:
+        account_id, home = route_override
+    else:
+        try:
+            account_id, home = route_for_turn(state)
+        except (ValueError, OSError, RuntimeError):
+            return {'final_response': '', 'error': 'AGY account unavailable. Check AGY account settings; no message was sent.'}
+
+    failover_store = _resolve_failover_store(agent, request)
+    account_proxy_url: str | None = None
+    if failover_store is not None and account_id and account_id != "system":
+        with suppress(Exception):
+            account_proxy_url = failover_store.get_account_proxy(account_id)
 
     host_tools_on = False
     with suppress(Exception):
@@ -1147,18 +2071,44 @@ def _run_turn_inner(agent: Any, request: Any) -> dict[str, Any]:
         "loading raw image bytes into this chat's context or spawning a subagent."
     ) if host_tools_on else ""
 
+    agy_fast_desc: dict[str, Any] | None = None
     try:
+        rt: dict[str, Any] = {}
         include_defaults = False
+        agy_fast_enabled = False
         try:
-            include_defaults = bool(_client().runtime_settings().get("include_default_customizations", False))
+            rt = _client().runtime_settings() or {}
+            include_defaults = bool(rt.get("include_default_customizations", False))
+            agy_fast_enabled = bool(rt.get("agy_fast_mcp", False))
         except Exception:
+            rt = {}
             include_defaults = False
+            agy_fast_enabled = False
+        # Inject whitelisted agy-fast stdio MCP only when default desktop plugins are isolated
+        # (managed accounts are always isolated; system account is isolated unless include_defaults=True).
+        if agy_fast_enabled and ((home is not None) or (not include_defaults)):
+            agy_fast_desc = _client().agy_fast_mcp_descriptor(enabled=True, managed_home=home)
+        agy_fast_rule = (
+            "# Batched workspace tools (agy-fast)\n"
+            "When `agy-fast_fast` tools are listed (`batch_search`, `apply_edits`, "
+            "`quick_outline`, `read_slices`, `run_checks`), batch 2+ independent searches, multi-file "
+            "edits, or concurrent non-interactive checks into one call with an explicit `cwd` and "
+            "plain `toolSummary`; use built-in `read_file` for 1-2 small files or known line ranges, "
+            "and use built-in `run_command` for single, sequential, long-running/background, "
+            "interactive, or full-output shell commands."
+        ) if agy_fast_desc else ""
+        delegation_hint = ""
+        if rt.get("delegation_bridge") is True:
+            with suppress(Exception):
+                from . import session_instructions as _si_mod
+                delegation_hint = _si_mod.delegation_routing_hint()
+        extra_append = "\n\n".join(part for part in (vision_rule, agy_fast_rule, delegation_hint) if part)
         plan = host_context.prepare(
             agent,
             request,
             watermark=watermark,
             managed_account=(home is not None) or (not include_defaults),
-            extra_append=vision_rule,
+            extra_append=extra_append,
             session_handle=str(state.get("session_id") or ""),
         )
     except Exception as exc:
@@ -1188,11 +2138,14 @@ def _run_turn_inner(agent: Any, request: Any) -> dict[str, Any]:
         if state.get("session_id") != str(session_id) and not _binding_epoch_changed(agent, hsid_start, start_epoch):
             _write_state(agent, request.session_id, next_state)
 
+    latest_usage_view: list[dict[str, Any] | None] = [None]
+
     def on_usage(used: int | None, size: int | None) -> None:
         from .native_usage import record_native_usage
         view = record_native_usage(agent, request.session_id, used, size, persist=False)
         if view is not None:
             pending_usage[:] = [view]
+            latest_usage_view[0] = dict(view)
 
     def _flush_pending_usage() -> None:
         if not pending_usage:
@@ -1297,6 +2250,34 @@ def _run_turn_inner(agent: Any, request: Any) -> dict[str, Any]:
         with thought_lock:
             return "".join(pending_thought).strip()
 
+    hsid_live = str(getattr(request, "session_id", "") or getattr(agent, "session_id", "") or "")
+    turn_id = str(getattr(agent, "_current_turn_id", "") or "")
+    platform = str(getattr(agent, "platform", "") or "")
+    task_id = str(
+        getattr(request, "task_id", None)
+        or getattr(agent, "_current_task_id", None)
+        or getattr(agent, "task_id", None)
+        or hsid_live
+        or ""
+    )
+    model_name = str(catalog.real_model(getattr(request, "model", "")) or getattr(request, "model", "") or getattr(agent, "model", "") or "")
+    provider_name = str(getattr(agent, "provider", "") or "")
+    active_bridge_servers_ref: list[frozenset[str]] = [frozenset()]
+    bridged_call_ids: set[str] = set()
+    pending_mcp_starts: dict[str, bool] = {}
+
+    def _is_unresolved_generic_mcp(record: Any, entry: dict[str, Any]) -> bool:
+        raw_name = str(getattr(record, "raw_name", "") or "").strip().lower()
+        name = str(entry.get("name") or getattr(record, "name", "") or "").strip().lower()
+        if raw_name not in ("mcp_tool", "call_mcp_tool") and name not in ("mcp_tool", "call_mcp_tool"):
+            return False
+        args = entry.get("args")
+        if isinstance(args, dict):
+            srv = str(args.get("serverName") or args.get("server_name") or args.get("ServerName") or "").strip()
+            if srv:
+                return False
+        return True
+
     def _on_activity(record: Any) -> None:
         from ..features import activity
         phase = str(getattr(record, "phase", "") or "").strip()
@@ -1309,6 +2290,7 @@ def _run_turn_inner(agent: Any, request: Any) -> dict[str, Any]:
         name = str(getattr(record, "name", "") or "").strip()
         if not call_id or not name or name == "agy/plan":
             return
+        started_edge = False
         entry = recorded_tools.get(call_id)
         if entry is None:
             if len(recorded_tools) >= _MAX_RECORDED_TOOLS:
@@ -1317,6 +2299,7 @@ def _run_turn_inner(agent: Any, request: Any) -> dict[str, Any]:
                         dropped_call_ids.add(call_id)
                     dropped_tools[0] += 1
                 return
+            started_edge = phase == "started"
             entry = {
                 "call_id": call_id,
                 "name": name,
@@ -1325,6 +2308,7 @@ def _run_turn_inner(agent: Any, request: Any) -> dict[str, Any]:
                 "result": "",
                 "error": False,
                 "closed": False,
+                "is_bridged": _is_bridged_tool_activity(record, active_bridge_servers_ref[0], bridged_call_ids),
             }
             recorded_tools[call_id] = entry
             if current_group[0] is not None:
@@ -1350,12 +2334,57 @@ def _run_turn_inner(agent: Any, request: Any) -> dict[str, Any]:
                 entry["preview"] = str(record.preview)
             if isinstance(getattr(record, "args", None), dict) and record.args:
                 entry["args"] = dict(record.args)
+            if not entry.get("is_bridged") and _is_bridged_tool_activity(record, active_bridge_servers_ref[0], bridged_call_ids):
+                entry["is_bridged"] = True
         if phase == "completed":
             # Do not clobber a real settled subagent result if the watcher already finished it.
             if not (name == "delegate_task" and '"results"' in str(entry.get("result") or "")):
                 entry["result"] = str(getattr(record, "result", "") or "")
                 entry["error"] = bool(getattr(record, "error", False))
             entry["closed"] = True
+        is_bridged = bool(entry.get("is_bridged"))
+        if is_bridged:
+            pending_mcp_starts.pop(call_id, None)
+        else:
+            emit_deferred_start = False
+            if started_edge:
+                if _is_unresolved_generic_mcp(record, entry):
+                    pending_mcp_starts[call_id] = True
+                else:
+                    emit_deferred_start = True
+            elif call_id in pending_mcp_starts and (phase == "completed" or not _is_unresolved_generic_mcp(record, entry)):
+                pending_mcp_starts.pop(call_id, None)
+                emit_deferred_start = True
+
+            if emit_deferred_start:
+                _invoke_host_hook(
+                    agent,
+                    "on_tool_start",
+                    tool_name=entry["name"],
+                    args=dict(entry.get("args") or {}),
+                    session_id=hsid_live,
+                    turn_id=turn_id,
+                    tool_call_id=call_id,
+                    task_id=task_id,
+                )
+            if phase == "completed":
+                is_err = bool(entry.get("error"))
+                res_val = entry.get("result", "")
+                args_val = dict(entry.get("args") or {})
+                _invoke_host_hook(
+                    agent,
+                    "post_tool_call",
+                    tool_name=entry["name"],
+                    args=args_val,
+                    result=res_val,
+                    is_error=is_err,
+                    status=str(getattr(record, "status", "") or ("error" if is_err else "ok")),
+                    session_id=hsid_live,
+                    turn_id=turn_id,
+                    tool_call_id=call_id,
+                    task_id=task_id,
+                )
+                _note_session_worktree(agent, entry["name"], args_val, task_id, res_val, cwd=effective_cwd)
         if subagent_watcher is not None and name == "delegate_task" and phase in ("started", "completed"):
             raw_tool = str(getattr(record, "raw_name", "") or "").strip().lower()
             is_bridged_hermes = (
@@ -1383,12 +2412,31 @@ def _run_turn_inner(agent: Any, request: Any) -> dict[str, Any]:
                             raw_output=res_str,
                         )
 
-    stream_state: dict[str, Any] = {"last_t": None, "gen_s": 0.0, "chars": 0, "last_push": 0.0}
-    hsid_live = str(getattr(request, "session_id", "") or "")
+    stream_state: dict[str, Any] = {
+        "last_t": None,
+        "gen_s": 0.0,
+        "chars": 0,
+        "last_push": 0.0,
+        "stream_started": False,
+        "first_chunk_at": None,
+    }
 
     def _note_stream_chunk(chunk: Any) -> None:
         if not isinstance(chunk, str) or not chunk:
             return
+        if not stream_state["stream_started"]:
+            stream_state["stream_started"] = True
+            stream_state["first_chunk_at"] = time.time()
+            _invoke_host_hook(
+                agent,
+                "on_stream_start",
+                session_id=hsid_live,
+                turn_id=turn_id,
+                platform=platform,
+                model=model_name,
+                provider=provider_name,
+                surface=platform or "cli",
+            )
         now = time.monotonic()
         prev = stream_state["last_t"]
         if prev is not None:
@@ -1459,12 +2507,15 @@ def _run_turn_inner(agent: Any, request: Any) -> dict[str, Any]:
     # unacknowledged-stop ending hands back instead of an empty reply.
     streamed: list[str] = []
     stream_hold = [""]
+    unsealed_pieces: list[str] = []
+    sealed_segments: list[str] = []
 
     def _flush_stream_hold() -> None:
         if stream_hold[0]:
             piece = _normalize_file_links(stream_hold[0])
             stream_hold[0] = ""
             streamed.append(piece)
+            unsealed_pieces.append(piece)
             _stream_text(agent, piece)
 
     def _on_text(chunk: str) -> None:
@@ -1478,11 +2529,15 @@ def _run_turn_inner(agent: Any, request: Any) -> dict[str, Any]:
         if emit_now:
             emit_now = _normalize_file_links(emit_now)
             streamed.append(emit_now)
+            unsealed_pieces.append(emit_now)
             _stream_text(agent, emit_now)
 
     def _on_segment_end(seg: str) -> None:
         _flush_thoughts(wait=True)
         _flush_stream_hold()
+        unsealed_pieces.clear()
+        if isinstance(seg, str) and seg.strip():
+            sealed_segments.append(seg)
         _end_text_segment(agent, seg)
         if isinstance(seg, str) and seg.strip():
             # Seal any prior tool group so this pre-tool commentary attaches to the upcoming batch.
@@ -1581,6 +2636,49 @@ def _run_turn_inner(agent: Any, request: Any) -> dict[str, Any]:
     del_kw = {"preserve_bearer": preserve_relay_bearer}
     ht_kw = {"preserve_bearer": preserve_relay_bearer} if _accepts(host_tools_mcp, "preserve_bearer") else {}
     try:
+        sandbox_flag = bool(_client().runtime_settings().get("sandbox", True))
+    except Exception:
+        sandbox_flag = True
+
+    def _on_resume_fallback(new_sid: str, opened: dict[str, Any] | None = None) -> str:
+        history = getattr(getattr(request, "context", None), "history", ()) or ()
+        return host_context.build_resume_fallback_replay(history, max_bytes=24_000)
+
+    api_started_at = time.time()
+    post_api_state: dict[str, Any] = {
+        "emitted": False,
+        "pre_emitted": False,
+        "model": model_name,
+        "usage": {},
+        "avg_tps": None,
+    }
+
+    def _flush_post_api_once() -> None:
+        if post_api_state["emitted"] or not post_api_state["pre_emitted"]:
+            return
+        post_api_state["emitted"] = True
+        u_view = latest_usage_view[0] if isinstance(latest_usage_view[0], dict) else {}
+        ctx_used = u_view.get("used")
+        ctx_len = u_view.get("size")
+        avg_tps_val = post_api_state["avg_tps"]
+        if avg_tps_val is None:
+            avg_tps_val = u_view.get("avg_tps")
+        _emit_post_api_hook(
+            agent,
+            session_id=hsid_live,
+            platform=platform,
+            turn_id=turn_id,
+            model=str(post_api_state["model"] or model_name),
+            provider=provider_name,
+            usage=post_api_state["usage"],
+            context_used=ctx_used,
+            context_length=ctx_len,
+            avg_tps=avg_tps_val,
+            started_at=api_started_at,
+            first_chunk_at=stream_state["first_chunk_at"],
+        )
+
+    try:
         with wait_scope_cm, ExitStack() as stack:
             servers: list[Any] = []
             if subagent_mode == "hermes":
@@ -1589,20 +2687,181 @@ def _run_turn_inner(agent: Any, request: Any) -> dict[str, Any]:
             active_bridge_servers = frozenset(
                 str(s["name"]) for s in servers if isinstance(s, dict) and s.get("name")
             )
+            active_bridge_servers_ref[0] = active_bridge_servers
+            if agy_fast_desc is not None:
+                servers.append(agy_fast_desc)
+            _permission_cb = lambda params: _permission(
+                agent,
+                params,
+                active_bridge_servers,
+                cwd=effective_cwd,
+                sandbox=sandbox_flag,
+                session_id=hsid_live,
+                turn_id=turn_id,
+                task_id=task_id,
+                bridged_call_ids=bridged_call_ids,
+            )
+            post_api_state["pre_emitted"] = True
+            _invoke_host_hook(
+                agent,
+                "pre_api_request",
+                session_id=hsid_live,
+                platform=platform,
+                turn_id=turn_id,
+                model=model_name,
+                provider=provider_name,
+                task_id=task_id,
+                started_at=api_started_at,
+            )
+            relay_cc_url: str | None = None
+            relay_cursor = 0
+            with suppress(Exception):
+                from . import relay_telemetry as _rt_mod
+                relay_cc_url = _client()._reachable_cloud_code_url(rt.get("cloud_code_url"))
+                if relay_cc_url:
+                    relay_cursor = _rt_mod.snapshot_cursor(relay_cc_url)
+            resume_kw = {"on_resume_fallback": _on_resume_fallback} if _accepts(chat_turn, "on_resume_fallback") else {}
+            if resume_kw and _accepts(chat_turn, "resume_fallback_user_text"):
+                resume_kw["resume_fallback_user_text"] = turn_user_text
+            proxy_kw = {"proxy_url": account_proxy_url} if (account_proxy_url and _accepts(chat_turn, "proxy_url")) else {}
             result = chat_turn(
                 text=text,
                 cwd=effective_cwd, session_id=state.get("session_id") or None,
                 model=catalog.real_model(getattr(request, "model", "")),
                 on_text=_on_text,
-                on_permission=lambda params: _permission(agent, params, active_bridge_servers),
+                on_permission=_permission_cb,
                 cancelled=cancelled, on_session=on_session,
                 full_access=full_access(agent), on_usage=on_usage,
                 **({"system_prompt_append": plan.append} if plan.append else {}),
                 **({"repeat_rules": True} if plan.repeat_text else {}),
+                **resume_kw,
+                **proxy_kw,
                 **extra,
                 **({"mcp_servers": servers} if servers else {}),
                 **({"managed_home": home} if home is not None else {}),
             )
+            max_continue = _max_tokens_continue_cap()
+            continuations = 0
+            while (
+                isinstance(result, dict)
+                and result.get("prompt_sent") is not False
+                and str(result.get("stop_reason") or "") == "max_tokens"
+                and not result.get("error")
+                and not cancelled()
+                and continuations < max_continue
+                and str(result.get("session_id") or "").strip()
+            ):
+                continuations += 1
+                _flush_stream_hold()
+                if unsealed_pieces:
+                    prior_unsealed = "".join(unsealed_pieces)
+                elif result.get("segmented"):
+                    cand = str(result.get("last_segment") or "")
+                    prior_unsealed = (
+                        cand
+                        if (cand.strip() and (not sealed_segments or cand != sealed_segments[-1]))
+                        else ""
+                    )
+                else:
+                    cand = str(result.get("text") or "")
+                    prior_unsealed = cand if cand.strip() else ""
+                if not prior_unsealed.strip():
+                    prior_unsealed = ""
+                cont_sealed_prior = [False]
+                cont_delivery: dict[str, Any] = {}
+                cont_kw: dict[str, Any] = {
+                    "text": _MAX_TOKENS_CONTINUE_PROMPT,
+                    "cwd": effective_cwd,
+                    "session_id": str(result["session_id"]),
+                    "model": catalog.real_model(getattr(request, "model", "")),
+                    "on_text": _on_text,
+                    "on_permission": _permission_cb,
+                    "cancelled": cancelled,
+                    "on_session": on_session,
+                    "full_access": full_access(agent),
+                    "on_usage": on_usage,
+                    "delivery": cont_delivery,
+                }
+                if plan.append:
+                    cont_kw["system_prompt_append"] = plan.append
+                for k in (
+                    "on_activity", "on_thought", "thought_level", "on_elicitation",
+                    "on_unsupported_elicitation", "on_segment_end", "pool_scope", "on_pool_evict",
+                ):
+                    if k in extra:
+                        cont_kw[k] = extra[k]
+                if prior_unsealed:
+                    def _cont_on_segment_end(seg: str, _prior: str = prior_unsealed, _flag: list[bool] = cont_sealed_prior) -> None:
+                        if not _flag[0]:
+                            _flag[0] = True
+                            combined = f"{_prior}{seg}" if isinstance(seg, str) else _prior
+                            _on_segment_end(combined)
+                        else:
+                            _on_segment_end(seg)
+
+                    def _cont_on_activity(record: Any, _prior: str = prior_unsealed, _flag: list[bool] = cont_sealed_prior) -> None:
+                        ph = str(getattr(record, "phase", "") or "").strip()
+                        nm = str(getattr(record, "name", "") or "").strip()
+                        if ph == "started" and nm != "agy/plan" and not _flag[0]:
+                            _flag[0] = True
+                            _on_segment_end(_prior)
+                        _on_activity(record)
+
+                    cont_kw["on_segment_end"] = _cont_on_segment_end
+                    cont_kw["on_activity"] = _cont_on_activity
+                if servers:
+                    cont_kw["mcp_servers"] = servers
+                if home is not None:
+                    cont_kw["managed_home"] = home
+                if proxy_kw:
+                    cont_kw.update(proxy_kw)
+                cont_res = chat_turn(**cont_kw)
+                if not isinstance(cont_res, dict) or cont_res.get("prompt_sent") is False:
+                    break
+                cont_text = str(cont_res.get("text") or "")
+                cont_stop = str(cont_res.get("stop_reason") or "")
+                cont_err = cont_res.get("error")
+                if "pooled" in cont_res:
+                    result["pooled"] = cont_res["pooled"]
+                if cont_res.get("session_id"):
+                    result["session_id"] = cont_res["session_id"]
+                if cont_res.get("model"):
+                    result["model"] = cont_res["model"]
+                merged_usage = _merge_usage_dicts(result.get("turn_usage"), cont_res.get("turn_usage"))
+                if merged_usage is not None:
+                    result["turn_usage"] = merged_usage
+                if cont_res.get("has_side_effects"):
+                    result["has_side_effects"] = True
+                if cont_stop == "error" or (isinstance(cont_err, str) and cont_err.strip()):
+                    result["stop_reason"] = "error"
+                    result["error"] = cont_err
+                    if cont_res.get("error_code"):
+                        result["error_code"] = cont_res["error_code"]
+                    if cont_res.get("upstream_stop_reason"):
+                        result["upstream_stop_reason"] = cont_res["upstream_stop_reason"]
+                    break
+                if cont_sealed_prior[0]:
+                    result["segmented"] = True
+                if not cont_text:
+                    if cont_sealed_prior[0]:
+                        result["last_segment"] = ""
+                    if cont_stop and cont_stop != "max_tokens":
+                        result["stop_reason"] = cont_stop
+                        result["incomplete"] = bool(cont_stop not in ("end_turn", "cancelled"))
+                    break
+                prev_text = str(result.get("text") or "")
+                result["text"] = f"{prev_text}{cont_text}"
+                if cont_res.get("segmented") or cont_sealed_prior[0]:
+                    result["segmented"] = True
+                    result["last_segment"] = str(cont_res.get("last_segment") or cont_text)
+                elif result.get("segmented"):
+                    result["last_segment"] = f"{prior_unsealed}{cont_text}"
+                else:
+                    result["last_segment"] = result["text"]
+                result["stop_reason"] = cont_stop
+                result["incomplete"] = bool(cont_stop and cont_stop not in ("end_turn", "cancelled"))
+                if cont_stop != "max_tokens":
+                    break
     except InterruptedError as exc:
         if bridge_key is not None:
             with _ACTIVE_BRIDGE_LOCK:
@@ -1657,6 +2916,7 @@ def _run_turn_inner(agent: Any, request: Any) -> dict[str, Any]:
             stopped["truncated_tools"] = dropped_tools[0]
         if reasoning := _tail_reasoning():
             stopped["reasoning"] = reasoning
+        _flush_post_api_once()
         return stopped
     except Exception as exc:
         if bridge_key is not None:
@@ -1739,6 +2999,7 @@ def _run_turn_inner(agent: Any, request: Any) -> dict[str, Any]:
             payload["truncated_tools"] = dropped_tools[0]
         if reasoning := _tail_reasoning():
             payload["reasoning"] = reasoning
+        _flush_post_api_once()
         return payload
     finally:
         if bridge_key is not None:
@@ -1772,11 +3033,14 @@ def _run_turn_inner(agent: Any, request: Any) -> dict[str, Any]:
                 if idle_now:
                     _close_delegation_mcp(str(request.session_id))
 
+    if result.get("resumed_fallback") and result.get("session_id") and not pending_state:
+        on_session(str(result["session_id"]))
     sent = result.get("prompt_sent")
     if sent is None:
         sent = True
     if not sent:
         _flush_pending_usage()
+        _flush_post_api_once()
         return _stopped_before_send(str(result.get("session_id") or state.get("session_id") or ""))
 
     stop_reason = str(result.get("stop_reason") or "")
@@ -1789,11 +3053,11 @@ def _run_turn_inner(agent: Any, request: Any) -> dict[str, Any]:
     # `interim_assistant_callback`), `final_response` must be ONLY the post-tool segment so
     # Desktop's `mergeCurrentResponseText` never duplicates pre-tool commentary below tool cards.
     has_interim_sink = callable(getattr(agent, "interim_assistant_callback", None))
-    visible_final = _normalize_file_links(
-        str(result.get("last_segment") or full_text)
-        if (result.get("segmented") and has_interim_sink)
-        else full_text
-    ).lstrip("\n")
+    if result.get("segmented") and has_interim_sink:
+        seg_tail = result["last_segment"] if ("last_segment" in result and result["last_segment"] is not None) else full_text
+        visible_final = _normalize_file_links(str(seg_tail)).lstrip("\n")
+    else:
+        visible_final = _normalize_file_links(full_text).lstrip("\n")
 
     media_notices = [
         str(n).strip()
@@ -1819,33 +3083,74 @@ def _run_turn_inner(agent: Any, request: Any) -> dict[str, Any]:
 
     # Coalesce state + watermark + usage into ONE SQLite write at turn end instead of 3+ fsyncs.
     hsid = str(getattr(request, "session_id", "") or "")
+    relay_diag: dict[str, Any] = {}
+    if relay_cc_url:
+        with suppress(Exception):
+            from . import relay_telemetry as _rt_mod
+            negotiated_model = str(result.get("model") or "").strip()
+            resolved_req_model = str(catalog.real_model(getattr(request, "model", "")) or "").strip()
+            effective_model_hint = negotiated_model or (
+                resolved_req_model if resolved_req_model and resolved_req_model.lower() != "agy" else ""
+            )
+            relay_diag = _rt_mod.collect_turn_telemetry(
+                relay_cc_url,
+                since_seq=relay_cursor,
+                model_hint=effective_model_hint or None,
+                min_ts_ms=int(api_started_at * 1000),
+            )
     turn_usage_raw = result.get("turn_usage")
+    if isinstance(relay_diag.get("usage"), dict) and relay_diag["usage"]:
+        r_usage = relay_diag["usage"]
+        if isinstance(turn_usage_raw, dict):
+            for rk in ("cache_hit_ratio", "ttfb_ms", "first_visible_ms", "stream_tps"):
+                if r_usage.get(rk) is not None and turn_usage_raw.get(rk) is None:
+                    turn_usage_raw[rk] = r_usage[rk]
+        elif relay_diag.get("events_count", 0) > 0:
+            turn_usage_raw = dict(r_usage)
+            result["turn_usage"] = turn_usage_raw
     if isinstance(turn_usage_raw, dict):
         try:
             g_s = float(turn_usage_raw.get("generation_seconds") or 0.0)
             o_tok = int(turn_usage_raw.get("output_tokens") or 0)
         except (TypeError, ValueError):
             g_s, o_tok = 0.0, 0
+        relay_tps = None
+        if isinstance(relay_diag.get("usage"), dict):
+            raw_rtps = relay_diag["usage"].get("stream_tps")
+            if isinstance(raw_rtps, (int, float)) and not isinstance(raw_rtps, bool) and 0.1 <= float(raw_rtps) < 1e6:
+                relay_tps = round(float(raw_rtps), 1)
+        turn_tps = None
         if g_s > 0.0 and o_tok > 0:
-            turn_tps = round(float(o_tok) / g_s, 1)
-            if 0.1 <= turn_tps < 1e6:
-                if pending_usage:
-                    pending_usage[-1]["avg_tps"] = turn_tps
-                    views = getattr(agent, "_agy_acp_native_usage", None)
-                    if isinstance(views, dict) and hsid and isinstance(views.get(hsid), dict):
-                        views[hsid]["avg_tps"] = turn_tps
-                elif hsid:
-                    views = getattr(agent, "_agy_acp_native_usage", None)
-                    existing = views.get(hsid) if isinstance(views, dict) and isinstance(views.get(hsid), dict) else None
-                    merged = dict(existing) if existing else {
-                        "provider": _canon_provider(getattr(agent, "provider", None)) or "agy-acp",
-                        "used": None,
-                        "size": None,
-                    }
-                    merged["avg_tps"] = turn_tps
-                    if isinstance(views, dict):
-                        views[hsid] = dict(merged)
-                    pending_usage[:] = [merged]
+            cand_tps = round(float(o_tok) / g_s, 1)
+            if 0.1 <= cand_tps < 1e6:
+                turn_tps = cand_tps
+        elif relay_tps is not None:
+            turn_tps = relay_tps
+        if turn_tps is not None:
+            post_api_state["avg_tps"] = turn_tps
+            if pending_usage:
+                pending_usage[-1]["avg_tps"] = turn_tps
+                if isinstance(relay_diag.get("usage"), dict) and relay_diag["usage"].get("cache_hit_ratio") is not None:
+                    pending_usage[-1]["relay_cache_hit_ratio"] = relay_diag["usage"]["cache_hit_ratio"]
+                views = getattr(agent, "_agy_acp_native_usage", None)
+                if isinstance(views, dict) and hsid and isinstance(views.get(hsid), dict):
+                    views[hsid]["avg_tps"] = turn_tps
+            elif hsid:
+                views = getattr(agent, "_agy_acp_native_usage", None)
+                existing = views.get(hsid) if isinstance(views, dict) and isinstance(views.get(hsid), dict) else None
+                merged = dict(existing) if existing else {
+                    "provider": _canon_provider(getattr(agent, "provider", None)) or "agy-acp",
+                    "used": None,
+                    "size": None,
+                }
+                merged["avg_tps"] = turn_tps
+                if isinstance(views, dict):
+                    views[hsid] = dict(merged)
+                pending_usage[:] = [merged]
+            if latest_usage_view[0] is None:
+                latest_usage_view[0] = dict(pending_usage[-1]) if pending_usage else {"avg_tps": turn_tps}
+            else:
+                latest_usage_view[0]["avg_tps"] = turn_tps
 
     epoch_stale = _binding_epoch_changed(agent, hsid, start_epoch)
     extra_patch: dict[str, Any] = {}
@@ -1882,9 +3187,27 @@ def _run_turn_inner(agent: Any, request: Any) -> dict[str, Any]:
             from .native_usage import _persist as _persist_usage
             _persist_usage(agent, hsid, pending_usage[-1])
 
+    if pending_commentary:
+        tail_commentary = _consume_pending_commentary()
+        if tail_commentary and tail_commentary != visible_final.strip():
+            step_groups.append({"reasoning": "", "commentary": tail_commentary, "call_ids": []})
+    projected = _build_projected_step_messages(
+        step_groups, recorded_tools, dropped_tool_count=dropped_tools[0],
+    )
+
     delivery_state = "partial" if (has_skipped_media or is_incomplete) else "delivered"
+    error_code = _normalize_error_code(result.get("error_code"))
+    has_side_effects = (
+        bool(result.get("has_side_effects"))
+        or bool(projected)
+        or bool(visible_final.strip())
+    )
     if is_error:
-        err = _sanitize_error_text(error_text) or f"agy could not finish the turn (stop_reason={stop_reason or 'error'})"
+        is_interrupted = bool(cancelled())
+        if error_code == "verification_required":
+            err = _VERIFICATION_REQUIRED_ERROR
+        else:
+            err = _sanitize_error_text(error_text) or f"agy could not finish the turn (stop_reason={stop_reason or 'error'})"
         if notice_banner:
             err = f"{err} | {notice_banner}"
         outcome: dict[str, Any] = {
@@ -1892,9 +3215,12 @@ def _run_turn_inner(agent: Any, request: Any) -> dict[str, Any]:
             "error": err,
             "session_id": sid_str,
             "stop_reason": stop_reason or "error",
-            "interrupted": False,
+            "interrupted": is_interrupted,
             "delivery_state": delivery_state,
+            "has_side_effects": has_side_effects,
         }
+        if error_code:
+            outcome["error_code"] = error_code
         if result.get("upstream_stop_reason"):
             outcome["upstream_stop_reason"] = str(result["upstream_stop_reason"])
     else:
@@ -1926,19 +3252,33 @@ def _run_turn_inner(agent: Any, request: Any) -> dict[str, Any]:
     ):
         if steer[bucket]:
             outcome[key] = "\n".join(steer[bucket])
-    if pending_commentary:
-        tail_commentary = _consume_pending_commentary()
-        if tail_commentary and tail_commentary != visible_final.strip():
-            step_groups.append({"reasoning": "", "commentary": tail_commentary, "call_ids": []})
-    projected = _build_projected_step_messages(
-        step_groups, recorded_tools, dropped_tool_count=dropped_tools[0],
-    )
     if projected:
         outcome["projected_messages"] = projected
     if dropped_tools[0] > 0:
         outcome["truncated_tools"] = dropped_tools[0]
     if reasoning := _tail_reasoning():
         outcome["reasoning"] = reasoning
+    if result.get("model"):
+        post_api_state["model"] = str(result["model"])
+    if isinstance(result.get("turn_usage"), dict):
+        post_api_state["usage"] = dict(result["turn_usage"])
+    if not is_error and not is_incomplete and stop_reason == "end_turn" and failover_store is not None:
+        with suppress(Exception):
+            from ..accounts import failover as _failover_ok
+            _failover_ok.record_turn_success(failover_store, account_id, model_name) if hasattr(_failover_ok, "record_turn_success") else failover_store.record_success(account_id, _failover_ok.model_family_for(model_name))
+    if isinstance(failover_out, dict) and is_error and not has_side_effects and not bool(outcome.get("interrupted")):
+        failover_out.update({
+            "eligible": True,
+            "account_id": account_id,
+            "model": model_name,
+            # Only treat previously persisted bound sessions as handoff candidates; a failed
+            # first turn never committed a session turn and must use fresh_route.
+            "agy_session_id": str(state.get("session_id") or ""),
+            "error_code": error_code,
+            "error_text": str(error_text or outcome.get("error") or ""),
+            "relay_telemetry": relay_diag,
+        })
+    _flush_post_api_once()
     return outcome
 
 

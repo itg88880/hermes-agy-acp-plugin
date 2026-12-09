@@ -1,14 +1,11 @@
 """Regression tests for Worker D fixes: subagents, features, desktop/plugin.js, and metadata."""
 from __future__ import annotations
 
-from contextlib import contextmanager
-import http.client
 import importlib
 import json
 import os
 from pathlib import Path
 import shutil
-import signal
 import subprocess
 import sys
 import tempfile
@@ -107,7 +104,7 @@ class DelegationBridgeTests(unittest.TestCase):
             mock.patch("gateway.hosted_room_execution_policy.current_room_execution_policy", return_value=None),
             mock.patch("tools.hosted_tool_policy.hosted_tool_refusal", return_value=None),
             mock.patch(
-                "tools.delegate_tool_config._resolve_delegation_credentials",
+                "agent.subagents.config._resolve_delegation_credentials",
                 return_value={
                     "provider": "openai",
                     "model": "gpt-4o-mini",
@@ -135,7 +132,7 @@ class DelegationBridgeTests(unittest.TestCase):
                 mock.patch("gateway.hosted_room_execution_policy.current_room_execution_policy", return_value=None),
                 mock.patch("tools.hosted_tool_policy.hosted_tool_refusal", return_value=None),
                 mock.patch(
-                    "tools.delegate_tool_config._resolve_delegation_credentials",
+                    "agent.subagents.config._resolve_delegation_credentials",
                     return_value={
                         "provider": "openai",
                         "model": "gpt-4o-mini",
@@ -180,7 +177,7 @@ class DelegationBridgeTests(unittest.TestCase):
             mock.patch("gateway.hosted_room_execution_policy.current_room_execution_policy", return_value=None),
             mock.patch("tools.hosted_tool_policy.hosted_tool_refusal", return_value=None),
             mock.patch(
-                "tools.delegate_tool_config._resolve_delegation_credentials",
+                "agent.subagents.config._resolve_delegation_credentials",
                 return_value={
                     "provider": "openai",
                     "model": "gpt-4o-mini",
@@ -209,7 +206,7 @@ class DelegationBridgeTests(unittest.TestCase):
             mock.patch("gateway.hosted_room_execution_policy.current_room_execution_policy", return_value=None),
             mock.patch("tools.hosted_tool_policy.hosted_tool_refusal", return_value=None),
             mock.patch(
-                "tools.delegate_tool_config._resolve_delegation_credentials",
+                "agent.subagents.config._resolve_delegation_credentials",
                 return_value={
                     "provider": "openai",
                     "model": "gpt-4o-mini",
@@ -336,8 +333,12 @@ class DelegationBridgeTests(unittest.TestCase):
                 "worktree": dict(wt_payload),
             }
 
-        import tools.delegate_tool as dt_host
-        import tools.delegate_tool_config as dt_cfg_host
+        try:
+            import agent.subagents.spawn as dt_host
+            import agent.subagents.config as dt_cfg_host
+        except ModuleNotFoundError:
+            import tools.delegate_tool as dt_host
+            import tools.delegate_tool_config as dt_cfg_host
 
         with (
             mock.patch.object(self.db_mod, "get_active_subagent_parent", lambda: agent),
@@ -386,268 +387,6 @@ class DelegationBridgeTests(unittest.TestCase):
             "archive": "refs/hermes/archive/xyz",
             "pruned": False,
         })
-
-
-class ChildTransportAndWorktreeTests(unittest.TestCase):
-    def setUp(self):
-        self.ct_mod = _load("subagents.child_transport")
-        self.cw_mod = _load("subagents.child_worktree")
-
-    def test_child_connection_allows_resume_config_option_meta_and_no_nested_sandbox(self):
-        self.assertNotIn("--sandbox", self.ct_mod._ACP_ARGS)
-
-        sent_objs = []
-        with tempfile.TemporaryDirectory() as td:
-            conn = self.ct_mod._ChildConnection(td, None, None, expected_session_id="sid-abc")
-            with mock.patch.object(self.ct_mod.Connection, "send", side_effect=lambda obj: sent_objs.append(obj)):
-                # Matching resume allowed
-                conn.send({"method": "session/resume", "params": {"cwd": conn.cwd, "mcpServers": [], "sessionId": "sid-abc"}})
-                # Config option allowed
-                conn.send({"method": "session/set_config_option", "params": {"sessionId": "sid-abc", "configId": "model", "value": "gemini-2.5-pro"}})
-                # Prompt with steering / antigravity _meta allowed
-                conn._prompt_active = True
-                conn.send({
-                    "method": "session/prompt",
-                    "params": {
-                        "sessionId": "sid-abc",
-                        "prompt": [{"type": "text", "text": "hello"}],
-                        "_meta": {"acp.ext/turnBoundSteering": {"promptRequestId": 7}},
-                    },
-                })
-                # Unsafe _meta key rejected
-                with self.assertRaises(ValueError):
-                    conn.send({
-                        "method": "session/prompt",
-                        "params": {
-                            "sessionId": "sid-abc",
-                            "prompt": [{"type": "text", "text": "hello"}],
-                            "_meta": {"evil": {}},
-                        },
-                    })
-
-            # Mismatched resume sid rejected
-            conn2 = self.ct_mod._ChildConnection(td, None, None, expected_session_id="sid-abc")
-            with self.assertRaises(ValueError):
-                conn2.send({"method": "session/resume", "params": {"cwd": conn2.cwd, "mcpServers": [], "sessionId": "sid-other"}})
-
-    def test_choose_once_supports_mcp_tool_and_rejects_external_servers(self):
-        names = frozenset({"workspace_list", "workspace_read", "workspace_write", "workspace_test"})
-        opts = [{"optionId": "allow-1", "kind": "allow_once"}]
-
-        # Rejects non-workspace MCP servers or shell execute calls
-        self.assertIsNone(self.cw_mod.choose_once({
-            "toolCall": {"kind": "execute", "title": "Run mcp_hermes_workspace_workspace_test", "name": "run_command"},
-            "options": opts,
-        }, names))
-        self.assertIsNone(self.cw_mod.choose_once({
-            "toolCall": {"kind": "other", "name": "mcp_tool", "rawInput": {"serverName": "other_srv", "toolName": "workspace_test"}},
-            "options": opts,
-        }, names))
-
-        # Loopback bridge forwards workspace_* to Hermes host perform(), where Hermes's approval mode decides
-        self.assertEqual(self.cw_mod.choose_once({
-            "toolCall": {"kind": "other", "title": "Run mcp_hermes_workspace_workspace_read", "name": "mcp_hermes_workspace_workspace_read"},
-            "options": opts,
-        }, names), "allow-1")
-        self.assertEqual(self.cw_mod.choose_once({
-            "toolCall": {"kind": "other", "name": "mcp_tool", "rawInput": {"serverName": "hermes_workspace", "toolName": "workspace_test"}},
-            "options": opts,
-        }, names), "allow-1")
-
-    def test_granted_root_validates_host_worktree_info_and_rejects_arbitrary_cwd(self):
-        from tools import subagent_worktree
-
-        with tempfile.TemporaryDirectory() as td:
-            repo = (Path(td) / "repo").resolve()
-            repo.mkdir()
-            env = {
-                "GIT_AUTHOR_NAME": "test",
-                "GIT_AUTHOR_EMAIL": "t@example.com",
-                "GIT_COMMITTER_NAME": "test",
-                "GIT_COMMITTER_EMAIL": "t@example.com",
-                "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
-            }
-            subprocess.run(["git", "init", str(repo)], env=env, check=True, capture_output=True)
-            (repo / "README.md").write_text("hi\n", encoding="utf-8")
-            subprocess.run(["git", "-C", str(repo), "add", "README.md"], env=env, check=True, capture_output=True)
-            subprocess.run(["git", "-C", str(repo), "commit", "-m", "init"], env=env, check=True, capture_output=True)
-
-            wt_info = subagent_worktree.create_subagent_worktree(str(repo), subagent_id="sa-0-wtcheck")
-            self.assertIsNotNone(wt_info)
-            agent = types.SimpleNamespace(
-                _subagent_id="sa-0-wtcheck",
-                _delegate_worktree_info=dict(wt_info),
-                session_cwd=str(repo),
-            )
-            granted = self.cw_mod.granted_root(agent)
-            self.assertEqual(granted, Path(wt_info["path"]).resolve())
-
-            # worktree_path alias is also accepted when ownership + git worktree list match
-            alias_info = {
-                "worktree_path": wt_info["path"],
-                "branch": wt_info["branch"],
-                "repo_root": wt_info["repo_root"],
-            }
-            agent_alias = types.SimpleNamespace(_subagent_id="sa-0-wtcheck", _delegate_worktree_info=alias_info)
-            self.assertEqual(self.cw_mod.granted_root(agent_alias), Path(wt_info["path"]).resolve())
-
-            # Missing _delegate_worktree_info must NEVER fall back to arbitrary cwd
-            no_grant = types.SimpleNamespace(_subagent_id="sa-0-wtcheck", session_cwd=str(repo), cwd=wt_info["path"])
-            with self.assertRaises(self.cw_mod.WorkspaceGrantError):
-                self.cw_mod.granted_root(no_grant)
-
-            # Wrong branch or unregistered directory is rejected cleanly as WorkspaceGrantError
-            bad_branch = types.SimpleNamespace(
-                _subagent_id="sa-0-wtcheck",
-                _delegate_worktree_info={**wt_info, "branch": "main"},
-            )
-            with self.assertRaises(self.cw_mod.WorkspaceGrantError):
-                self.cw_mod.granted_root(bad_branch)
-
-            missing_path = types.SimpleNamespace(
-                _subagent_id="sa-0-wtcheck",
-                _delegate_worktree_info={**wt_info, "path": str(repo / ".worktrees" / "subagent-missing")},
-            )
-            with self.assertRaises(self.cw_mod.WorkspaceGrantError):
-                self.cw_mod.granted_root(missing_path)
-
-    def test_child_sessions_boolean_delegated_children_no_unbound_local_error(self):
-        cs_mod = _load("subagents.child_sessions")
-        ct_mod = _load("subagents.child_transport")
-        acp_mod = _load("core.acp_client")
-
-        agent = types.SimpleNamespace(
-            _interrupt_requested=False,
-            _session_db=None,
-            _parent_session_id="parent-1",
-            _subagent_id="sa-bool-1",
-            _drain_pending_steer=lambda: None,
-        )
-        req = types.SimpleNamespace(session_id="child-sess-1", text="hello", model="gemini-2.5-pro")
-        seen_kwargs = {}
-
-        @contextmanager
-        def fake_child_workspace(**_kw):
-            yield "/tmp/isolated-cwd", object()
-
-        def fake_chat_turn(**kw):
-            seen_kwargs.update(kw)
-            return {"text": "plain answer", "stop_reason": "end_turn"}
-
-        with (
-            mock.patch.object(cs_mod, "_settings", return_value={"delegated_children": True}),
-            mock.patch("gateway.hosted_room_execution_policy.current_room_execution_policy", return_value=None),
-            mock.patch("tools.hosted_tool_policy.hosted_tool_refusal", return_value=None),
-            mock.patch.object(ct_mod, "child_workspace", fake_child_workspace),
-            mock.patch.object(acp_mod, "chat_turn", fake_chat_turn),
-        ):
-            res = cs_mod.run_turn(agent, req)
-
-        self.assertEqual(res.get("final_response"), "plain answer")
-        self.assertEqual(res.get("stop_reason"), "end_turn")
-        self.assertFalse(res.get("interrupted"))
-        self.assertNotIn("mcp_servers", seen_kwargs)
-        self.assertNotIn("on_permission", seen_kwargs)
-
-
-class WorkspaceCheckAndToolsTests(unittest.TestCase):
-    def setUp(self):
-        self.wc_mod = _load("subagents.workspace_check")
-        self.wt_mod = _load("subagents.workspace_tools")
-
-    def test_workspace_check_200kb_output_and_kills_grandchildren(self):
-        with tempfile.TemporaryDirectory() as td:
-            root = Path(td).resolve()
-            pid_file = root / "grandchild.pid"
-            # Write >200KB stdout AND spawn a detached background sleeper grandchild
-            cmd = [
-                sys.executable,
-                "-c",
-                (
-                    "import os, subprocess, sys, time; "
-                    "p = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(30)']); "
-                    f"open({str(pid_file)!r}, 'w').write(str(p.pid)); "
-                    "sys.stdout.write('A' * 210000); sys.stdout.flush()"
-                ),
-            ]
-            # Wait: snapshot copies work into temp dir, so tell grandchild to write pid to a shared temp path
-            with tempfile.TemporaryDirectory() as out_td:
-                ext_pid_file = Path(out_td).resolve() / "gc.pid"
-                cmd = [
-                    sys.executable,
-                    "-c",
-                    (
-                        "import subprocess, sys; "
-                        "p = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(30)']); "
-                        f"open({str(ext_pid_file)!r}, 'w').write(str(p.pid)); "
-                        "sys.stdout.write('A' * 210000); sys.stdout.flush()"
-                    ),
-                ]
-                check = self.wc_mod.make_check(root, cmd, cancelled=lambda: False)
-                t0 = time.monotonic()
-                report = check()
-                elapsed = time.monotonic() - t0
-                self.assertTrue(report["ok"])
-                self.assertLess(elapsed, 15.0)
-                self.assertIn("AAAA", report["output"])
-                self.assertLessEqual(len(report["output"]), self.wc_mod._MAX_OUTPUT_CHARS)
-                gc_pid = int(ext_pid_file.read_text().strip())
-                # Give kernel brief moment to reap SIGKILLed grandchild
-                for _ in range(20):
-                    try:
-                        os.kill(gc_pid, 0)
-                        time.sleep(0.05)
-                    except ProcessLookupError:
-                        break
-                with self.assertRaises(ProcessLookupError):
-                    os.kill(gc_pid, 0)
-
-    def test_workspace_tools_close_no_deadlock_hardlink_and_sensitive_and_root_symlink(self):
-        with tempfile.TemporaryDirectory() as td:
-            root = Path(td).resolve()
-            entered = threading.Event()
-            release = threading.Event()
-
-            def slow_test():
-                entered.set()
-                release.wait(timeout=5)
-                return {"ok": True}
-
-            with self.wt_mod.workspace_service(root, allow_read=True, allow_write=True, test_callback=slow_test) as (_schemas, call):
-                t = threading.Thread(target=lambda: call("workspace_test", {}), daemon=True)
-                t.start()
-                self.assertTrue(entered.wait(timeout=2))
-                # Exiting context calls service.close(); must NOT deadlock on slow_test
-                t0 = time.monotonic()
-            self.assertLess(time.monotonic() - t0, 1.0)
-            release.set()
-            t.join(timeout=2)
-
-        with tempfile.TemporaryDirectory() as td:
-            root = Path(td).resolve()
-            outside = root / "outside.txt"
-            outside.write_text("secret-data", encoding="utf-8")
-            work = root / "work"
-            work.mkdir()
-            os.link(outside, work / "linked.txt")
-            link_dir = root / "symwork"
-            os.symlink(work, link_dir)
-
-            # Root symlink must be rejected by stepwise O_NOFOLLOW
-            with self.assertRaises(self.wt_mod.WorkspaceError):
-                with self.wt_mod.workspace_service(link_dir, allow_read=True, allow_write=True):
-                    pass
-
-            with self.wt_mod.workspace_service(work, allow_read=True, allow_write=True) as (_s, call):
-                # Hardlink write with expected_sha256 must fail with HARDLINK
-                import hashlib
-                h = hashlib.sha256(b"secret-data").hexdigest()
-                res = call("workspace_write", {"path": "linked.txt", "content": "x", "expected_sha256": h})
-                self.assertEqual(res.get("error"), "HARDLINK")
-                # New sensitive blacklist items must fail with SENSITIVE
-                for bad in (".config/app.json", ".pgpass", ".vault-token", "infra.tfstate", ".terraformrc", ".kube/config", ".docker/config.json", ".netrc", ".git-credentials", "ca.pem", "id.key"):
-                    r = call("workspace_read", {"path": bad})
-                    self.assertEqual(r.get("error"), "SENSITIVE", msg=bad)
 
 
 class MediaActivityWatchTranslatorTests(unittest.TestCase):
@@ -912,6 +651,8 @@ class DesktopAndMetadataTests(unittest.TestCase):
             "/quota?cached=1",
             "/accounts?cached=1",
             "nextResetDelayMs",
+            "['cycle', '本周期']",
+            "cycleRangeNote",
         ):
             self.assertIn(token, js)
         # Confirm button must not bind roster.isFetching

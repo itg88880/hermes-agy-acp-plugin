@@ -89,11 +89,11 @@ flowchart LR
 - **删除/回滚账本留档**：挂接 SQLite 删除与回滚事务，在清理本地 `conversations/<uuid>.db` 和 `brain/<uuid>/`（含所有嵌套 ACP 子代理目录）前，先把完整主+子树用量快照进 `agy-usage-ledger.json`，确保统计只增不减、无残留孤儿文件。
 - **5 分钟 KV 缓存热窗**：`session_cache_heat()` 直接读取当前会话 `transcript.jsonl` 最后一个有效 `PLANNER_RESPONSE`（自动跳过末尾 0-token/失败步骤），计算距 5 分钟窗口剩余秒数、上步缓存命中率与会话累计缓存命中率。
 
-### 5. Host 工具桥接与双子代理引擎 (`host_tools.py`, `subagent_watch.py`, `delegation_bridge.py`, `child_sessions.py`)
-- **按轮次隔离的 Loopback MCP 桥**：在 `127.0.0.1:0` 上启动受随机 Bearer Token + 严格 `Host`/`Origin` 校验保护的临时 Streamable HTTP MCP 服务，按需向 AGY 暴露 Hermes 宿主工具（`skill_view`、`skills_list`、`vision_analyze`、`todo_list`，及按配置开启的 `memory`、`session_search`、`skill_manage`）。
+### 5. Host 工具桥接与双子代理引擎 (`host_tools.py`, `subagent_watch.py`, `delegation_bridge.py`)
+- **两层按轮次隔离的 Loopback MCP 桥**：在 `127.0.0.1:0` 上启动受随机 Bearer Token + 严格 `Host`/`Origin` 校验保护的临时 Streamable HTTP MCP 服务，热层按 `host_tools` / `host_tools_allow` / `host_tools_mcp` 暴露常用宿主工具，冷层通过 `host_tool_search` / `host_tool_describe` / `host_tool_call` 与 `host_await_result` 零 Schema 膨胀按需调用 Hermes 独占工具并唤醒 parked MCP。
 - **双模式子代理**：
   - `ACP` 模式：`subagent_watch.py` 追踪 AGY 原生子代理转录，同步写入 Hermes `state.db` 与活动树；
-  - `Hermes` 模式：通过 `delegation_bridge.py` 委派至 Hermes 子代理，并支持 `child_worktree.py` + `workspace_tools.py`（`O_NOFOLLOW` 文件描述符锚定 + `workspace_check.py` 隔离快照测试）。
+  - `Hermes` 模式：通过 `delegation_bridge.py` 以 85s 单次轮询切片 + 异步句柄委派至 Hermes 子代理。
 
 ### 6. 可选流式思维链翻译 (`thought_translator.py`)
 - 默认**关闭**（保护隐私，不向外部翻译接口发送任何内容）。
@@ -107,7 +107,7 @@ flowchart LR
 - **Hermes Agent**（适配 `Hermes v0.23.x` 上游版本，不修改宿主源码文件；依赖 `host_shim.py` 运行时内部模块挂接）
 - **Antigravity CLI (`agy`)**：已安装且可执行（默认查找 `~/.gemini/bin/agy`）
 - **操作系统**：
-  - **macOS (推荐，全功能支持)**：多账号 `sandbox-exec` 沙箱隔离、`Terminal.app` 原生登录、受隔离的 `child_sessions`（含 `codesign` 校验）与 `workspace_check` 依赖 macOS 原生能力。
+  - **macOS (推荐，全功能支持)**：多账号 `sandbox-exec` 沙箱隔离与 `Terminal.app` 原生登录依赖 macOS 原生能力。
   - **Linux**：基础系统账号（`system`）的 ACP 对话、Host 工具桥接与用量统计可用；多账号沙箱隔离与 `Terminal.app` 弹窗登录为 macOS 专属。
   - **Windows**：当前不支持（`acp_client.py` 依赖 POSIX 进程组与 `select` 管道）。
 
@@ -236,15 +236,10 @@ hermes-agy-acp-plugin/
 │   ├── quota_usage.py              # agy -p /usage 零轮次额度探针
 │   ├── quota_windows.py            # 5h / 周额度窗口解析与排序
 │   └── catalog.py                  # 按账号隔离的模型目录与思考档位折叠
-├── subagents/                      # ACP / Hermes 双子代理引擎与隔离工作区
+├── subagents/                      # ACP / Hermes 双子代理引擎
 │   ├── subagent_watch.py           # ACP 子代理监听、双模式偏好与会员标签存储
-│   ├── delegation_bridge.py        # Hermes 委派 MCP 桥接
-│   ├── delegation_transport.py     # 委派桥接 HTTP 传输层
-│   ├── child_sessions.py           # 隔离叶节点子会话执行器
-│   ├── child_transport.py          # codesign 校验与私有 Gemini SSE 中继
-│   ├── child_worktree.py           # Git worktree 隔离边界管理
-│   ├── workspace_tools.py          # O_NOFOLLOW 描述符锚定工作区文件工具
-│   └── workspace_check.py          # 快照隔离测试执行器
+│   ├── delegation_bridge.py        # Hermes 委派 MCP 桥接（85s 轮询切片 + 异步句柄）
+│   └── delegation_transport.py     # 委派桥接 HTTP 传输层
 ├── features/                       # 活动卡片、多模态附件与可选思维链翻译
 │   ├── activity.py                 # ACP 工具/计划事件 → Hermes 原生活动卡片
 │   ├── media.py                    # 多模态附件安全校验与 40 MiB 预算封装

@@ -1,6 +1,6 @@
 """Per-account AGY usage accounting & official pricing (mirroring agy-max).
 
-Computes per-account request counts, cumulative/today/7d tokens, cache hit rate,
+Computes per-account request counts, current-cycle/today/7d/cumulative tokens, cache hit rate,
 cache savings, and equivalent API cost in USD/CNY from Hermes ``state.db`` AGY
 sessions and each session's ``transcript.jsonl`` (exact per-step model & tokens).
 
@@ -886,7 +886,8 @@ def _state_account(state: dict[str, Any]) -> Optional[str]:
 
 
 def _display_model_key(model: Any) -> str:
-    mk = pricing_key(model) or str(model or "unknown")
+    # Billing aliases (notably the orchestrator variants) are not quota identities.
+    mk = model_key(model) or "unknown"
     mk = re.sub(r"-(?:low|medium|high|xhigh|extra-high|max|minimal)$", "", mk)
     return re.sub(r"-tiered$", "", mk)
 
@@ -953,10 +954,205 @@ def _finalize_bucket(bucket: dict[str, Any], fx_rate: float) -> dict[str, Any]:
 
 _LEDGER_VERSION = 1
 _ledger_lock = threading.Lock()
+_WEEKLY_CYCLE_MS = 7 * 86400 * 1000
 
 
 def _ledger_path(profile_dir: str | Path) -> Path:
     return _cache_dir(profile_dir) / "agy-usage-ledger.json"
+
+
+def _quota_cache_path(profile_dir: str | Path) -> Path:
+    return _cache_dir(profile_dir) / "agy-quota-cache.json"
+
+
+def _read_disk_quota_snapshots(profile_dir: str | Path) -> dict[str, dict[str, Any]]:
+    """Read-only load of ``<profile>/cache/agy-quota-cache.json`` for weekly cycle boundaries."""
+    path = _quota_cache_path(profile_dir)
+    if not path.is_file():
+        return {}
+    try:
+        raw = json.loads(path.read_text(encoding="utf-8"))
+        if not isinstance(raw, dict):
+            return {}
+        out: dict[str, dict[str, Any]] = {}
+        for k, v in raw.items():
+            if isinstance(k, str) and isinstance(v, dict) and isinstance(v.get("groups"), list):
+                out[k] = v
+        return out
+    except Exception:
+        return {}
+
+
+def resolve_cycle_window(
+    snapshot: Optional[dict[str, Any]],
+    *,
+    now_ms: Optional[int] = None,
+) -> dict[str, Any]:
+    """Resolve per-pool and overall weekly reset cycle bounds from one account's quota snapshot.
+
+    Mirrors Antigravity's rolling 7-day weekly reset window:
+    * Active window (``remaining < 1`` and ``reset_at > now``): ``[reset_at - 7d, reset_at]``
+    * Expired window (``remaining < 1`` and ``0 <= now - reset_at < 7d``): ``[reset_at, now]``
+    * Full/unstarted window (``remaining >= 1``): ``[checked_at (or now), None]``
+    * Missing/stale (>7d expired) window: fallback ``[now - 7d, now]``
+    """
+    from .quota_windows import group_pool, resolve_focus
+
+    now = int(now_ms) if now_ms is not None else int(time.time() * 1000)
+    checked_raw = snapshot.get("checked_at") if isinstance(snapshot, dict) else None
+    checked_ms: Optional[int] = None
+    if isinstance(checked_raw, (int, float)) and checked_raw > 0:
+        cval = int(round(float(checked_raw) * (1.0 if checked_raw > 1e12 else 1000.0)))
+        if cval <= now:
+            checked_ms = cval
+
+    groups = snapshot.get("groups") if isinstance(snapshot, dict) else None
+    pools: dict[str, dict[str, Any]] = {}
+    _STATUS_RANK = {"active": 0, "expired": 1, "unstarted": 2, "fallback": 3}
+
+    if isinstance(groups, list):
+        for group in groups:
+            if not isinstance(group, dict):
+                continue
+            pool = group_pool(group)
+            if not pool:
+                continue
+            for w in group.get("windows") or ():
+                if not isinstance(w, dict) or w.get("disabled") is True:
+                    continue
+                wname = str(w.get("window") or "").strip().lower()
+                if "weekly" not in wname:
+                    continue
+                rem_raw = w.get("remaining")
+                rem = float(rem_raw) if isinstance(rem_raw, (int, float)) and not isinstance(rem_raw, bool) else None
+                reset_s = _parse_iso_ts(w.get("reset_at"))
+                reset_ms = int(round(reset_s * 1000.0)) if reset_s is not None else None
+
+                cand: Optional[dict[str, Any]] = None
+                if rem is not None and rem >= 1.0:
+                    cand = {
+                        "status": "unstarted",
+                        "start_ms": checked_ms if checked_ms is not None else now,
+                        "reset_ms": None,
+                    }
+                elif reset_ms is not None and reset_ms > now:
+                    cand = {
+                        "status": "active",
+                        "start_ms": reset_ms - _WEEKLY_CYCLE_MS,
+                        "reset_ms": reset_ms,
+                    }
+                elif reset_ms is not None and reset_ms <= now:
+                    if (now - reset_ms) < _WEEKLY_CYCLE_MS:
+                        cand = {
+                            "status": "expired",
+                            "start_ms": reset_ms,
+                            "reset_ms": None,
+                        }
+                    else:
+                        cand = {
+                            "status": "fallback",
+                            "start_ms": now - _WEEKLY_CYCLE_MS,
+                            "reset_ms": None,
+                        }
+                if cand is None:
+                    continue
+                prev = pools.get(pool)
+                if prev is None:
+                    pools[pool] = cand
+                else:
+                    prev_rank = _STATUS_RANK.get(prev["status"], 9)
+                    cand_rank = _STATUS_RANK.get(cand["status"], 9)
+                    if cand_rank < prev_rank or (cand_rank == prev_rank and cand["start_ms"] < prev["start_ms"]):
+                        pools[pool] = cand
+
+    active_pools = [p for p in pools.values() if p["status"] == "active"]
+    expired_pools = [p for p in pools.values() if p["status"] == "expired"]
+    unstarted_pools = [p for p in pools.values() if p["status"] == "unstarted"]
+    if active_pools:
+        status = "active"
+        start_ms = min(p["start_ms"] for p in active_pools)
+        reset_vals = [p["reset_ms"] for p in active_pools if p["reset_ms"] is not None]
+        reset_ms = min(reset_vals) if reset_vals else None
+    elif expired_pools:
+        status = "expired"
+        start_ms = min(p["start_ms"] for p in expired_pools)
+        reset_ms = None
+    elif unstarted_pools:
+        status = "unstarted"
+        start_ms = min(p["start_ms"] for p in unstarted_pools)
+        reset_ms = None
+    else:
+        status = "fallback"
+        start_ms = now - _WEEKLY_CYCLE_MS
+        reset_ms = None
+
+    return {
+        "status": status,
+        "start_ms": int(start_ms),
+        "reset_ms": int(reset_ms) if reset_ms is not None else None,
+        "pools": pools,
+        "groups": groups if isinstance(groups, list) else [],
+        "argon_pool": resolve_focus(groups, "argon")["pool"],
+        "fallback_start_ms": now - _WEEKLY_CYCLE_MS,
+    }
+
+
+def _cycle_window_for_model(acct_cycle: dict[str, Any], mk: str) -> dict[str, Any]:
+    from .quota_windows import resolve_focus
+
+    pool = resolve_focus(acct_cycle["groups"], mk)["pool"]
+    hit = acct_cycle["pools"].get(pool)
+    if hit is not None and hit["status"] != "fallback":
+        return dict(hit, pool=pool)
+    return {"status": "fallback", "start_ms": acct_cycle["fallback_start_ms"],
+            "reset_ms": None, "approximate": True, "pool": pool}
+
+
+def _slice_in_cycle(epoch_min: int, pool_win: dict[str, Any]) -> bool:
+    slot_start_ms = epoch_min * 60_000
+    slot_end_ms = slot_start_ms + 60_000
+    start_ms = int(pool_win.get("start_ms") or 0)
+    reset_ms = pool_win.get("reset_ms")
+    if reset_ms is not None and slot_start_ms > int(reset_ms):
+        return False
+    return slot_end_ms > start_ms
+
+
+def _local_day_bounds_ms(local_day: str) -> Optional[tuple[int, int]]:
+    try:
+        dt = datetime.strptime(local_day, "%Y-%m-%d")
+        local_tz = datetime.now().astimezone().tzinfo
+        start_dt = dt.replace(tzinfo=local_tz)
+        end_dt = (dt + timedelta(days=1)).replace(tzinfo=local_tz)
+        return int(start_dt.timestamp() * 1000), int(end_dt.timestamp() * 1000)
+    except (ValueError, OSError, OverflowError):
+        return None
+
+
+def _legacy_day_in_cycle(
+    local_day: str,
+    pool_win: dict[str, Any],
+    entry_updated_at: Any,
+) -> tuple[bool, bool]:
+    """Match a legacy day-only ledger row against a cycle window -> ``(included, approximate)``."""
+    bounds = _local_day_bounds_ms(local_day)
+    if bounds is None:
+        return False, False
+    day_start_ms, day_end_ms = bounds
+    start_ms = int(pool_win.get("start_ms") or 0)
+    reset_ms = pool_win.get("reset_ms")
+    if reset_ms is not None and day_start_ms > int(reset_ms):
+        return False, False
+    if day_end_ms <= start_ms:
+        return False, False
+    if day_start_ms >= start_ms:
+        return True, False
+    # Boundary day: use the entry's updated_at timestamp if it landed on this same local day.
+    if isinstance(entry_updated_at, (int, float)) and entry_updated_at > 0:
+        upd_ms = int(round(float(entry_updated_at) * (1.0 if entry_updated_at > 1e12 else 1000.0)))
+        if day_start_ms <= upd_ms < day_end_ms:
+            return (upd_ms >= start_ms), True
+    return (pool_win.get("status") != "unstarted"), True
 
 
 def _local_day_str(ts_ms: Optional[float]) -> str:
@@ -991,7 +1187,7 @@ def _extract_db_baseline(state: Any) -> dict[str, Any]:
     return {}
 
 
-def _session_days_and_buckets_from_source(
+def _session_usage_from_source(
     *,
     agy_sid: str,
     sess_model: str,
@@ -1007,15 +1203,22 @@ def _session_days_and_buckets_from_source(
     end_step: Optional[int] = None,
     exclude_child_sids: set[str] | frozenset[str] = frozenset(),
     db_baseline: Optional[dict[str, Any]] = None,
-) -> tuple[dict[str, dict[str, list[int]]], dict[str, dict[str, list[int]]]]:
-    """Build ``(days, buckets)`` for one Hermes AGY session.
+) -> tuple[
+    dict[str, dict[str, list[int]]],
+    dict[str, dict[str, list[int]]],
+    dict[str, dict[str, list[int]]],
+]:
+    """Build ``(days, buckets, slices)`` for one Hermes AGY session.
 
     ``days`` is ``{local_day: {display_model: [reqs, in, cr, cw, out]}}`` for UI summaries.
     ``buckets`` is ``{local_day: {"utc_day|display_model|0|1": [reqs, in, cr, cw, out]}}`` so
     per-request ``<=200k``/``>200k`` tiering and UTC rate effective dates remain exact across days.
+    ``slices`` is ``{epoch_min_str: {"display_model|0|1": [reqs, in, cr, cw, out]}}`` so
+    rolling weekly reset cycles (exact timestamp boundaries) filter at 1-minute precision.
     """
     days: dict[str, dict[str, list[int]]] = {}
     buckets: dict[str, dict[str, list[int]]] = {}
+    slices: dict[str, dict[str, list[int]]] = {}
 
     def _accum(
         local_day: str,
@@ -1027,6 +1230,7 @@ def _session_days_and_buckets_from_source(
         cr: int,
         cw: int,
         out: int,
+        ts_ms: Optional[float] = None,
     ) -> None:
         if reqs <= 0 and (inp + cr + cw + out) <= 0:
             return
@@ -1053,9 +1257,24 @@ def _session_days_and_buckets_from_source(
             bvec[3] += cw
             bvec[4] += out
 
+        if ts_ms is not None and ts_ms > 0:
+            min_key = str(int(ts_ms // 60_000))
+            smap = slices.setdefault(min_key, {})
+            skey = f"{mk}|{'1' if over200k else '0'}"
+            svec = smap.get(skey)
+            if svec is None:
+                smap[skey] = [reqs, inp, cr, cw, out]
+            else:
+                svec[0] += reqs
+                svec[1] += inp
+                svec[2] += cr
+                svec[3] += cw
+                svec[4] += out
+
     def _accum_events(evs: list[dict[str, Any]]) -> None:
         for ev in evs:
-            model_name = ev["model"] or sess_model
+            # A later session model switch cannot name an older unlabelled event.
+            model_name = ev["model"]
             ts_ms = ev["ts_ms"] if ev["ts_ms"] is not None else session_ts_ms
             over200k = (int(ev["in"] or 0) + int(ev["cr"] or 0)) > 200_000
             _accum(
@@ -1068,6 +1287,7 @@ def _session_days_and_buckets_from_source(
                 ev["cr"],
                 ev["cw"],
                 ev["out"],
+                ts_ms=ts_ms,
             )
 
     parent_events, child_events, descendant_sids = _collect_descendant_transcripts(
@@ -1100,6 +1320,7 @@ def _session_days_and_buckets_from_source(
             cr,
             cw,
             out,
+            ts_ms=session_ts_ms,
         )
 
     if exclude_child_sids and descendant_sids:
@@ -1114,6 +1335,43 @@ def _session_days_and_buckets_from_source(
                         _accum_events(kevs)
     elif child_events:
         _accum_events(child_events)
+    return days, buckets, slices
+
+
+def _session_days_and_buckets_from_source(
+    *,
+    agy_sid: str,
+    sess_model: str,
+    api_calls: int,
+    s_in: int,
+    s_cr: int,
+    s_cw: int,
+    s_out: int,
+    session_ts_ms: Optional[int],
+    managed_home: Optional[Path],
+    extra_child_sids: tuple[str, ...] | list[str] = (),
+    start_step: int = 0,
+    end_step: Optional[int] = None,
+    exclude_child_sids: set[str] | frozenset[str] = frozenset(),
+    db_baseline: Optional[dict[str, Any]] = None,
+) -> tuple[dict[str, dict[str, list[int]]], dict[str, dict[str, list[int]]]]:
+    """Build ``(days, buckets)`` for one Hermes AGY session."""
+    days, buckets, _ = _session_usage_from_source(
+        agy_sid=agy_sid,
+        sess_model=sess_model,
+        api_calls=api_calls,
+        s_in=s_in,
+        s_cr=s_cr,
+        s_cw=s_cw,
+        s_out=s_out,
+        session_ts_ms=session_ts_ms,
+        managed_home=managed_home,
+        extra_child_sids=extra_child_sids,
+        start_step=start_step,
+        end_step=end_step,
+        exclude_child_sids=exclude_child_sids,
+        db_baseline=db_baseline,
+    )
     return days, buckets
 
 
@@ -1332,6 +1590,7 @@ def _merge_ledger_entry(
     hermes_sid: str,
     days: dict[str, dict[str, list[int]]],
     buckets: Optional[dict[str, dict[str, list[int]]]] = None,
+    slices: Optional[dict[str, dict[str, list[int]]]] = None,
     mark_deleted: bool = False,
     entry_key: Optional[str] = None,
     current_account: Optional[str] = None,
@@ -1362,6 +1621,8 @@ def _merge_ledger_entry(
         }
         if buckets:
             record["buckets"] = buckets
+        if slices:
+            record["slices"] = slices
         sessions[key] = record
         return True
 
@@ -1373,12 +1634,19 @@ def _merge_ledger_entry(
         existing["days"] = days
         if buckets:
             existing["buckets"] = buckets
+        if slices:
+            existing["slices"] = slices
         existing["updated_at"] = int(time.time())
         changed = True
-    elif buckets and (new_reqs == old_reqs and new_toks == old_toks) and existing.get("buckets") != buckets:
-        existing["buckets"] = buckets
-        existing["updated_at"] = int(time.time())
-        changed = True
+    elif new_reqs == old_reqs and new_toks == old_toks:
+        if buckets and existing.get("buckets") != buckets:
+            existing["buckets"] = buckets
+            existing["updated_at"] = int(time.time())
+            changed = True
+        if slices and existing.get("slices") != slices:
+            existing["slices"] = slices
+            existing["updated_at"] = int(time.time())
+            changed = True
     if hermes_sid and existing.get("hermes_sid") != hermes_sid:
         existing["hermes_sid"] = hermes_sid
         changed = True
@@ -1412,7 +1680,7 @@ def snapshot_handoff_segment(
 ) -> bool:
     """Lock a pre-handoff usage slice into ``agy-usage-ledger.json`` under a disjoint key."""
     profile_path = Path(profile_dir).resolve()
-    days, buckets = _session_days_and_buckets_from_source(
+    days, buckets, slices = _session_usage_from_source(
         agy_sid=agy_sid,
         sess_model=sess_model,
         api_calls=api_calls,
@@ -1428,7 +1696,7 @@ def snapshot_handoff_segment(
         db_baseline=db_baseline,
     )
     if not days and fallback_home is not None and fallback_home != managed_home:
-        days, buckets = _session_days_and_buckets_from_source(
+        days, buckets, slices = _session_usage_from_source(
             agy_sid=agy_sid,
             sess_model=sess_model,
             api_calls=api_calls,
@@ -1462,6 +1730,7 @@ def snapshot_handoff_segment(
             hermes_sid=hermes_sid,
             days=days,
             buckets=buckets,
+            slices=slices,
             mark_deleted=False,
             entry_key=seg_key,
         )
@@ -1527,7 +1796,7 @@ def snapshot_sessions_before_delete(
                     for c in (rec.get("handoff_child_sids") or ())
                     if isinstance(c, str) and c.strip()
                 )
-                days, buckets = _session_days_and_buckets_from_source(
+                days, buckets, slices = _session_usage_from_source(
                     agy_sid=agy_sid,
                     sess_model=str(rec.get("model") or ""),
                     api_calls=int(rec.get("api_calls") or 0),
@@ -1549,6 +1818,7 @@ def snapshot_sessions_before_delete(
                     hermes_sid=hermes_sid,
                     days=days,
                     buckets=buckets,
+                    slices=slices,
                     mark_deleted=mark_deleted,
                 ):
                     dirty = True
@@ -1787,7 +2057,13 @@ def _current_session_bindings(db_path: Path, sids: list[str]) -> dict[str, tuple
     return out
 
 
-def collect_accounts_usage(profile_dir: str | Path, *, store: Any = None) -> dict[str, Any]:
+def collect_accounts_usage(
+    profile_dir: str | Path,
+    *,
+    store: Any = None,
+    quota_snapshots: Optional[dict[str, dict[str, Any]]] = None,
+    now_ms: Optional[int] = None,
+) -> dict[str, Any]:
     """Compute per-account usage stats for *profile_dir* (live state.db + persistent ledger).
 
     Returns ``{"by_account": {account_id: {...}}, "pricing": {...}, "fx_cny": float}``.
@@ -1801,16 +2077,46 @@ def collect_accounts_usage(profile_dir: str | Path, *, store: Any = None) -> dic
 
     db_path = profile_path / "state.db"
     ledger_path = _ledger_path(profile_path)
-    local_now = datetime.now().astimezone()
+    quota_path = _quota_cache_path(profile_path)
+    now_wall_ms = int(now_ms) if now_ms is not None else int(time.time() * 1000)
+    local_now = datetime.fromtimestamp(now_wall_ms / 1000.0).astimezone()
     today_str = local_now.strftime("%Y-%m-%d")
     week_cutoff_str = (local_now - timedelta(days=6)).strftime("%Y-%m-%d")
 
+    merged_quota = _read_disk_quota_snapshots(profile_path)
+    if isinstance(quota_snapshots, dict):
+        for aid, snap in quota_snapshots.items():
+            if not isinstance(aid, str) or not isinstance(snap, dict):
+                continue
+            groups = snap.get("groups")
+            if isinstance(groups, list) and groups:
+                merged_quota[aid] = snap
+            elif aid not in merged_quota:
+                merged_quota[aid] = snap
+
+    cycle_windows: dict[str, dict[str, Any]] = {}
+    for aid, snap in merged_quota.items():
+        cycle_windows[aid] = resolve_cycle_window(snap, now_ms=now_wall_ms)
+
+    def _cycle_stamp_token() -> str:
+        parts = [f"m:{now_wall_ms // 60_000}"]
+        for aid in sorted(cycle_windows):
+            cw = cycle_windows[aid]
+            pools = cw.get("pools") or {}
+            ptoks = ",".join(
+                f"{p}:{pools[p]['status']}:{pools[p]['start_ms']}:{pools[p].get('reset_ms')}"
+                for p in sorted(pools)
+            )
+            parts.append(f"{aid}={cw['status']}:{cw['start_ms']}:{cw.get('reset_ms')}:{cw['argon_pool']}[{ptoks}]")
+        return ";".join(parts)
+
+    cycle_stamp = _cycle_stamp_token()
     now_m = time.monotonic()
     with _lock:
         cached = _usage_cache.get(pkey)
         if cached is not None and now_m < cached[0]:
             watched = cached[3] if len(cached) >= 4 else ()
-            cur_stamp = f"{_db_stamp(db_path, ledger_path, watched)}|{pricing.get('checkedAt')}|{fx_rate}|{today_str}"
+            cur_stamp = f"{_db_stamp(db_path, ledger_path, (*watched, quota_path))}|{pricing.get('checkedAt')}|{fx_rate}|{today_str}|{cycle_stamp}"
             if cached[1] == cur_stamp:
                 return cached[2]
 
@@ -1862,7 +2168,7 @@ def collect_accounts_usage(profile_dir: str | Path, *, store: Any = None) -> dic
 
     homes_dir = getattr(store, "homes_dir", None) if store is not None else (profile_path / "agy-accounts" / "homes")
     homes_dir_path = Path(homes_dir) if homes_dir is not None else None
-    live_updates: list[tuple[str, str, str, dict[str, dict[str, list[int]]], dict[str, dict[str, list[int]]], int, int]] = []
+    live_updates: list[tuple[str, str, str, dict[str, dict[str, list[int]]], dict[str, dict[str, list[int]]], dict[str, dict[str, list[int]]], int, int]] = []
     pending_segments: list[tuple[dict[str, Any], Optional[Path]]] = []
     watched_paths: list[Path] = []
     for row in rows:
@@ -1899,7 +2205,7 @@ def collect_accounts_usage(profile_dir: str | Path, *, store: Any = None) -> dic
             for sp in (state.get("handoff_splits") or ()):
                 if isinstance(sp, dict) and sp.get("ledger_persisted") is False and isinstance(sp.get("pending_ledger"), dict):
                     pending_segments.append((dict(sp["pending_ledger"]), managed_home))
-            days, buckets = _session_days_and_buckets_from_source(
+            days, buckets, slices = _session_usage_from_source(
                 agy_sid=agy_sid,
                 sess_model=str(sess_model or ""),
                 api_calls=int(api_calls or 0),
@@ -1914,7 +2220,7 @@ def collect_accounts_usage(profile_dir: str | Path, *, store: Any = None) -> dic
                 exclude_child_sids=billed_kids,
                 db_baseline=_extract_db_baseline(state),
             )
-            live_updates.append((acct, agy_sid, str(sid or ""), days, buckets, step_offset, binding_epoch))
+            live_updates.append((acct, agy_sid, str(sid or ""), days, buckets, slices, step_offset, binding_epoch))
         except Exception:
             logger.warning(
                 "agy usage: skipping corrupted session row (%s)",
@@ -1943,7 +2249,7 @@ def collect_accounts_usage(profile_dir: str | Path, *, store: Any = None) -> dic
                     for c in (seg.get("exclude_child_sids") or ())
                     if isinstance(c, str) and c.strip()
                 )
-                p_days, p_buckets = _session_days_and_buckets_from_source(
+                p_days, p_buckets, p_slices = _session_usage_from_source(
                     agy_sid=p_agy_sid,
                     sess_model=str(seg.get("sess_model") or ""),
                     api_calls=int(seg.get("api_calls") or 0),
@@ -1959,7 +2265,7 @@ def collect_accounts_usage(profile_dir: str | Path, *, store: Any = None) -> dic
                     db_baseline=seg.get("db_baseline") if isinstance(seg.get("db_baseline"), dict) else None,
                 )
                 if not p_days and fallback_home is not None and fallback_home != p_home:
-                    p_days, p_buckets = _session_days_and_buckets_from_source(
+                    p_days, p_buckets, p_slices = _session_usage_from_source(
                         agy_sid=p_agy_sid,
                         sess_model=str(seg.get("sess_model") or ""),
                         api_calls=int(seg.get("api_calls") or 0),
@@ -1986,6 +2292,7 @@ def collect_accounts_usage(profile_dir: str | Path, *, store: Any = None) -> dic
                         hermes_sid=p_hermes_sid,
                         days=p_days,
                         buckets=p_buckets,
+                        slices=p_slices,
                         mark_deleted=False,
                         entry_key=p_seg_key,
                     ):
@@ -1996,13 +2303,13 @@ def collect_accounts_usage(profile_dir: str | Path, *, store: Any = None) -> dic
 
         handoff_suspect_sids = [
             hermes_sid
-            for acct, agy_sid, hermes_sid, _days, _bkts, _off, _ep in live_updates
+            for acct, agy_sid, hermes_sid, _days, _bkts, _slcs, _off, _ep in live_updates
             if hermes_sid and agy_sid and any(
                 isinstance(k, str) and f":{agy_sid}:handoff:" in k for k in sessions
             )
         ]
         current_bindings = _current_session_bindings(db_path, handoff_suspect_sids)
-        for acct, agy_sid, hermes_sid, days, buckets, snap_offset, snap_epoch in live_updates:
+        for acct, agy_sid, hermes_sid, days, buckets, slices, snap_offset, snap_epoch in live_updates:
             cur_acct: Optional[str] = None
             if hermes_sid in current_bindings:
                 cur_acct, cur_offset, cur_epoch = current_bindings[hermes_sid]
@@ -2021,6 +2328,7 @@ def collect_accounts_usage(profile_dir: str | Path, *, store: Any = None) -> dic
                 hermes_sid=hermes_sid,
                 days=days,
                 buckets=buckets,
+                slices=slices,
                 mark_deleted=False,
                 current_account=cur_acct,
             ):
@@ -2040,9 +2348,12 @@ def collect_accounts_usage(profile_dir: str | Path, *, store: Any = None) -> dic
     acc_all: dict[str, dict[str, Any]] = {}
     acc_today: dict[str, dict[str, Any]] = {}
     acc_week: dict[str, dict[str, Any]] = {}
+    acc_cycle: dict[str, dict[str, Any]] = {}
     acc_models: dict[str, dict[str, dict[str, Any]]] = {}
     acc_models_today: dict[str, dict[str, dict[str, Any]]] = {}
     acc_models_week: dict[str, dict[str, dict[str, Any]]] = {}
+    acc_models_cycle: dict[str, dict[str, dict[str, Any]]] = {}
+    acc_cycle_approx: dict[str, bool] = {}
 
     def _add_model_stat(
         m_map: dict[str, dict[str, Any]],
@@ -2078,19 +2389,29 @@ def collect_accounts_usage(profile_dir: str | Path, *, store: Any = None) -> dic
             acct = entry.get("account_id")
             days = entry.get("days")
             buckets = entry.get("buckets")
+            slices = entry.get("slices")
             has_buckets = isinstance(buckets, dict) and bool(buckets)
+            has_slices = isinstance(slices, dict) and bool(slices)
             if not isinstance(acct, str) or not acct or (not has_buckets and (not isinstance(days, dict) or not days)):
                 continue
+            acct_cycle = cycle_windows.get(acct)
+            if acct_cycle is None:
+                acct_cycle = resolve_cycle_window(None, now_ms=now_wall_ms)
+                cycle_windows[acct] = acct_cycle
             b_all = acc_all.setdefault(acct, _new_bucket())
             b_today = acc_today.setdefault(acct, _new_bucket())
             b_week = acc_week.setdefault(acct, _new_bucket())
+            b_cycle = acc_cycle.setdefault(acct, _new_bucket())
             m_map = acc_models.setdefault(acct, {})
             m_map_today = acc_models_today.setdefault(acct, {})
             m_map_week = acc_models_week.setdefault(acct, {})
+            m_map_cycle = acc_models_cycle.setdefault(acct, {})
 
             saw_any = False
             saw_today = False
             saw_week = False
+            saw_cycle = False
+            entry_updated_at = entry.get("updated_at")
 
             def _apply_bucket_row(
                 local_day: str,
@@ -2098,8 +2419,10 @@ def collect_accounts_usage(profile_dir: str | Path, *, store: Any = None) -> dic
                 mk: str,
                 vec: Any,
                 force_over: Optional[bool],
+                *,
+                also_cycle_legacy: bool = False,
             ) -> None:
-                nonlocal saw_any, saw_today, saw_week
+                nonlocal saw_any, saw_today, saw_week, saw_cycle
                 if not isinstance(vec, list) or len(vec) < 5:
                     return
                 reqs = max(0, int(vec[0] or 0))
@@ -2140,6 +2463,18 @@ def collect_accounts_usage(profile_dir: str | Path, *, store: Any = None) -> dic
                         cost=cost, saved=saved,
                     )
                     _add_model_stat(m_map_week, mk, reqs, total_tok, cost)
+                if also_cycle_legacy:
+                    pool_win = _cycle_window_for_model(acct_cycle, mk)
+                    in_cycle, approx = _legacy_day_in_cycle(local_day, pool_win, entry_updated_at)
+                    if approx or (in_cycle and pool_win.get("approximate")):
+                        acc_cycle_approx[acct] = True
+                    if in_cycle:
+                        saw_cycle = True
+                        _add_event(
+                            b_cycle, requests=reqs, inp=inp, cr=cr, cw=cw, out=out,
+                            cost=cost, saved=saved,
+                        )
+                        _add_model_stat(m_map_cycle, mk, reqs, total_tok, cost)
 
             if has_buckets:
                 for local_day, bmap in buckets.items():
@@ -2149,7 +2484,10 @@ def collect_accounts_usage(profile_dir: str | Path, *, store: Any = None) -> dic
                         if not isinstance(bkey, str) or bkey.count("|") < 2:
                             continue
                         utc_day, mk, tier_flag = bkey.rsplit("|", 2)
-                        _apply_bucket_row(local_day, utc_day, mk, vec, tier_flag == "1")
+                        _apply_bucket_row(
+                            local_day, utc_day, mk, vec, tier_flag == "1",
+                            also_cycle_legacy=not has_slices,
+                        )
             else:
                 assert isinstance(days, dict)
                 for day_str, model_map in days.items():
@@ -2162,31 +2500,95 @@ def collect_accounts_usage(profile_dir: str | Path, *, store: Any = None) -> dic
                         inp = max(0, int(vec[1] or 0))
                         cr = max(0, int(vec[2] or 0))
                         force_over = (reqs > 0) and ((inp + cr) > 200_000 * reqs)
-                        _apply_bucket_row(day_str, day_str, mk, vec, force_over)
+                        _apply_bucket_row(
+                            day_str, day_str, mk, vec, force_over,
+                            also_cycle_legacy=not has_slices,
+                        )
+
+            if has_slices:
+                assert isinstance(slices, dict)
+                for min_str, smap in slices.items():
+                    if not isinstance(smap, dict):
+                        continue
+                    try:
+                        epoch_min = int(min_str)
+                    except (TypeError, ValueError):
+                        continue
+                    utc_day = _utc_day_str(epoch_min * 60_000)
+                    for skey, vec in smap.items():
+                        if not isinstance(skey, str) or "|" not in skey or not isinstance(vec, list) or len(vec) < 5:
+                            continue
+                        mk, tier_flag = skey.rsplit("|", 1)
+                        pool_win = _cycle_window_for_model(acct_cycle, mk)
+                        if not _slice_in_cycle(epoch_min, pool_win):
+                            continue
+                        reqs = max(0, int(vec[0] or 0))
+                        inp = max(0, int(vec[1] or 0))
+                        cr = max(0, int(vec[2] or 0))
+                        cw = max(0, int(vec[3] or 0))
+                        out = max(0, int(vec[4] or 0))
+                        total_tok = inp + cr + cw + out
+                        if reqs <= 0 and total_tok <= 0:
+                            continue
+                        if pool_win.get("approximate"):
+                            acc_cycle_approx[acct] = True
+                        saw_cycle = True
+                        cost, saved = estimate_cost_detail(
+                            mk,
+                            inp,
+                            cr,
+                            out,
+                            cache_write_tokens=cw,
+                            date_str=utc_day,
+                            rates=rates,
+                            force_over200k=(tier_flag == "1"),
+                        )
+                        _add_event(
+                            b_cycle, requests=reqs, inp=inp, cr=cr, cw=cw, out=out,
+                            cost=cost, saved=saved,
+                        )
+                        _add_model_stat(m_map_cycle, mk, reqs, total_tok, cost)
+
             if saw_any:
                 b_all["sessions"] += 1
             if saw_today:
                 b_today["sessions"] += 1
             if saw_week:
                 b_week["sessions"] += 1
+            if saw_cycle:
+                b_cycle["sessions"] += 1
         except Exception:
             logger.warning("agy usage: skipping corrupted ledger entry", exc_info=True)
 
     by_account: dict[str, dict[str, Any]] = {}
     for acct, b_all in acc_all.items():
+        acct_cycle = cycle_windows.get(acct) or resolve_cycle_window(None, now_ms=now_wall_ms)
         all_models = _top_models(acc_models.get(acct, {}))
         today_models = _top_models(acc_models_today.get(acct, {}))
         week_models = _top_models(acc_models_week.get(acct, {}))
+        cycle_models = _top_models(acc_models_cycle.get(acct, {}))
+        for model in cycle_models:
+            pool_window = _cycle_window_for_model(acct_cycle, model["model"])
+            model.update(cycle_pool=pool_window["pool"], cycle_status=pool_window["status"],
+                         cycle_start_ms=pool_window["start_ms"], cycle_reset_ms=pool_window["reset_ms"])
         all_bucket = _finalize_bucket(b_all, fx_rate)
         today_bucket = _finalize_bucket(acc_today[acct], fx_rate)
         week_bucket = _finalize_bucket(acc_week[acct], fx_rate)
+        cycle_bucket = _finalize_bucket(acc_cycle[acct], fx_rate)
         all_bucket["models"] = all_models
         today_bucket["models"] = today_models
         week_bucket["models"] = week_models
+        cycle_bucket["models"] = cycle_models
+        cycle_bucket["cycle_start_ms"] = acct_cycle["start_ms"]
+        cycle_bucket["cycle_reset_ms"] = acct_cycle["reset_ms"]
+        cycle_bucket["cycle_status"] = acct_cycle["status"]
+        cycle_bucket["cycle_multiple_pools"] = len(acct_cycle["pools"]) > 1
+        cycle_bucket["cycle_approximate"] = bool(acc_cycle_approx.get(acct))
         by_account[acct] = {
             "all": all_bucket,
             "today": today_bucket,
             "week": week_bucket,
+            "cycle": cycle_bucket,
             "models": all_models,
         }
 
@@ -2204,7 +2606,7 @@ def collect_accounts_usage(profile_dir: str | Path, *, store: Any = None) -> dic
     if corrupt_backup:
         result["ledger_backup"] = Path(str(corrupt_backup)).name
     watched_tuple = tuple(dict.fromkeys(watched_paths))
-    fresh_stamp = f"{_db_stamp(db_path, ledger_path, watched_tuple)}|{pricing.get('checkedAt')}|{fx_rate}|{today_str}"
+    fresh_stamp = f"{_db_stamp(db_path, ledger_path, (*watched_tuple, quota_path))}|{pricing.get('checkedAt')}|{fx_rate}|{today_str}|{cycle_stamp}"
     with _lock:
         _usage_cache[pkey] = (now_m + 1.5, fresh_stamp, result, watched_tuple)
     return result
@@ -2391,9 +2793,20 @@ def session_audit_health(
     }
 
 
-def empty_usage(fx_rate: float = _DEFAULT_FX_CNY) -> dict[str, Any]:
+def empty_usage(
+    fx_rate: float = _DEFAULT_FX_CNY,
+    *,
+    quota_snapshot: Optional[dict[str, Any]] = None,
+    now_ms: Optional[int] = None,
+) -> dict[str, Any]:
     def _zero():
         b = _finalize_bucket(_new_bucket(), fx_rate)
         b["models"] = []
         return b
-    return {"all": _zero(), "today": _zero(), "week": _zero(), "models": []}
+    cw = resolve_cycle_window(quota_snapshot, now_ms=now_ms)
+    cycle_zero = _zero()
+    cycle_zero["cycle_start_ms"] = cw["start_ms"]
+    cycle_zero["cycle_reset_ms"] = cw["reset_ms"]
+    cycle_zero["cycle_status"] = cw["status"]
+    cycle_zero["cycle_approximate"] = False
+    return {"all": _zero(), "today": _zero(), "week": _zero(), "cycle": cycle_zero, "models": []}

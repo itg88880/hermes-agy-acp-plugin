@@ -51,6 +51,13 @@ FALLBACK_OPEN = ("[Operator instructions for this AGY session. The CLI did not a
                  "system-prompt append, so they travel as text with this message.]")
 FALLBACK_CLOSE = "[End of operator instructions.]"
 
+#: Deterministic, frozen-prefix hint advising AGY to offload heavy/long tasks via delegation_bridge.
+DELEGATION_ROUTING_HINT = (
+    "Offload heavy/long tasks (>45s builds, full test suites, broad multi-file sweeps, "
+    "second-opinion reviews) via `delegate_launch` + `delegate_result` to free/low-cost "
+    "worker routes so this main session stays slim and preserves KV cache."
+)
+
 
 def normalize(instructions: Any) -> str:
     """Plain text of the rules: control-stripped, blank runs collapsed, bounded.
@@ -102,5 +109,11 @@ def fallback_text(instructions: Any) -> Optional[str]:
     return f"{FALLBACK_OPEN}\n\n{text}\n\n{FALLBACK_CLOSE}"
 
 
-__all__ = ["EMPTY_MODE", "META_MODE", "TEXT_MODE", "fallback_text", "mode", "normalize",
+def delegation_routing_hint() -> str:
+    """Return the frozen-prefix cost-aware delegation routing hint for AGY sessions."""
+    return DELEGATION_ROUTING_HINT
+
+
+__all__ = ["DELEGATION_ROUTING_HINT", "EMPTY_MODE", "META_MODE", "TEXT_MODE",
+           "delegation_routing_hint", "fallback_text", "mode", "normalize",
            "session_meta", "supported"]

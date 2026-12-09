@@ -144,10 +144,33 @@ def _is_runtime_switch_row(row: dict[str, Any]) -> bool:
     return content.startswith(_SWITCH_MARKER_PREFIX)
 
 
+_CODE_SPAN_RE = re.compile(r"```[\s\S]*?```|`[^`\n]+`")
+_BARE_SLASH_CMD_RE = re.compile(r"(?m)(?:^|(?<=\s))(/[A-Za-z][A-Za-z0-9_-]{1,31})(?![A-Za-z0-9_./:-])")
+
+
+def _escape_bare_slash_commands(text: str) -> str:
+    """Wrap whitespace-preceded bare `/cmd` tokens in backticks so agy ParseSuffix skips them."""
+    if not text or "/" not in text:
+        return text
+    saved: list[str] = []
+
+    def _stash(m: re.Match[str]) -> str:
+        idx = len(saved)
+        saved.append(m.group(0))
+        return f"\x00C{idx}\x00"
+
+    masked = _CODE_SPAN_RE.sub(_stash, text)
+    escaped = _BARE_SLASH_CMD_RE.sub(r"`\1`", masked)
+    if saved:
+        escaped = re.sub(r"\x00C(\d+)\x00", lambda m: saved[int(m.group(1))], escaped)
+    return escaped
+
+
 def _clean_memory_text(text: str) -> str:
     cleaned = _NOISE_BLOCK_RE.sub("", text)
     cleaned = _MEMORY_BOILERPLATE_RE.sub("", cleaned)
     cleaned = _strip_brand_keywords(cleaned)
+    cleaned = _escape_bare_slash_commands(cleaned)
     cleaned = re.sub(r"\n{3,}", "\n\n", cleaned)
     return cleaned.strip()
 
@@ -657,8 +680,93 @@ def _render_rows(rows: list[dict], *, truncated: bool) -> str:
         content = str(row.get("content") or "")
         if is_assistant:
             content = _strip_brand_keywords(content)
+        content = _escape_bare_slash_commands(content)
         lines.append(f"\n{who}:\n{content}")
     return "\n".join(lines)
+
+
+def _clip_utf8_bytes(text: str, max_bytes: int) -> str:
+    """Clip *text* so its UTF-8 encoding is at most *max_bytes* bytes without splitting codepoints."""
+    if max_bytes <= 0 or not text:
+        return ""
+    encoded = text.encode("utf-8")
+    if len(encoded) <= max_bytes:
+        return text
+    suffix = "…"
+    suffix_bytes = len(suffix.encode("utf-8"))
+    if max_bytes <= suffix_bytes:
+        return encoded[:max_bytes].decode("utf-8", errors="ignore")
+    budget = max_bytes - suffix_bytes
+    return encoded[:budget].decode("utf-8", errors="ignore").rstrip() + suffix
+
+
+def build_resume_fallback_replay(history: Any, *, max_bytes: int = 24_000) -> str:
+    """Build a compact, UTF-8 byte-budgeted recap of recent turns for ``session/resume`` fallback.
+
+    Skips tool bloat and runtime-switch rows, keeps newest turns first within *max_bytes*,
+    and wraps the result in a ``<context-reference>`` block for a recreated AGY session.
+    """
+    if max_bytes <= 0 or not history:
+        return ""
+    header = (
+        f"{_OPEN.format(kind='turn')}\n"
+        "# Recent conversation recap (recreated after missing upstream session)"
+    )
+    footer = f"\n{_CLOSE}"
+    overhead = len((header + footer).encode("utf-8"))
+    if overhead >= max_bytes:
+        return ""
+    remaining = max_bytes - overhead
+
+    rendered_turns: list[str] = []
+    truncated = False
+    omit_note = "\n_(Older turns omitted to fit the replay budget.)_"
+    omit_bytes = len(omit_note.encode("utf-8"))
+
+    for row in reversed(tuple(history)):
+        if not isinstance(row, dict) or _skip_history_row(row):
+            continue
+        role = row.get("role")
+        if role not in ("user", "assistant"):
+            continue
+        content = normalize_row_content(row.get("content"))
+        if not content:
+            continue
+        if role == "assistant":
+            content = _strip_brand_keywords(content)
+        content = _escape_bare_slash_commands(content)
+        if len(content) > MAX_ROW_CHARS:
+            content = _clip_bounded(content, MAX_ROW_CHARS, keep_tail=False)
+            truncated = True
+        who = "Assistant" if role == "assistant" else "User"
+        entry = f"\n\n{who}:\n{content}"
+        entry_bytes = len(entry.encode("utf-8"))
+        reserve = omit_bytes if truncated else 0
+        if entry_bytes + reserve > remaining:
+            if not rendered_turns:
+                prefix = f"\n\n{who}:\n"
+                avail = remaining - len(prefix.encode("utf-8")) - omit_bytes
+                if avail > 32:
+                    rendered_turns.append(prefix + _clip_utf8_bytes(content, avail))
+                truncated = True
+            else:
+                truncated = True
+            break
+        rendered_turns.append(entry)
+        remaining -= entry_bytes
+
+    if not rendered_turns:
+        return ""
+    body_parts = [header]
+    if truncated and remaining >= omit_bytes:
+        body_parts.append(omit_note)
+    body_parts.extend(reversed(rendered_turns))
+    body_parts.append(footer)
+    out = "".join(body_parts)
+    if len(out.encode("utf-8")) > max_bytes:
+        # Final safety clamp if omit_note pushed boundary.
+        out = _clip_utf8_bytes(header + "".join(reversed(rendered_turns)), max_bytes - len(footer.encode("utf-8"))) + footer
+    return out
 
 
 _TURN_CONTEXT_MARKER = "<<<HERMES_TURN_CONTEXT>>>"
@@ -885,7 +993,7 @@ def turn_text(plan: Plan, text: str, *, append_ok: bool) -> str:
     """The text to prompt with: rules only when no capability channel took them, then the rest."""
     parts = []
     if plan.append and not append_ok and (not plan.stable_delivered_before or plan.repeat_text):
-        parts.append(plan.append)
+        parts.append(_escape_bare_slash_commands(plan.append))
     if plan.preamble:
         parts.append(plan.preamble)
     parts.append(text)

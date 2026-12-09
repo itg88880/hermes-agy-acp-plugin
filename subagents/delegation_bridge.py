@@ -55,6 +55,8 @@ else:
 
 from hermes_constants import get_hermes_home
 
+from ..core.result_budget import bound_json_field
+
 try:
     from ..features.activity import redact_secrets
 except Exception:
@@ -64,16 +66,23 @@ except Exception:
 _MAX_CHILDREN = 6
 _MAX_GOAL = 12_000
 _MAX_CONTEXT = 24_000
-_MAX_SUMMARY = 24_000
-_DEFAULT_RUN_WAIT = 180
-_DEFAULT_RESULT_WAIT = 120
-_MAX_WAIT = 300
+_DEFAULT_RUN_WAIT = 85
+_DEFAULT_RESULT_WAIT = 85
+_MAX_WAIT = 165
 _TURN_TTL = 600
 _MAX_CHILD_TIMEOUT = 60
 _MAX_CAPTURED_WORKTREES = 256
 
 _WORKTREE_CAPTURE_LOCK = RLock()
 _CAPTURED_WORKTREES: dict[str, dict] = {}
+
+
+def _redact_result(text: str) -> str:
+    try:
+        from agent.subagents.redaction import redact_child_text
+    except ModuleNotFoundError:
+        from tools.delegation_redaction import redact_child_text
+    return redact_child_text(text, force=True)
 
 
 def _sanitize_worktree_payload(raw_wt) -> dict | None:
@@ -102,10 +111,9 @@ def _sanitize_worktree_payload(raw_wt) -> dict | None:
     raw_note = raw_wt.get("note")
     if isinstance(raw_note, str) and raw_note.strip():
         try:
-            from tools.delegation_redaction import redact_child_text
-            out["note"] = redact_child_text(raw_note.strip(), force=True)[:1024]
+            out["note"] = _redact_result(raw_note.strip())[:1024]
         except Exception:
-            out["note"] = raw_note.strip()[:1024]
+            pass
     if not any(k in out for k in ("branch", "archive", "path")):
         return None
     return out
@@ -151,7 +159,7 @@ def _wrap_child_lifecycle_fn(orig):
 def _ensure_worktree_capture_hook() -> None:
     """Capture ``raw['worktree']`` before Hermes ``SubagentLifecycleService._run`` drops it."""
     with _WORKTREE_CAPTURE_LOCK:
-        for mod_name in ("tools.delegate_tool", "tools.delegate_tool_results"):
+        for mod_name in ("agent.subagents.spawn", "tools.delegate_tool", "tools.delegate_tool_results"):
             try:
                 mod = __import__(mod_name, fromlist=["_run_child_lifecycle"])
             except Exception:
@@ -259,8 +267,9 @@ def _build_tool_schemas(routes: dict[str, dict], default_target: str, mode: str)
     key_prop = {"type": "string", "pattern": "^[A-Za-z0-9][A-Za-z0-9_-]{0,47}$"}
     return {
         "delegate_run": (
-            f"Run one {scope_desc} on a configured non-AGY target and wait for completion in a single call "
-            f"(no polling). {targets_note}",
+            f"Run one {scope_desc} on a configured non-AGY target and wait up to {_DEFAULT_RUN_WAIT}s per poll "
+            f"slice; if still running, it continues in the background and returns a handle for "
+            f"delegate_result(handle=...). {targets_note}",
             _object(
                 {
                     "job_key": key_prop,
@@ -271,7 +280,10 @@ def _build_tool_schemas(routes: dict[str, dict], default_target: str, mode: str)
                         "type": "integer",
                         "minimum": 5,
                         "maximum": _MAX_WAIT,
-                        "description": f"Seconds to wait for completion (default {_DEFAULT_RUN_WAIT}).",
+                        "description": (
+                            f"Seconds to wait per HTTP poll slice before returning status='running' while "
+                            f"the worker continues in the background (default {_DEFAULT_RUN_WAIT}, max {_MAX_WAIT})."
+                        ),
                     },
                 },
                 required=["job_key", "goal"],
@@ -291,8 +303,9 @@ def _build_tool_schemas(routes: dict[str, dict], default_target: str, mode: str)
             ),
         ),
         "delegate_result": (
-            "Wait for and read an opaque handle from delegate_launch or delegate_run. "
-            "Repeated completed reads return the same snapshot (use result_hash to deduplicate).",
+            "Wait up to one poll slice for an opaque handle from delegate_launch or delegate_run; if status is "
+            "'running', call delegate_result(handle=...) again until terminal (background execution continues "
+            "across polls). Repeated completed reads return the same snapshot (use result_hash to deduplicate).",
             _object(
                 {
                     "handle": {"type": "string", "pattern": "^[A-Za-z0-9_-]{43}$"},
@@ -300,7 +313,10 @@ def _build_tool_schemas(routes: dict[str, dict], default_target: str, mode: str)
                         "type": "integer",
                         "minimum": 0,
                         "maximum": _MAX_WAIT,
-                        "description": f"Seconds to wait before returning if still running (default {_DEFAULT_RESULT_WAIT}).",
+                        "description": (
+                            f"Seconds to wait per poll slice before returning if still running "
+                            f"(default {_DEFAULT_RESULT_WAIT}, max {_MAX_WAIT})."
+                        ),
                     },
                 },
                 required=["handle"],
@@ -402,7 +418,9 @@ class _Scope:
             return self._result(arguments)
         except _Refused as exc:
             logger.warning("ACP delegation bridge refused %s: %s", name, exc)
-            return {"error": "DELEGATION_REFUSED", "message": str(exc)}
+            reply = {"error": "DELEGATION_REFUSED", "message": str(exc)}
+            reply["message"] = bound_json_field(reply, "message")
+            return reply
         except Exception:
             logger.warning("ACP delegation bridge: native %s failed", name, exc_info=True)
             return {"error": "NATIVE_DELEGATION_ERROR"}
@@ -524,7 +542,9 @@ class _Scope:
 
         approved, deny_msg = self._approve_delegation(tool_name, target_name, goal=goal, context=_clean_ctx)
         if not approved:
-            return {"error": "NOT_APPROVED", "message": deny_msg}
+            reply = {"error": "NOT_APPROVED", "message": deny_msg}
+            reply["message"] = bound_json_field(reply, "message")
+            return reply
 
         with self.lock:
             if not self._active_unlocked():
@@ -657,11 +677,17 @@ class _Scope:
                 "state": state,
             }
             if not result.ready:
-                return reply
+                return {
+                    **reply,
+                    "status": "running",
+                    "message": (
+                        f"Still running in background; call delegate_result(handle={job.opaque!r}) "
+                        "to wait for completion."
+                    ),
+                }
             reply["result_hash"] = result.result_hash
             if state == "SUCCEEDED":
-                from tools.delegation_redaction import redact_child_text
-                reply["summary"] = redact_child_text(result.summary or "", force=True)[:_MAX_SUMMARY]
+                reply["summary"] = _redact_result(result.summary or "")
             else:
                 reply["error"] = "CHILD_DID_NOT_COMPLETE"
             raw_wt = getattr(result, "worktree", None)
@@ -674,6 +700,8 @@ class _Scope:
             worktree_payload = _sanitize_worktree_payload(raw_wt) or captured_wt
             if worktree_payload is not None:
                 reply["worktree"] = worktree_payload
+            if "summary" in reply:
+                reply["summary"] = bound_json_field(reply, "summary")
             job.terminal = reply
             return _copy_terminal_reply(reply)
 
@@ -789,7 +817,10 @@ def _bridge_routes(policy: Mapping, *, mode: str) -> tuple[dict[str, dict], str]
 
 
 def _verify_route(agent, route: Mapping, *, mode: str = "full") -> dict:
-    from tools.delegate_tool_config import _resolve_delegation_credentials
+    try:
+        from agent.subagents.config import _resolve_delegation_credentials
+    except ModuleNotFoundError:
+        from tools.delegate_tool_config import _resolve_delegation_credentials
     try:
         creds = _resolve_delegation_credentials(dict(route), agent)
     except ValueError:
@@ -903,7 +934,10 @@ def _tool_free_inherits_mcp(agent, policy: Mapping) -> bool:
     if raw_inherit is False or (isinstance(raw_inherit, str) and raw_inherit.strip().lower() in {"false", "0", "no", "off"}):
         return False
     try:
-        from tools.delegate_tool_config import _get_inherit_mcp_toolsets
+        try:
+            from agent.subagents.config import _get_inherit_mcp_toolsets
+        except ModuleNotFoundError:
+            from tools.delegate_tool_config import _get_inherit_mcp_toolsets
         if raw_inherit is None and not _get_inherit_mcp_toolsets():
             return False
     except Exception:
@@ -923,7 +957,10 @@ def _tool_free_inherits_mcp(agent, policy: Mapping) -> bool:
     else:
         parent_toolsets = set()
     try:
-        from tools.delegate_tool_toolsets import _is_mcp_toolset_name
+        try:
+            from agent.subagents.toolsets import _is_mcp_toolset_name
+        except ModuleNotFoundError:
+            from tools.delegate_tool_toolsets import _is_mcp_toolset_name
     except Exception:
         def _is_mcp_toolset_name(name: str) -> bool:
             return bool(name and str(name).startswith("mcp-"))

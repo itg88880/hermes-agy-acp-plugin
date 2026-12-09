@@ -1,7 +1,9 @@
 """Bounded stdio ACP client for the local, interactive Desktop spike (POSIX)."""
 import atexit
+import errno
 import functools
-from collections.abc import Mapping
+import hashlib
+from collections.abc import Mapping, Sequence
 import importlib
 import json
 import logging
@@ -10,8 +12,10 @@ import os
 import re
 from pathlib import Path
 import selectors
+import shutil
 import signal
 import socket
+import stat
 import subprocess
 import sys
 import threading
@@ -38,21 +42,220 @@ _MAX_POOL_ENTRIES = 8
 _REAPER_POLL_S = 15.0
 
 # Exact full-reply failure notices returned by Antigravity ACP dialect.
+_VERIFICATION_NOTICE_RE = re.compile(
+    r'\A(?:'
+    r'\u26a0 Verification Required(?:: [^\n]*|\nVerify your account to continue\.?)?'
+    r'|\u26a0 Verify your account to continue\.?'
+    r'|Verify your account to continue\.'
+    r')\Z'
+)
 _OFFICIAL_FAILURE_NOTICE_RE = re.compile(
     r'\A(?:'
-    r'\u26a0 (?:UNAUTHENTICATED \(code 401\)|agent executor error): [^\n]*'
+    r'(?:\u26a0\s*)?UNAUTHENTICATED\s*(?:\(code\s*\d+\))?:[^\n]*'
+    r'|\u26a0\s*agent executor error:[^\n]*'
+    r'|\u26a0\s*Verification Required(?::[^\n]*|\nVerify your account to continue\.?)?'
+    r'|\u26a0\s*Verify your account to continue\.?'
+    r'|Verify your account to continue\.'
     r'|API key not valid\. Please pass a valid API key\.'
     r'|Agent execution error: failed to create Gemini client: [^\n]*'
     r'|Agent connection was lost and could not be re-established: Failed to rebuild agent: [\s\S]*'
+    r'|\u26a0\s*RESOURCE_EXHAUSTED[^\n]*'
+    r'|(?:Error:\s*)?RESOURCE_EXHAUSTED(?::[^\n]*|\s*\((?:code\s*)?\d+\)[^\n]*)'
+    r'|(?:\u26a0\s*|Error:\s*)Quota exceeded[^\n]*'
+    r'|Quota exceeded(?::[^\n]*|\s+for\s+this\s+model\.?)'
+    r'|\u26a0\s*High traffic[^\n]*'
+    r'|(?:\u26a0\s*|HTTP\s+)429(?:\s*(?::|Too Many Requests|Rate limit|RESOURCE_EXHAUSTED)[^\n]*)?'
+    r'|429\s*(?::|Too Many Requests|Rate limit|RESOURCE_EXHAUSTED)[^\n]*'
+    r'|(?:\u26a0\s*|Error:\s*)Rate limit[^\n]*'
+    r'|Rate limit(?:\s*(?:exceeded|reached|hit|error)(?:\s*[:.!(\[]|\s*$)|:[^\n]*)'
+    r'|(?:\u26a0\s*|Error:\s*)Too Many Requests[^\n]*'
+    r'|Too Many Requests(?:\s*[:.!(\[][^\n]*|\s*$)'
+    r'|\u26a0\s*Network(?:\s*(?:error|issue|connection|timeout|unavailable)[^\n]*|[:.][^\n]*)'
+    r'|(?:\u26a0\s*|Error:\s*)?API error \(attempt \d+\)(?:\s*:[^\n]*|\s*$)'
+    r'|(?:\u26a0\s*|Error:\s*)[Cc]onnection lost(?:\s*[:.!(\[][^\n]*|\s*$)'
+    r'|[Cc]onnection lost(?::[^\n]*|\s*[.!(\[][^\n]*)'
     r')\Z'
 )
-_OFFICIAL_NOTICE_PREFIXES = (
+# Exact prefixes held across chunk splits until they either complete a known official notice
+# or diverge (at which point normal prose flushes immediately).
+_OFFICIAL_SINGLE_LINE_PREFIXES = (
+    '\u26a0 UNAUTHENTICATED (code 401):',
+    'UNAUTHENTICATED (code 401):',
+    'UNAUTHENTICATED:',
+    '\u26a0 agent executor error:',
+    '\u26a0 Verification Required:',
+    'Agent execution error: failed to create Gemini client: ',
+    '\u26a0 RESOURCE_EXHAUSTED',
+    'Error: RESOURCE_EXHAUSTED',
+    'RESOURCE_EXHAUSTED:',
+    '\u26a0 Quota exceeded',
+    'Error: Quota exceeded',
+    'Quota exceeded:',
+    'Quota exceeded for this model',
+    '\u26a0 High traffic',
+    '\u26a0 429',
+    'HTTP 429',
+    '429:',
+    '429 Too Many Requests',
+    '429 Rate limit',
+    '429 RESOURCE_EXHAUSTED',
+    '\u26a0 Rate limit',
+    'Error: Rate limit',
+    'Rate limit:',
+    'Rate limit exceeded:',
+    'Rate limit exceeded.',
+    'Rate limit exceeded!',
+    'Rate limit exceeded(',
+    'Rate limit reached:',
+    'Rate limit hit:',
+    'Rate limit error:',
+    '\u26a0 Too Many Requests',
+    'Error: Too Many Requests',
+    'Too Many Requests:',
+    'Too Many Requests.',
+    'Too Many Requests!',
+    '\u26a0 Network error',
+    '\u26a0 Network issue',
+    '\u26a0 Network connection',
+    '\u26a0 Network timeout',
+    '\u26a0 Network unavailable',
+    '\u26a0 Network:',
+    '\u26a0 Connection lost',
+    '\u26a0 connection lost',
+    'Error: Connection lost',
+    'Error: connection lost',
+    'Connection lost:',
+    'Connection lost.',
+    'connection lost:',
+    'connection lost.',
+)
+_OFFICIAL_MULTILINE_PREFIXES = (
+    'Agent connection was lost and could not be re-established: Failed to rebuild agent: ',
+)
+_OFFICIAL_HOLD_PREFIXES = (
     '\u26a0 UNAUTHENTICATED (code 401): ',
+    'UNAUTHENTICATED (code 401): ',
+    'UNAUTHENTICATED: ',
     '\u26a0 agent executor error: ',
+    '\u26a0 Verification Required\nVerify your account to continue.',
+    '\u26a0 Verification Required: ',
+    '\u26a0 Verify your account to continue.',
+    'Verify your account to continue.',
     'API key not valid. Please pass a valid API key.',
     'Agent execution error: failed to create Gemini client: ',
     'Agent connection was lost and could not be re-established: Failed to rebuild agent: ',
+    '\u26a0 RESOURCE_EXHAUSTED',
+    'Error: RESOURCE_EXHAUSTED',
+    'RESOURCE_EXHAUSTED:',
+    'RESOURCE_EXHAUSTED (code ',
+    '\u26a0 Quota exceeded',
+    'Error: Quota exceeded',
+    'Quota exceeded:',
+    'Quota exceeded for this model.',
+    '\u26a0 High traffic',
+    '\u26a0 429',
+    'HTTP 429',
+    '429:',
+    '429 Too Many Requests',
+    '429 Rate limit',
+    '429 RESOURCE_EXHAUSTED',
+    '\u26a0 Rate limit',
+    'Error: Rate limit',
+    'Rate limit exceeded',
+    'Rate limit reached',
+    'Rate limit hit',
+    'Rate limit error',
+    'Rate limit:',
+    '\u26a0 Too Many Requests',
+    'Error: Too Many Requests',
+    'Too Many Requests',
+    '\u26a0 Network error',
+    '\u26a0 Network issue',
+    '\u26a0 Network connection',
+    '\u26a0 Network timeout',
+    '\u26a0 Network unavailable',
+    '\u26a0 Network:',
+    '\u26a0 API error (attempt ',
+    'Error: API error (attempt ',
+    'API error (attempt ',
+    '\u26a0 Connection lost',
+    '\u26a0 connection lost',
+    'Error: Connection lost',
+    'Error: connection lost',
+    'Connection lost:',
+    'Connection lost.',
+    'connection lost:',
+    'connection lost.',
 )
+_OFFICIAL_NOTICE_PREFIXES = _OFFICIAL_HOLD_PREFIXES
+_VERIFICATION_REQUIRED_DIAG = (
+    'Verification Required: AGY account requires Google verification (VALIDATION_REQUIRED).'
+)
+_OFFICIAL_NOTICE_DIAG_BY_CODE = {
+    'verification_required': _VERIFICATION_REQUIRED_DIAG,
+    'auth': 'AGY authentication failed (UNAUTHENTICATED / invalid API key).',
+    'quota_exhausted': 'AGY quota exhausted (RESOURCE_EXHAUSTED).',
+    'rate_limited': 'AGY rate limit / high traffic reached (HTTP 429).',
+    'transient_network': 'AGY transient upstream/network error (connection lost or API retry failed).',
+    'agent_error': 'AGY agent executor error.',
+}
+
+
+def _sanitize_official_notice_error(notice: str | None, err_code: str | None = None) -> str:
+    """Map a matched official CLI error notice to a fixed, sanitized diagnostic message."""
+    code = str(err_code or _classify_official_notice(notice) or 'agent_error').strip().lower()
+    return _OFFICIAL_NOTICE_DIAG_BY_CODE.get(code, _OFFICIAL_NOTICE_DIAG_BY_CODE['agent_error'])
+
+
+def _classify_official_notice(notice: str | None) -> str | None:
+    """Classify a confirmed official ACP failure notice into a Stage-2 failover error_code."""
+    s = str(notice or '').replace('\r\n', '\n').strip()
+    if not s:
+        return None
+    low = s.lower()
+    # Local HTTP proxy 407 ("Proxy verification required") must never be misclassified as account verification.
+    if 'proxy' in low or re.search(r'(?<!\d)407(?!\d)', low):
+        return 'transient_network'
+    if _VERIFICATION_NOTICE_RE.fullmatch(s) or 'verification required' in low or 'verify your account' in low:
+        return 'verification_required'
+    if 'unauthenticated' in low or 'api key not valid' in low:
+        return 'auth'
+    if 'resource_exhausted' in low or 'quota exceeded' in low:
+        return 'quota_exhausted'
+    if 'high traffic' in low or 'rate limit' in low or 'too many requests' in low or re.search(r'(?<!\d)429(?!\d)', low):
+        return 'rate_limited'
+    if ('network' in low and s.startswith('\u26a0')) or 'api error (attempt' in low or 'connection lost' in low or 'connection was lost' in low:
+        return 'transient_network'
+    return 'agent_error'
+
+
+classify_official_notice = _classify_official_notice
+
+
+_ATTEMPT_PREFIX_HOLD_RE = re.compile(
+    r'(?:\u26a0\s*|Error:\s*)?API error \(attempt (?:\d*(?:\)(?::[^\n]*)?)?)?'
+)
+_RESOURCE_CODE_HOLD_RE = re.compile(
+    r'(?:Error:\s*)?RESOURCE_EXHAUSTED \((?:c(?:o(?:d(?:e(?:\s+\d*\)?)?)?)?)?|\d+\)?)(?:[^\n]*)?'
+)
+
+
+def _may_complete_official_notice(candidate: str) -> bool:
+    """True while *candidate* is still a valid prefix or complete match of a known official notice."""
+    s = candidate.replace('\r\n', '\n').lstrip()
+    if not s:
+        return True
+    if any(p.startswith(s) for p in _OFFICIAL_HOLD_PREFIXES):
+        return True
+    if any(s.startswith(p) for p in _OFFICIAL_MULTILINE_PREFIXES):
+        return True
+    if '\n' not in s.rstrip('\r\n \t'):
+        if _ATTEMPT_PREFIX_HOLD_RE.fullmatch(s) or _RESOURCE_CODE_HOLD_RE.fullmatch(s):
+            return True
+        if any(s.startswith(p) for p in _OFFICIAL_SINGLE_LINE_PREFIXES):
+            return True
+    stripped = s.strip()
+    return bool(stripped and _OFFICIAL_FAILURE_NOTICE_RE.fullmatch(stripped))
 
 
 def _refused_option(params):
@@ -183,7 +386,8 @@ _SIBLING_SUBPKG = {
     'media': 'features',
     'subagent_watch': 'subagents',
     'delegation_bridge': 'subagents',
-    'child_sessions': 'subagents',
+    'relay_telemetry': 'core',
+    'failover': 'accounts',
 }
 
 
@@ -271,6 +475,55 @@ def _user_path():
     return os.pathsep.join(parts)
 
 
+_ENV_NAME_RE = re.compile(r'^[A-Za-z_][A-Za-z0-9_]{0,127}$')
+_PASSTHROUGH_ENV_MAX = 64
+_PASSTHROUGH_ENV_DENY = frozenset({
+    'HOME', 'CFFIXED_USER_HOME', 'TMPDIR', 'PATH', 'USER', 'LOGNAME', 'SHELL',
+    'HERMES_ACP_MANAGED', 'AGY_CLI_DISABLE_AUTO_UPDATE', 'PYTHONUNBUFFERED',
+    'CLOUD_CODE_URL', 'HERMES_HOME', 'XDG_CONFIG_HOME', 'XDG_DATA_HOME', 'XDG_CACHE_HOME',
+})
+_PASSTHROUGH_ENV_DENY_PREFIXES = (
+    'HERMES_DASHBOARD_', 'API_SERVER_', 'DYLD_', 'LD_', 'ANTIGRAVITY_',
+)
+
+
+def _normalize_passthrough_env(raw) -> tuple[str, ...]:
+    """Validate an opt-in list (or comma-separated string) of env var names to forward to AGY."""
+    if raw is None:
+        return ()
+    if isinstance(raw, str):
+        items = raw.split(',')
+    elif isinstance(raw, Sequence) and not isinstance(raw, (bytes, bytearray)):
+        items = raw
+    else:
+        return ()
+    out: list[str] = []
+    seen: set[str] = set()
+    for item in items:
+        if not isinstance(item, str):
+            continue
+        name = item.strip()
+        if not name or name in seen or not _ENV_NAME_RE.fullmatch(name):
+            continue
+        if name in _PASSTHROUGH_ENV_DENY or name.startswith(_PASSTHROUGH_ENV_DENY_PREFIXES):
+            continue
+        seen.add(name)
+        out.append(name)
+        if len(out) >= _PASSTHROUGH_ENV_MAX:
+            break
+    return tuple(out)
+
+
+def _resolve_passthrough_env(names) -> dict[str, str]:
+    """Resolve configured passthrough env var names from the host process environment."""
+    resolved: dict[str, str] = {}
+    for name in _normalize_passthrough_env(names):
+        val = os.environ.get(name)
+        if isinstance(val, str) and val != '':
+            resolved[name] = val
+    return resolved
+
+
 def runtime_settings():
     """Effective timeout, sandbox, and session-pool settings (plugin config + env overrides)."""
     entry = {}
@@ -316,6 +569,12 @@ def runtime_settings():
         cust_env if cust_env is not None else (cust_cfg if cust_cfg is not None else False)
     )
 
+    fast_env = _optional_bool(os.environ.get('HERMES_AGY_FAST_MCP'))
+    fast_cfg = _optional_bool(entry.get('agy_fast_mcp'))
+    agy_fast_mcp = fast_env if fast_env is not None else (fast_cfg if fast_cfg is not None else False)
+
+    delegation_bridge = bool(entry.get('delegation_bridge', False))
+
     cc_raw = os.environ.get('HERMES_AGY_CLOUD_CODE_URL') or os.environ.get('CLOUD_CODE_URL') or entry.get('cloud_code_url')
     if not cc_raw and sys.platform == 'darwin':
         try:
@@ -329,6 +588,19 @@ def runtime_settings():
             cc_raw = ''
     cloud_code_url = str(cc_raw).strip() if isinstance(cc_raw, str) and cc_raw.strip() else ''
 
+    pt_env = os.environ.get('HERMES_AGY_PASSTHROUGH_ENV')
+    passthrough_env = _normalize_passthrough_env(pt_env if pt_env is not None else entry.get('passthrough_env'))
+
+    max_cont_raw = os.environ.get('HERMES_AGY_MAX_TOKENS_AUTO_CONTINUE', entry.get('max_tokens_auto_continue'))
+    max_tokens_auto_continue = 2
+    if max_cont_raw is not None and not isinstance(max_cont_raw, bool) and str(max_cont_raw).strip() != '':
+        try:
+            max_tokens_auto_continue = max(0, min(4, int(str(max_cont_raw).strip())))
+        except (TypeError, ValueError):
+            max_tokens_auto_continue = 2
+    elif isinstance(max_cont_raw, bool):
+        max_tokens_auto_continue = 2 if max_cont_raw else 0
+
     return {
         'idle_timeout_seconds': idle_timeout,
         'tool_idle_timeout_seconds': tool_idle_timeout,
@@ -337,7 +609,79 @@ def runtime_settings():
         'pool_idle_ttl_seconds': pool_idle_ttl,
         'sandbox': sandbox,
         'include_default_customizations': include_default_customizations,
+        'agy_fast_mcp': agy_fast_mcp,
+        'delegation_bridge': delegation_bridge,
         'cloud_code_url': cloud_code_url,
+        'passthrough_env': passthrough_env,
+        'max_tokens_auto_continue': max_tokens_auto_continue,
+    }
+
+
+AGY_FAST_MCP_SERVER_NAME = 'agy-fast_fast'
+
+
+def _stage_agy_fast_entry(script, managed_home):
+    """Install just the standalone MCP server in this account, without following account-owned links."""
+    public_js = script.read_bytes()
+    name = '.hermes-agy-fast.mjs'
+    directory = os.open(managed_home, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        try:
+            fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=directory)
+        except OSError as exc:
+            if exc.errno not in (errno.ENOENT, errno.ELOOP):
+                raise
+        else:
+            with os.fdopen(fd, 'rb') as current:
+                if stat.S_ISREG(os.fstat(fd).st_mode) and current.read(len(public_js) + 1) == public_js:
+                    return Path(managed_home) / name
+        tmp = f'{name}.{uuid.uuid4().hex}.tmp'
+        fd = os.open(tmp, os.O_EXCL | os.O_CREAT | os.O_WRONLY, 0o600, dir_fd=directory)
+        try:
+            with os.fdopen(fd, 'wb') as out:
+                out.write(public_js)
+            os.replace(tmp, name, src_dir_fd=directory, dst_dir_fd=directory)
+        except BaseException:
+            os.unlink(tmp, dir_fd=directory)
+            raise
+        return Path(managed_home) / name
+    finally:
+        os.close(directory)
+
+
+def agy_fast_mcp_descriptor(*, enabled=None, plugin_root=None, node_bin=None, managed_home=None):
+    """Return an ACP stdio MCP descriptor for the local agy-fast plugin when enabled and installed."""
+    is_enabled = bool(runtime_settings().get('agy_fast_mcp', False)) if enabled is None else bool(enabled)
+    if not is_enabled:
+        return None
+    root = Path(plugin_root).expanduser() if plugin_root is not None else (
+        Path.home() / '.gemini' / 'config' / 'plugins' / 'agy-fast'
+    )
+    script = root / 'dist' / 'mcp-server.mjs'
+    if not script.is_file():
+        logger.debug('agy-fast MCP whitelisted but entry script missing: %s', script)
+        return None
+    resolved_node = str(node_bin).strip() if isinstance(node_bin, str) and node_bin.strip() else (
+        shutil.which('node', path=_user_path()) or ''
+    )
+    if not resolved_node or not Path(resolved_node).is_file():
+        logger.debug('agy-fast MCP whitelisted but node binary not found')
+        return None
+    if managed_home is not None:
+        try:
+            if script.resolve(strict=True) != root.resolve() / 'dist' / 'mcp-server.mjs':
+                raise ValueError('agy-fast entry must be the installed standalone file')
+            script = _stage_agy_fast_entry(script, managed_home)
+        except (OSError, ValueError) as exc:
+            logger.warning('agy-fast MCP entry unavailable: %s', exc)
+            return None
+    else:
+        script = script.resolve()
+    return {
+        'name': AGY_FAST_MCP_SERVER_NAME,
+        'command': str(Path(resolved_node).resolve()),
+        'args': [str(script)],
+        'env': [],
     }
 
 
@@ -370,14 +714,28 @@ def turn_timeout_seconds():
 
 
 
+_MISSING_SESSION_PHRASES = (
+    'not found',
+    'does not exist',
+    'unknown session',
+    'invalid session',
+    'no such session',
+)
+
+
 class RpcFailure(RuntimeError):
     def __init__(self, method, error):
         self.method, self.code = method, error.get('code')
         # Never forward raw server data, auth URLs or key material into a chat/log.
         message = str(error.get('message', '')).lower()
-        reason = next((m for m in ('authentication required', 'unauthenticated', 'not logged in', 'invalid params', 'method not found', 'internal error', 'quota') if m in message), 'request failed')
+        reason = next((m for m in ('authentication required', 'unauthenticated', 'not logged in', 'invalid params', 'method not found', 'internal error', 'quota', *_MISSING_SESSION_PHRASES) if m in message), 'request failed')
         data = error.get('data')
         details = [data.get(k) for k in ('message', 'details', 'reason')] if isinstance(data, dict) else [data]
+        self.missing_session = (self.code == -32002) or any(
+            phrase in s.lower()
+            for phrase in _MISSING_SESSION_PHRASES
+            for s in (message, *details) if isinstance(s, str)
+        )
         collision = any('database was initialized by another opener' in s.lower()
                         for s in (message, *details) if isinstance(s, str))
         # Some CLI fronts return only the create rejection, without the worker's detail.
@@ -390,10 +748,42 @@ class RpcFailure(RuntimeError):
         super().__init__(f'{method}: {reason} (ACP {self.code})')
 
 
-def _proxy_signature():
-    keys = ('HTTPS_PROXY', 'HTTP_PROXY', 'ALL_PROXY', 'NO_PROXY',
-            'https_proxy', 'http_proxy', 'all_proxy', 'no_proxy')
-    return tuple((k, os.environ.get(k, '')) for k in keys)
+def _is_missing_session_rpc_error(exc: RpcFailure) -> bool:
+    if getattr(exc, 'code', None) == -32002 or bool(getattr(exc, 'missing_session', False)):
+        return True
+    low = str(exc or '').lower()
+    return any(phrase in low for phrase in _MISSING_SESSION_PHRASES)
+
+
+_PROXY_ENV_KEYS = (
+    'HTTPS_PROXY', 'HTTP_PROXY', 'ALL_PROXY', 'NO_PROXY',
+    'https_proxy', 'http_proxy', 'all_proxy', 'no_proxy',
+)
+
+
+def _merge_no_proxy(*values) -> str:
+    items: list[str] = []
+    seen: set[str] = set()
+    for val in values:
+        if not val:
+            continue
+        for raw in str(val).split(','):
+            part = raw.strip()
+            if part and part.lower() not in seen:
+                seen.add(part.lower())
+                items.append(part)
+    return ','.join(items)
+
+
+def _proxy_signature(proxy_url=None):
+    sig = [(k, os.environ.get(k, '')) for k in _PROXY_ENV_KEYS]
+    if proxy_url:
+        sig.append(('__ACCOUNT_PROXY_SHA256__', hashlib.sha256(str(proxy_url).encode('utf-8')).hexdigest()))
+    pt = _resolve_passthrough_env(runtime_settings().get('passthrough_env'))
+    if pt:
+        payload = '\0'.join(f'{k}={pt[k]}' for k in sorted(pt)).encode('utf-8')
+        sig.append(('__PASSTHROUGH_SHA256__', hashlib.sha256(payload).hexdigest()))
+    return tuple(sig)
 
 
 def _wait_readable(fd, timeout):
@@ -410,12 +800,20 @@ def _wait_writable(fd, timeout):
 
 _SAFE_STDERR_TAGS = (
     ('401', '401'),
+    ('403', '403'),
     ('unauthenticated', 'UNAUTHENTICATED'),
     ('unauthorized', 'UNAUTHORIZED'),
     ('authentication required', 'authentication required'),
+    ('validation_required', 'VALIDATION_REQUIRED'),
+    ('verification required', 'Verification Required'),
+    ('verify your account', 'needs_verification'),
     ('not logged in', 'not logged in'),
     ('429', '429'),
     ('quota', 'quota'),
+    ('resource_exhausted', 'resource_exhausted'),
+    ('high traffic', 'high traffic'),
+    ('rate limit', 'rate limit'),
+    ('too many requests', 'too many requests'),
     ('503', '503'),
     ('502', '502'),
     ('broken pipe', 'broken pipe'),
@@ -485,9 +883,10 @@ class PromptInterrupted(InterruptedError):
 
 class Connection:
     def __init__(self, cwd, *, full_access=False, managed_home=None, http_mcp=False, sandbox=None,
-                 include_default_customizations=None):
+                 include_default_customizations=None, proxy_url=None):
         self.http_mcp = http_mcp
         self.managed_home = managed_home
+        self.proxy_url = str(proxy_url).strip() if isinstance(proxy_url, str) and proxy_url.strip() else None
         self.full_access = full_access is True
         rt = runtime_settings() if (sandbox is None or include_default_customizations is None) else None
         self.sandbox = bool(rt['sandbox']) if sandbox is None else bool(sandbox)
@@ -540,7 +939,7 @@ class Connection:
         exe = Path.home() / '.gemini/bin/agy'
         env = {
             k: os.environ[k]
-            for k in ('HOME', 'USER', 'LOGNAME', 'LANG', 'LC_ALL', 'LC_CTYPE', 'TMPDIR', 'HTTPS_PROXY', 'HTTP_PROXY', 'ALL_PROXY', 'NO_PROXY')
+            for k in ('HOME', 'USER', 'LOGNAME', 'LANG', 'LC_ALL', 'LC_CTYPE', 'TMPDIR', *_PROXY_ENV_KEYS)
             if k in os.environ
         }
         # Under macOS launchd, LANG/LC_CTYPE are unset so zsh drops to C/POSIX locale and mangles
@@ -563,20 +962,35 @@ class Connection:
             argv.append('--process-per-session')
         if self.full_access:
             argv.append('--dangerously-skip-permissions')
+        rt = runtime_settings()
         if self.managed_home is not None:
             command = _sibling('account_runtime').command
             cmd_kw = {'workspace': self.cwd}
             if not self.sandbox:
                 cmd_kw['restrict_workspace'] = False
                 cmd_kw['path_env'] = env['PATH']
+            if self.proxy_url:
+                cmd_kw['proxy_url'] = self.proxy_url
             argv, env = command(self.managed_home, argv[1:], **cmd_kw)
-        cc_url = _reachable_cloud_code_url(runtime_settings().get('cloud_code_url'))
+        elif self.proxy_url:
+            env['HTTPS_PROXY'] = self.proxy_url
+            env['HTTP_PROXY'] = self.proxy_url
+            env['https_proxy'] = self.proxy_url
+            env['http_proxy'] = self.proxy_url
+            env.pop('ALL_PROXY', None)
+            env.pop('all_proxy', None)
+        for pt_key, pt_val in _resolve_passthrough_env(rt.get('passthrough_env')).items():
+            env[pt_key] = pt_val
+        cc_url = _reachable_cloud_code_url(rt.get('cloud_code_url'))
         if cc_url:
             env['CLOUD_CODE_URL'] = cc_url
         if self.http_mcp or cc_url:
             # Never send a loopback MCP bearer or CLOUD_CODE_URL through an inherited network proxy.
-            bypass = ','.join(filter(None, (env.get('NO_PROXY'), 'localhost,127.0.0.1,::1')))
-            env.update(NO_PROXY=bypass, no_proxy=bypass)
+            # Keep non-empty NO_PROXY and no_proxy independent so one side never widens the other.
+            upper_base = env.get('NO_PROXY') or env.get('no_proxy')
+            lower_base = env.get('no_proxy') or env.get('NO_PROXY')
+            env['NO_PROXY'] = _merge_no_proxy(upper_base, 'localhost,127.0.0.1,::1')
+            env['no_proxy'] = _merge_no_proxy(lower_base, 'localhost,127.0.0.1,::1')
         # Tell Antigravity lifecycle hooks (e.g. hermes-memory) that Hermes already owns
         # per-turn Hindsight recall and post-turn retain (while still letting SessionStart
         # load local USER.md / MEMORY.md core memory), disable background CLI update checks,
@@ -949,6 +1363,8 @@ class Connection:
         owner = getattr(handle, '__self__', None)
         if owner is not None:
             owner._in_cancel_cleanup = True
+            if hasattr(owner, '_pause_gen_clock'):
+                owner._pause_gen_clock()
         try:
             self.send({'method': 'session/cancel', 'params': {'sessionId': sid}})
             deadline = time.monotonic() + wait
@@ -1083,10 +1499,7 @@ class Connection:
                     if msg.get('method') in (_PERMISSION, _ELICITATION) and owner is not None:
                         owner.flush_burst()
                         owner._pause_gen_clock()
-                        try:
-                            handled = self._permission_wait(permits, handle, msg)
-                        finally:
-                            owner._resume_gen_clock()
+                        handled = self._permission_wait(permits, handle, msg)
                     else:
                         handled = bool(handle and handle(msg))
                         if handled and primary is None:
@@ -1118,6 +1531,8 @@ class Connection:
                             permits.touch()
                             continue
                     if owner is not None:
+                        if hasattr(owner, '_pause_gen_clock'):
+                            owner._pause_gen_clock()
                         if hasattr(owner, 'seal_primary'):
                             owner.seal_primary()
                         else:
@@ -1314,6 +1729,7 @@ class _Events:
         self._segment_pieces = []
         self._completed_segments = []
         self._pending_notice = ''
+        self.error_code = None
         self._coalescing = False
         self._burst_text = []
         self._burst_thought = []
@@ -1340,18 +1756,23 @@ class _Events:
 
     def seal_primary(self):
         self.flush_burst()
+        self._pause_gen_clock()
         self._primary_sealed = True
 
     def _resume_gen_clock(self):
         if self.in_prompt and self._gen_started_mono is None and not self._active_tools:
             self._gen_started_mono = time.monotonic()
 
-    def _pause_gen_clock(self):
+    def _pause_gen_clock(self, *, clear_last_chunk: bool = True):
         if self._gen_started_mono is not None:
             self._gen_accum_s += max(0.0, time.monotonic() - self._gen_started_mono)
             self._gen_started_mono = None
+        if clear_last_chunk:
+            self._last_chunk_mono = None
 
     def _note_chunk_gen_clock(self):
+        if self._cancel_at is not None or self._in_cancel_cleanup or self._primary_sealed:
+            return
         now = time.monotonic()
         if not self._active_tools:
             self._last_chunk_mono = now
@@ -1359,7 +1780,7 @@ class _Events:
             return
         # While a background tool is running, only count active streaming intervals (<=4s),
         # never minutes of tool-wait silence following a progress commentary update.
-        self._pause_gen_clock()
+        self._pause_gen_clock(clear_last_chunk=False)
         prev = self._last_chunk_mono
         if prev is not None:
             dt = now - prev
@@ -1541,9 +1962,12 @@ class _Events:
                     if is_terminal:
                         if tc_id:
                             self._active_tools.discard(tc_id)
-                        self._resume_gen_clock()
+                        # Do not resume generation clock here; post-tool prefill/TTFT
+                        # must not be billed as output generation. The next thought or
+                        # message chunk resumes it via _note_chunk_gen_clock().
                     elif kind == 'tool_call' or tc_status in ('pending', 'in_progress', 'running'):
-                        self._pause_gen_clock()
+                        if not self._active_tools or (tc_id and tc_id not in self._active_tools):
+                            self._pause_gen_clock(clear_last_chunk=True)
                         if tc_id:
                             self._active_tools.add(tc_id)
                 else:
@@ -1574,6 +1998,7 @@ class _Events:
             return True
         if self.in_prompt and self.sid and sid == self.sid and msg.get('method') == _PERMISSION and 'id' in msg:
             self.flush_burst()
+            self._pause_gen_clock()
             options = {opt.get('optionId') for opt in p.get('options', []) if isinstance(opt, dict)}
             if self.permits is not None and self.permits.late:
                 choice = _refused_option(p)
@@ -1591,6 +2016,7 @@ class _Events:
             return True
         if self.in_prompt and self.sid and (sid is None or sid == self.sid) and msg.get('method') == _ELICITATION and 'id' in msg:
             self.flush_burst()
+            self._pause_gen_clock()
             mode = p.get('mode', 'form')
             if mode != 'form':
                 if self.on_unsupported_elicitation:
@@ -1628,17 +2054,10 @@ class _Events:
             self._emit_text(chunk_text)
             return
         candidate = self._pending_notice + chunk_text
-        stripped = candidate.strip()
-        # Upstream AGY emits official auth/executor failure notices as single whole-message chunks
-        # (or leading '⚠ ...' frames), never token-by-token 'A...' streams. Avoid holding normal
-        # prose starting with 'A' / 'API' / 'Agent' so first-token TTFT has zero holdback.
-        if (
-            not stripped
-            or _OFFICIAL_FAILURE_NOTICE_RE.fullmatch(stripped)
-            or (stripped.startswith('\u26a0') and any(
-                p.startswith(stripped) for p in _OFFICIAL_NOTICE_PREFIXES if p.startswith('\u26a0')
-            ))
-        ):
+        # Share one narrow specification between prefix holding and final notice detection:
+        # hold only exact prefixes/matches of known official notices, and flush immediately on
+        # any deviation so normal "Verify ..." or "⚠ ..." prose never stalls until end-of-turn.
+        if _may_complete_official_notice(candidate):
             self._pending_notice = candidate
             return
         if self._pending_notice:
@@ -1651,14 +2070,18 @@ class _Events:
 
     def finalize_reply(self, stop_reason):
         self.flush_burst()
-        full = ''.join(self.pieces) + self._pending_notice
-        stripped = full.strip()
-        if stop_reason != 'cancelled' and stripped and _OFFICIAL_FAILURE_NOTICE_RE.fullmatch(stripped):
-            self.pieces.clear()
-            self._segment_pieces.clear()
-            self._completed_segments.clear()
-            self._pending_notice = ''
-            return stripped
+        if not self.pieces and self._pending_notice:
+            stripped = self._pending_notice.replace('\r\n', '\n').strip()
+            if stripped and _OFFICIAL_FAILURE_NOTICE_RE.fullmatch(stripped):
+                self._segment_pieces.clear()
+                self._completed_segments.clear()
+                self._pending_notice = ''
+                if stop_reason == 'cancelled' or self._cancel_at is not None:
+                    self.error_code = None
+                    return None
+                self.error_code = _classify_official_notice(stripped)
+                return stripped
+        self.error_code = None
         if self._pending_notice:
             held = self._pending_notice
             self._pending_notice = ''
@@ -1696,6 +2119,7 @@ class _Events:
                     raise PromptInterrupted('agy did not acknowledge cancellation', cancel_acked=False)
                 return False
             if cancelled and cancelled():
+                self._pause_gen_clock()
                 self.client.send({'method': 'session/cancel', 'params': {'sessionId': self.sid}})
                 self._cancel_at = time.monotonic()
                 return False
@@ -1749,6 +2173,11 @@ def _needs_http(servers):
     return any(s.get('type') == 'http' for s in (servers or ()))
 
 
+def _needs_mcp_worker(servers):
+    # Antigravity ACP only spawns per-session MCP servers (HTTP or stdio) under --process-per-session.
+    return bool(servers)
+
+
 def _open(client, events, session_id, on_session=None, mcp_servers=None, prepare=None, cancelled=None,
           preinitialized_hello=None):
     """Open (or resume) the session; ``(session_id, current_model_id, prepared)``. The reply's model
@@ -1780,13 +2209,21 @@ def _open(client, events, session_id, on_session=None, mcp_servers=None, prepare
     extension = (prepared or {}).get('append_meta')
     if extension:
         opts['_meta'] = dict(extension)
+    resumed_fallback = False
     if session_id:
-        resumed = client.request('session/resume', dict(opts, sessionId=session_id), handle=events.handle)
-        if resumed.get('sessionId', session_id) != session_id:
-            raise ValueError('agy resumed a different session')
-        events.adopt_setup(resumed)
-        current = events.current_model()
-    else:
+        try:
+            resumed = client.request('session/resume', dict(opts, sessionId=session_id), handle=events.handle)
+            if resumed.get('sessionId', session_id) != session_id:
+                raise ValueError('agy resumed a different session')
+            events.adopt_setup(resumed)
+            current = events.current_model()
+        except RpcFailure as exc:
+            if not _is_missing_session_rpc_error(exc):
+                raise
+            logger.warning('agy acp: session/resume failed for %s (%s); falling back to session/new', session_id, exc)
+            resumed_fallback = True
+            session_id = None
+    if not session_id:
         try:
             created = client.request('session/new', opts, handle=events.handle)
         except RpcFailure as exc:
@@ -1804,7 +2241,7 @@ def _open(client, events, session_id, on_session=None, mcp_servers=None, prepare
     if on_session:
         on_session(session_id)
     events.bind(session_id)
-    return session_id, current, {**(prepared or {}), 'hello': hello}
+    return session_id, current, {**(prepared or {}), 'hello': hello, 'resumed_fallback': resumed_fallback}
 
 
 def _select_turn_model(client, events, sid, model, thought_level):
@@ -2431,7 +2868,7 @@ def has_pooled_session(session_id):
     return _POOL.has_idle(session_id)
 
 
-def _chat_turn_impl(*, text, cwd, session_id=None, on_text=None, on_permission=None, cancelled=None, on_session=None, on_usage=None, full_access=False, model=None, managed_home=None, mcp_servers=None, take_steer=None, on_steer_failure=None, on_steer_accepted=None, connection_factory=None, media=None, on_activity=None, on_thought=None, thought_level=None, on_elicitation=None, on_unsupported_elicitation=None, session_instructions=None, roots=None, system_prompt_append=None, repeat_rules=False, delivery=None, pool_scope=None, on_pool_evict=None, on_segment_end=None):
+def _chat_turn_impl(*, text, cwd, session_id=None, on_text=None, on_permission=None, cancelled=None, on_session=None, on_usage=None, full_access=False, model=None, managed_home=None, mcp_servers=None, take_steer=None, on_steer_failure=None, on_steer_accepted=None, connection_factory=None, media=None, on_activity=None, on_thought=None, thought_level=None, on_elicitation=None, on_unsupported_elicitation=None, session_instructions=None, roots=None, system_prompt_append=None, repeat_rules=False, delivery=None, pool_scope=None, on_pool_evict=None, on_segment_end=None, on_resume_fallback=None, resume_fallback_user_text=None, proxy_url=None):
     """One whole turn, reusing a live per-session `agy acp` process when eligible."""
     media_mod, rules = _sibling('media'), _sibling('session_instructions')
     instructions = system_prompt_append or session_instructions
@@ -2495,15 +2932,22 @@ def _chat_turn_impl(*, text, cwd, session_id=None, on_text=None, on_permission=N
         except Exception:
             return -1
 
-    def finish_turn(sid, current, stop, events, *, pooled, before_step=-1):
+    def finish_turn(sid, current, stop, events, *, pooled, before_step=-1, resumed_fallback=False):
         official_error = events.finalize_reply(stop)
         notices = tuple(prepared.get('notices') or ())
+        has_side_effects = bool(events._tool_calls_seen) or bool(events.pieces)
         if official_error is not None:
+            is_verification = bool(_VERIFICATION_NOTICE_RE.fullmatch(official_error))
+            err_code = events.error_code or _classify_official_notice(official_error)
+            err_msg = _VERIFICATION_REQUIRED_DIAG if is_verification else _sanitize_official_notice_error(official_error, err_code)
             result = {'session_id': sid, 'text': '', 'stop_reason': 'error',
-                      'upstream_stop_reason': stop, 'error': official_error,
+                      'upstream_stop_reason': stop, 'error': err_msg,
                       'model': current, 'instructions': prepared.get('install', rules.EMPTY_MODE),
                       'prompt_sent': sent['prompt_sent'], 'media_notices': notices,
-                      'pooled': False}
+                      'pooled': False, 'has_side_effects': has_side_effects,
+                      'resumed_fallback': bool(resumed_fallback)}
+            if err_code:
+                result['error_code'] = err_code
         else:
             full_reply = ''.join(events.pieces)
             tail_segment = ''.join(events._segment_pieces)
@@ -2517,7 +2961,8 @@ def _chat_turn_impl(*, text, cwd, session_id=None, on_text=None, on_permission=N
                       'incomplete': incomplete,
                       'model': current, 'instructions': prepared.get('install', rules.EMPTY_MODE),
                       'prompt_sent': sent['prompt_sent'], 'media_notices': notices,
-                      'pooled': pooled}
+                      'pooled': pooled,
+                      'resumed_fallback': bool(resumed_fallback)}
             if sent['prompt_sent']:
                 try:
                     turn_usage = _sibling('native_usage').collect_turn_usage(
@@ -2543,23 +2988,66 @@ def _chat_turn_impl(*, text, cwd, session_id=None, on_text=None, on_permission=N
             result['system_prompt_applied'] = prepared.get('install') == rules.META_MODE
         return result, official_error
 
+    def _prepare_prompt_blocks(sid, opened):
+        blocks = list(prepared['blocks'])
+        resumed_fb = bool((opened or {}).get('resumed_fallback'))
+        if resumed_fb:
+            note_for_empty = None
+            if prepared.get('install') == rules.EMPTY_MODE and rules.normalize(instructions):
+                note_for_empty = rules.fallback_text(instructions)
+                if note_for_empty:
+                    prepared['install'] = rules.TEXT_MODE
+            prefix = None
+            if callable(on_resume_fallback):
+                replay_prefix = on_resume_fallback(sid, opened)
+                if isinstance(replay_prefix, str) and replay_prefix.strip():
+                    prefix = replay_prefix.strip()
+            if resume_fallback_user_text is not None:
+                media_only = [b for b in blocks if isinstance(b, dict) and b.get('type') != 'text']
+                rules_note = note_for_empty or (
+                    rules.fallback_text(instructions)
+                    if prepared.get('install') == rules.TEXT_MODE and rules.normalize(instructions)
+                    else None
+                )
+                rebuilt_parts = [
+                    p for p in (rules_note, prefix, resume_fallback_user_text)
+                    if isinstance(p, str) and p.strip()
+                ]
+                rebuilt_text = '\n\n'.join(rebuilt_parts)
+                blocks = ([{'type': 'text', 'text': rebuilt_text}] if rebuilt_text else []) + media_only
+            else:
+                if note_for_empty:
+                    if blocks and blocks[0].get('type') == 'text':
+                        blocks[0] = {**blocks[0], 'text': f"{note_for_empty}\n\n{blocks[0]['text']}"}
+                    else:
+                        blocks.insert(0, {'type': 'text', 'text': note_for_empty})
+                if prefix:
+                    if blocks and blocks[0].get('type') == 'text':
+                        blocks[0] = {**blocks[0], 'text': f"{prefix}\n\n{blocks[0]['text']}"}
+                    else:
+                        blocks.insert(0, {'type': 'text', 'text': prefix})
+        return blocks, resumed_fb
+
     if not can_pool:
         with connect(cwd, full_access=full_access, managed_home=managed_home,
-                     **({'http_mcp': True} if _needs_http(mcp_servers) else {})) as client:
+                     **({'proxy_url': proxy_url} if proxy_url else {}),
+                     **({'http_mcp': True} if _needs_mcp_worker(mcp_servers) else {})) as client:
             events = _Events(client, on_usage, on_text, on_permission, on_activity, on_thought=on_thought,
                              on_elicitation=on_elicitation, on_unsupported_elicitation=on_unsupported_elicitation,
                              on_segment_end=on_segment_end)
             _LAST_TURN_DIAG.events = events
-            sid, _, _ = _open(client, events, session_id, on_session, mcp_servers=mcp_servers,
-                              prepare=prepare, cancelled=cancelled)
+            sid, _, opened = _open(client, events, session_id, on_session, mcp_servers=mcp_servers,
+                                   prepare=prepare, cancelled=cancelled)
             current = _select_turn_model(client, events, sid, model, thought_level)
             _LAST_TURN_DIAG.model = current
+            prompt_blocks, resumed_fb = _prepare_prompt_blocks(sid, opened)
             before_step = _before_prompt_watermark(sid)
-            stop = events.prompt(prepared['blocks'], cancelled, idle_timeout, max_timeout=max_timeout,
+            stop = events.prompt(prompt_blocks, cancelled, idle_timeout, max_timeout=max_timeout,
                                  tool_idle_timeout=tool_idle_timeout,
                                  take_steer=take_steer, on_steer_failure=on_steer_failure,
                                  on_steer_accepted=on_steer_accepted, mark_sent=mark_sent)
-            result, _ = finish_turn(sid, current, stop, events, pooled=False, before_step=before_step)
+            result, _ = finish_turn(sid, current, stop, events, pooled=False, before_step=before_step,
+                                    resumed_fallback=resumed_fb)
             return result
 
     resolved_cwd = str(Path(cwd).resolve(strict=True))
@@ -2571,7 +3059,7 @@ def _chat_turn_impl(*, text, cwd, session_id=None, on_text=None, on_permission=N
     sandbox_flag = bool(cfg['sandbox'])
     inc_cust_flag = bool(cfg.get('include_default_customizations', False))
     cc_url = _reachable_cloud_code_url(cfg.get('cloud_code_url')) or ''
-    proxy_sig = _proxy_signature()
+    proxy_sig = _proxy_signature(proxy_url=proxy_url)
     turn_generation = _POOL.generation()
 
     entry = _POOL.checkout(
@@ -2670,7 +3158,7 @@ def _chat_turn_impl(*, text, cwd, session_id=None, on_text=None, on_permission=N
     prewarm_client, prewarm_hello = _PREWARM.take(
         cwd=cwd,
         full_access=full_access is True,
-        http_mcp=_needs_http(mcp_servers),
+        http_mcp=_needs_mcp_worker(mcp_servers),
         want_elicitation=on_elicitation is not None,
         sandbox=sandbox_flag,
         cloud_code_url=cc_url,
@@ -2684,19 +3172,20 @@ def _chat_turn_impl(*, text, cwd, session_id=None, on_text=None, on_permission=N
         _PREWARM.warm_async(
             delay_s=3.0,
             full_access=full_access is True,
-            http_mcp=_needs_http(mcp_servers),
+            http_mcp=_needs_mcp_worker(mcp_servers),
             want_elicitation=on_elicitation is not None,
             managed_home=managed_home,
         )
     else:
         client = Connection(cwd, full_access=full_access, managed_home=managed_home,
                             include_default_customizations=inc_cust_flag,
-                            **({'http_mcp': True} if _needs_http(mcp_servers) else {}))
+                            proxy_url=proxy_url,
+                            **({'http_mcp': True} if _needs_mcp_worker(mcp_servers) else {}))
         client.__enter__()
         _PREWARM.warm_async(
             delay_s=3.0,
             full_access=full_access is True,
-            http_mcp=_needs_http(mcp_servers),
+            http_mcp=_needs_mcp_worker(mcp_servers),
             want_elicitation=on_elicitation is not None,
             managed_home=managed_home,
         )
@@ -2723,13 +3212,15 @@ def _chat_turn_impl(*, text, cwd, session_id=None, on_text=None, on_permission=N
         hello = (opened or {}).get('hello')
         current = _select_turn_model(client, events, sid, model, thought_level)
         _LAST_TURN_DIAG.model = current
+        prompt_blocks, resumed_fb = _prepare_prompt_blocks(sid, opened)
         before_step = _before_prompt_watermark(sid)
-        stop = events.prompt(prepared['blocks'], cancelled, idle_timeout, max_timeout=max_timeout,
+        stop = events.prompt(prompt_blocks, cancelled, idle_timeout, max_timeout=max_timeout,
                              tool_idle_timeout=tool_idle_timeout,
                              take_steer=take_steer, on_steer_failure=on_steer_failure,
                              on_steer_accepted=on_steer_accepted, mark_sent=mark_sent)
         keep_warm = _is_poolable_peer(hello, pool_flag) and client.alive()
-        result, official_error = finish_turn(sid, current, stop, events, pooled=keep_warm, before_step=before_step)
+        result, official_error = finish_turn(sid, current, stop, events, pooled=keep_warm, before_step=before_step,
+                                             resumed_fallback=resumed_fb)
     except PromptTimedOut as exc:
         can_keep = (
             exc.cancel_acked

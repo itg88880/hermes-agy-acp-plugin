@@ -2,7 +2,7 @@
 
 When agy asks ``session/request_permission`` the whole prompt blocks on that reply, and the host
 approval gate blocks the reading thread while the real human decides. That wait is not upstream
-work, so it must not be billed to the turn's ACP deadline — otherwise a turn dies at 90 s only
+work, so it must not be billed to the turn's ACP deadline — otherwise a bounded turn dies only
 because nobody clicked yet.
 
 It is still bounded, and the bound is *cumulative over the exchange*, twice over:

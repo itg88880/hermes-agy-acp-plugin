@@ -34,6 +34,7 @@ from __future__ import annotations
 
 import contextlib
 import fcntl
+import math
 import os
 from pathlib import Path
 import re
@@ -44,6 +45,7 @@ import stat
 import sys
 import threading
 import time
+import urllib.parse
 
 from hermes_constants import get_hermes_home
 
@@ -61,6 +63,20 @@ ID_RE = re.compile(r"^[0-9a-f]{32}$")
 SYSTEM = "system"
 
 _BUSY_TIMEOUT_S = 5.0
+_SCHEMA_VERSION = 1
+_ALLOWED_PROXY_SCHEMES = frozenset({"http", "https", "socks5", "socks5h"})
+_ACCOUNT_HEALTH_DDL = """CREATE TABLE IF NOT EXISTS account_health (
+        account_id TEXT NOT NULL,
+        model_family TEXT NOT NULL DEFAULT '*',
+        cooldown_until REAL,
+        cooldown_reason TEXT,
+        verification_at REAL,
+        last_error_code TEXT,
+        last_error_at REAL,
+        consecutive_errors INTEGER NOT NULL DEFAULT 0,
+        updated_at REAL NOT NULL,
+        PRIMARY KEY (account_id, model_family)
+    )"""
 _SCHEMA = (
     """CREATE TABLE IF NOT EXISTS accounts (
         id TEXT PRIMARY KEY,
@@ -124,6 +140,35 @@ def canon(account_id: str | None) -> str | None:
     if not value or value.lower() == SYSTEM:
         return None
     return value.lower()
+
+
+def validate_proxy_url(proxy_url: str | None) -> str | None:
+    """Validate and normalize an optional proxy URL (never leaks credentials)."""
+    if proxy_url is None:
+        return None
+    if not isinstance(proxy_url, str):
+        raise ValueError("Invalid proxy URL")
+    cleaned = proxy_url.strip()
+    if not cleaned:
+        return None
+    if any(ch.isspace() or ord(ch) < 0x20 or ord(ch) == 0x7F for ch in cleaned):
+        raise ValueError("Invalid proxy URL")
+    try:
+        parsed = urllib.parse.urlsplit(cleaned)
+    except ValueError:
+        raise ValueError("Invalid proxy URL") from None
+    if parsed.scheme.lower() not in _ALLOWED_PROXY_SCHEMES:
+        raise ValueError("Invalid proxy URL")
+    host = parsed.hostname
+    if not host or any(ch.isspace() or ord(ch) < 0x20 or ord(ch) == 0x7F for ch in host):
+        raise ValueError("Invalid proxy URL")
+    try:
+        port = parsed.port
+    except ValueError:
+        raise ValueError("Invalid proxy URL") from None
+    if port is not None and not (1 <= port <= 65535):
+        raise ValueError("Invalid proxy URL")
+    return cleaned
 
 
 def get_store(profile_dir=None) -> AccountStore:
@@ -296,11 +341,36 @@ class AccountStore:
                 if "observed_system_email" not in active_cols:
                     conn.execute("ALTER TABLE active ADD COLUMN observed_system_email TEXT")
                 conn.execute("INSERT OR IGNORE INTO active(id, account_id, revision) VALUES (1, NULL, 0)")
+                self._migrate(conn)
                 _guard_file(self.db_path)
             except BaseException:
                 conn.close()
                 raise
             return conn
+
+    def _migrate(self, conn: sqlite3.Connection) -> None:
+        """Idempotent ``PRAGMA user_version`` schema migration (0 -> 1)."""
+        ver_row = conn.execute("PRAGMA user_version").fetchone()
+        ver = int(ver_row[0]) if ver_row is not None else 0
+        if ver >= _SCHEMA_VERSION:
+            return
+        conn.execute("BEGIN IMMEDIATE")
+        try:
+            if ver < 1:
+                conn.execute(_ACCOUNT_HEALTH_DDL)
+                cols = {row[1] for row in conn.execute("PRAGMA table_info(accounts)").fetchall()}
+                if "proxy_url" not in cols:
+                    conn.execute("ALTER TABLE accounts ADD COLUMN proxy_url TEXT")
+                if "priority" not in cols:
+                    conn.execute("ALTER TABLE accounts ADD COLUMN priority INTEGER NOT NULL DEFAULT 0")
+                if "enabled" not in cols:
+                    conn.execute("ALTER TABLE accounts ADD COLUMN enabled INTEGER NOT NULL DEFAULT 1")
+                conn.execute("PRAGMA user_version = 1")
+            conn.execute("COMMIT")
+        except BaseException:
+            if conn.in_transaction:
+                conn.execute("ROLLBACK")
+            raise
 
     # --- reads -----------------------------------------------------------------
 
@@ -414,6 +484,565 @@ class AccountStore:
         finally:
             conn.close()
         return [{"id": row["id"], "label": row["label"]} for row in rows]
+
+    def accounts_meta(self) -> list[dict]:
+        """Registered accounts with scheduling metadata (``id``, ``label``, ``priority``, ``enabled``, ``has_proxy``)."""
+        conn = self._connect(create=False)
+        if conn is None:
+            return []
+        try:
+            cols = {row[1] for row in conn.execute("PRAGMA table_info(accounts)").fetchall()}
+            prio_expr = "COALESCE(priority, 0) AS priority" if "priority" in cols else "0 AS priority"
+            enab_expr = "COALESCE(enabled, 1) AS enabled" if "enabled" in cols else "1 AS enabled"
+            proxy_expr = "proxy_url" if "proxy_url" in cols else "NULL AS proxy_url"
+            rows = conn.execute(
+                f"SELECT id, label, {prio_expr}, {enab_expr}, {proxy_expr} FROM accounts ORDER BY created_at, id"
+            ).fetchall()
+        finally:
+            conn.close()
+        return [
+            {
+                "id": row["id"],
+                "label": row["label"],
+                "priority": int(row["priority"]),
+                "enabled": bool(int(row["enabled"])),
+                "has_proxy": bool(row["proxy_url"]),
+            }
+            for row in rows
+        ]
+
+    # --- health, cooldown, verification, proxy, priority, enabled --------------
+
+    def _check_health_id(self, account_id: str | None) -> str:
+        if account_id is None:
+            return SYSTEM
+        if isinstance(account_id, str):
+            stripped = account_id.strip().lower()
+            if not stripped or stripped == SYSTEM:
+                return SYSTEM
+            return self._check_id(stripped)
+        raise InvalidAccountId(f"account id must be a string or None, got {type(account_id).__name__}")
+
+    @staticmethod
+    def _norm_family(model_family: str | None) -> str:
+        cleaned = (model_family or "*").strip().lower() if isinstance(model_family, str) else "*"
+        return cleaned or "*"
+
+    _validate_proxy_url = staticmethod(validate_proxy_url)
+
+    @staticmethod
+    def _has_health_table(conn: sqlite3.Connection) -> bool:
+        row = conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'account_health'"
+        ).fetchone()
+        return row is not None
+
+    def _compute_health(
+        self,
+        *,
+        aid: str,
+        registered: bool,
+        enabled: bool,
+        rows: list[sqlite3.Row],
+        model_family: str | None,
+        ts: float,
+    ) -> dict:
+        families: dict[str, dict] = {}
+        star_row: dict | None = None
+        for r in rows:
+            fam = str(r["model_family"] or "*")
+            cd_until = float(r["cooldown_until"]) if r["cooldown_until"] is not None else None
+            cd_rem = max(0.0, cd_until - ts) if (cd_until is not None and cd_until > ts) else 0.0
+            ver_at = float(r["verification_at"]) if r["verification_at"] is not None else None
+            entry = {
+                "cooldown_until": cd_until,
+                "cooldown_remaining_s": round(cd_rem, 3),
+                "cooldown_reason": r["cooldown_reason"],
+                "verification_at": ver_at,
+                "last_error_code": r["last_error_code"],
+                "last_error_at": float(r["last_error_at"]) if r["last_error_at"] is not None else None,
+                "consecutive_errors": int(r["consecutive_errors"] or 0),
+                "updated_at": float(r["updated_at"]),
+                "available": bool(
+                    registered
+                    and enabled
+                    and not (ver_at is not None and ver_at > 0)
+                    and cd_rem <= 0.0
+                ),
+            }
+            families[fam] = entry
+            if fam == "*":
+                star_row = entry
+
+        verification_at = star_row["verification_at"] if star_row is not None else None
+        needs_verification = bool(verification_at is not None and verification_at > 0)
+
+        target_fam = self._norm_family(model_family) if model_family is not None else None
+        active_cd_until: float | None = None
+        active_cd_reason: str | None = None
+        relevant_entries = []
+        if star_row is not None:
+            relevant_entries.append(star_row)
+        if target_fam is not None and target_fam != "*" and target_fam in families:
+            relevant_entries.append(families[target_fam])
+
+        for ent in relevant_entries:
+            cu = ent["cooldown_until"]
+            if cu is not None and cu > ts:
+                if active_cd_until is None or cu > active_cd_until:
+                    active_cd_until = cu
+                    active_cd_reason = ent["cooldown_reason"]
+
+        if target_fam is None and active_cd_until is None:
+            # Show any active family cooldown metadata when inspecting overall account health
+            for fam, ent in families.items():
+                if fam == "*":
+                    continue
+                cu = ent["cooldown_until"]
+                if cu is not None and cu > ts:
+                    if active_cd_until is None or cu > active_cd_until:
+                        active_cd_until = cu
+                        active_cd_reason = ent["cooldown_reason"]
+
+        cooldown_remaining_s = (
+            round(max(0.0, active_cd_until - ts), 3) if active_cd_until is not None else 0.0
+        )
+
+        if target_fam is not None:
+            consec_source = relevant_entries
+            star_blocked = bool(star_row and (star_row["cooldown_until"] or 0.0) > ts)
+            fam_blocked = bool(
+                target_fam != "*"
+                and target_fam in families
+                and (families[target_fam]["cooldown_until"] or 0.0) > ts
+            )
+            available = bool(registered and enabled and not needs_verification and not star_blocked and not fam_blocked)
+        else:
+            consec_source = list(families.values())
+            star_blocked = bool(star_row and (star_row["cooldown_until"] or 0.0) > ts)
+            available = bool(registered and enabled and not needs_verification and not star_blocked)
+
+        consecutive_errors = max((ent["consecutive_errors"] for ent in consec_source), default=0)
+
+        return {
+            "available": available,
+            "enabled": enabled,
+            "needs_verification": needs_verification,
+            "verification_at": verification_at,
+            "cooldown_until": active_cd_until,
+            "cooldown_remaining_s": cooldown_remaining_s,
+            "cooldown_reason": active_cd_reason,
+            "consecutive_errors": consecutive_errors,
+            "families": families,
+        }
+
+    def mark_cooldown(
+        self,
+        account_id: str,
+        model_family: str,
+        *,
+        seconds: float,
+        reason: str,
+        error_code: str | None = None,
+        now: float | None = None,
+    ) -> dict:
+        """Record a family-scoped (or ``'*'``) cooldown on *account_id* (clamped 5..86400s)."""
+        aid = self._check_health_id(account_id)
+        fam = self._norm_family(model_family)
+        if isinstance(seconds, bool) or not isinstance(seconds, (int, float)) or not math.isfinite(seconds):
+            raise ValueError("seconds must be a finite number")
+        clamped = max(5.0, min(86400.0, float(seconds)))
+        ts = float(now) if now is not None else time.time()
+        if not math.isfinite(ts):
+            raise ValueError("now must be finite")
+        cooldown_until = ts + clamped
+        clean_reason = str(reason or "error").strip() or "error"
+        clean_code = str(error_code).strip() if isinstance(error_code, str) and error_code.strip() else None
+
+        with self._lock:
+            conn = self._connect(create=True)
+            assert conn is not None
+            try:
+                conn.execute("BEGIN IMMEDIATE")
+                conn.execute(
+                    """
+                    INSERT INTO account_health (
+                        account_id, model_family, cooldown_until, cooldown_reason,
+                        verification_at, last_error_code, last_error_at, consecutive_errors, updated_at
+                    ) VALUES (?, ?, ?, ?, NULL, ?, ?, 1, ?)
+                    ON CONFLICT(account_id, model_family) DO UPDATE SET
+                        cooldown_until = excluded.cooldown_until,
+                        cooldown_reason = excluded.cooldown_reason,
+                        last_error_code = COALESCE(excluded.last_error_code, account_health.last_error_code),
+                        last_error_at = excluded.last_error_at,
+                        consecutive_errors = account_health.consecutive_errors + 1,
+                        updated_at = excluded.updated_at
+                    """,
+                    (aid, fam, cooldown_until, clean_reason, clean_code, ts, ts),
+                )
+                conn.execute("COMMIT")
+            except BaseException:
+                if conn.in_transaction:
+                    conn.execute("ROLLBACK")
+                raise
+            finally:
+                conn.close()
+        return self.get_health(aid, fam, now=ts)
+
+    def clear_cooldown(self, account_id: str, model_family: str | None = None) -> None:
+        """Clear cooldown for *account_id* (specific family or all families when ``None``)."""
+        aid = self._check_health_id(account_id)
+        ts = time.time()
+        with self._lock:
+            conn = self._connect(create=False)
+            if conn is None:
+                return
+            try:
+                if not self._has_health_table(conn):
+                    return
+                conn.execute("BEGIN IMMEDIATE")
+                if model_family is None:
+                    conn.execute(
+                        "UPDATE account_health SET cooldown_until = NULL, cooldown_reason = NULL, "
+                        "consecutive_errors = 0, updated_at = ? WHERE account_id = ?",
+                        (ts, aid),
+                    )
+                else:
+                    fam = self._norm_family(model_family)
+                    conn.execute(
+                        "UPDATE account_health SET cooldown_until = NULL, cooldown_reason = NULL, "
+                        "consecutive_errors = 0, updated_at = ? WHERE account_id = ? AND model_family = ?",
+                        (ts, aid, fam),
+                    )
+                conn.execute("COMMIT")
+            except BaseException:
+                if conn.in_transaction:
+                    conn.execute("ROLLBACK")
+                raise
+            finally:
+                conn.close()
+
+    def mark_verification_required(self, account_id: str, *, now: float | None = None) -> dict:
+        """Mark *account_id* as requiring verification under ``model_family='*'``."""
+        aid = self._check_health_id(account_id)
+        ts = float(now) if now is not None else time.time()
+        if not math.isfinite(ts):
+            raise ValueError("now must be finite")
+        with self._lock:
+            conn = self._connect(create=True)
+            assert conn is not None
+            try:
+                conn.execute("BEGIN IMMEDIATE")
+                conn.execute(
+                    """
+                    INSERT INTO account_health (
+                        account_id, model_family, cooldown_until, cooldown_reason,
+                        verification_at, last_error_code, last_error_at, consecutive_errors, updated_at
+                    ) VALUES (?, '*', NULL, NULL, ?, 'VALIDATION_REQUIRED', ?, 1, ?)
+                    ON CONFLICT(account_id, model_family) DO UPDATE SET
+                        verification_at = excluded.verification_at,
+                        last_error_code = 'VALIDATION_REQUIRED',
+                        last_error_at = excluded.last_error_at,
+                        consecutive_errors = account_health.consecutive_errors + 1,
+                        updated_at = excluded.updated_at
+                    """,
+                    (aid, ts, ts, ts),
+                )
+                conn.execute("COMMIT")
+            except BaseException:
+                if conn.in_transaction:
+                    conn.execute("ROLLBACK")
+                raise
+            finally:
+                conn.close()
+        return self.get_health(aid, "*", now=ts)
+
+    def clear_verification_required(self, account_id: str) -> None:
+        """Clear verification_required flag on *account_id*."""
+        aid = self._check_health_id(account_id)
+        ts = time.time()
+        with self._lock:
+            conn = self._connect(create=False)
+            if conn is None:
+                return
+            try:
+                if not self._has_health_table(conn):
+                    return
+                conn.execute("BEGIN IMMEDIATE")
+                conn.execute(
+                    "UPDATE account_health SET verification_at = NULL, updated_at = ? "
+                    "WHERE account_id = ? AND model_family = '*'",
+                    (ts, aid),
+                )
+                conn.execute("COMMIT")
+            except BaseException:
+                if conn.in_transaction:
+                    conn.execute("ROLLBACK")
+                raise
+            finally:
+                conn.close()
+
+    def record_success(self, account_id: str, model_family: str) -> None:
+        """Clear cooldown on *model_family*, reset consecutive_errors, and clear verification_at."""
+        aid = self._check_health_id(account_id)
+        fam = self._norm_family(model_family)
+        ts = time.time()
+        with self._lock:
+            conn = self._connect(create=False)
+            if conn is None:
+                return
+            try:
+                if not self._has_health_table(conn):
+                    return
+                conn.execute("BEGIN IMMEDIATE")
+                conn.execute(
+                    "UPDATE account_health SET cooldown_until = NULL, cooldown_reason = NULL, "
+                    "verification_at = NULL, consecutive_errors = 0, updated_at = ? "
+                    "WHERE account_id = ? AND model_family = ?",
+                    (ts, aid, fam),
+                )
+                if fam != "*":
+                    conn.execute(
+                        "UPDATE account_health SET verification_at = NULL, cooldown_until = NULL, "
+                        "cooldown_reason = NULL, consecutive_errors = 0, updated_at = ? "
+                        "WHERE account_id = ? AND model_family = '*'",
+                        (ts, aid),
+                    )
+                conn.execute("COMMIT")
+            except BaseException:
+                if conn.in_transaction:
+                    conn.execute("ROLLBACK")
+                raise
+            finally:
+                conn.close()
+
+    def get_health(
+        self,
+        account_id: str,
+        model_family: str | None = None,
+        *,
+        now: float | None = None,
+    ) -> dict:
+        """Return health status dict for *account_id* (inert on read)."""
+        aid = self._check_health_id(account_id)
+        ts = float(now) if now is not None else time.time()
+        conn = self._connect(create=False)
+        if conn is None:
+            reg = aid == SYSTEM
+            en = (not self.managed_only) if aid == SYSTEM else False
+            return self._compute_health(aid=aid, registered=reg, enabled=en, rows=[], model_family=model_family, ts=ts)
+        try:
+            if aid == SYSTEM:
+                registered = True
+                enabled = not self.managed_only
+            else:
+                cols = {row[1] for row in conn.execute("PRAGMA table_info(accounts)").fetchall()}
+                enab_expr = "COALESCE(enabled, 1) AS enabled" if "enabled" in cols else "1 AS enabled"
+                acct_row = conn.execute(f"SELECT {enab_expr} FROM accounts WHERE id = ?", (aid,)).fetchone()
+                registered = acct_row is not None
+                enabled = bool(int(acct_row["enabled"])) if acct_row is not None else False
+            rows = (
+                conn.execute("SELECT * FROM account_health WHERE account_id = ?", (aid,)).fetchall()
+                if self._has_health_table(conn)
+                else []
+            )
+        finally:
+            conn.close()
+        return self._compute_health(
+            aid=aid,
+            registered=registered,
+            enabled=enabled,
+            rows=rows,
+            model_family=model_family,
+            ts=ts,
+        )
+
+    def all_health(self, *, now: float | None = None) -> dict[str, dict]:
+        """Return ``{account_id: health_dict}`` for all registered accounts (inert on read)."""
+        ts = float(now) if now is not None else time.time()
+        conn = self._connect(create=False)
+        if conn is None:
+            return {}
+        try:
+            cols = {row[1] for row in conn.execute("PRAGMA table_info(accounts)").fetchall()}
+            enab_expr = "COALESCE(enabled, 1) AS enabled" if "enabled" in cols else "1 AS enabled"
+            acct_rows = conn.execute(
+                f"SELECT id, {enab_expr} FROM accounts ORDER BY created_at, id"
+            ).fetchall()
+            by_aid: dict[str, list[sqlite3.Row]] = {}
+            if self._has_health_table(conn):
+                for r in conn.execute("SELECT * FROM account_health").fetchall():
+                    by_aid.setdefault(str(r["account_id"]), []).append(r)
+        finally:
+            conn.close()
+
+        out: dict[str, dict] = {}
+        for acct in acct_rows:
+            aid = str(acct["id"])
+            out[aid] = self._compute_health(
+                aid=aid,
+                registered=True,
+                enabled=bool(int(acct["enabled"])),
+                rows=by_aid.get(aid, []),
+                model_family=None,
+                ts=ts,
+            )
+        if SYSTEM in by_aid:
+            out[SYSTEM] = self._compute_health(
+                aid=SYSTEM,
+                registered=True,
+                enabled=not self.managed_only,
+                rows=by_aid[SYSTEM],
+                model_family=None,
+                ts=ts,
+            )
+        return out
+
+    def is_account_available(
+        self,
+        account_id: str,
+        model_family: str,
+        *,
+        now: float | None = None,
+    ) -> bool:
+        """True iff *account_id* is enabled, unflagged for verification, and not cooled down on ``'*'`` or *model_family*."""
+        return bool(self.get_health(account_id, model_family, now=now)["available"])
+
+    def set_account_proxy(self, account_id: str, proxy_url: str | None) -> None:
+        """Set or clear per-account proxy URL (validates scheme; never logs credentials)."""
+        aid = self._check_id(account_id)
+        validated = validate_proxy_url(proxy_url)
+        ts = int(time.time())
+        with self._lock:
+            conn = self._connect(create=True)
+            assert conn is not None
+            try:
+                conn.execute("BEGIN IMMEDIATE")
+                cur = conn.execute(
+                    "UPDATE accounts SET proxy_url = ?, updated_at = ? WHERE id = ?",
+                    (validated, ts, aid),
+                )
+                if cur.rowcount != 1:
+                    conn.execute("ROLLBACK")
+                    raise UnknownAccount(f"account {aid} is not registered")
+                conn.execute("COMMIT")
+            except BaseException:
+                if conn.in_transaction:
+                    conn.execute("ROLLBACK")
+                raise
+            finally:
+                conn.close()
+
+    def get_account_proxy(self, account_id: str) -> str | None:
+        """Return configured proxy URL for *account_id*, or ``None`` (inert on read)."""
+        aid = self._check_health_id(account_id)
+        if aid == SYSTEM:
+            return None
+        conn = self._connect(create=False)
+        if conn is None:
+            return None
+        try:
+            cols = {row[1] for row in conn.execute("PRAGMA table_info(accounts)").fetchall()}
+            if "proxy_url" not in cols:
+                return None
+            row = conn.execute("SELECT proxy_url FROM accounts WHERE id = ?", (aid,)).fetchone()
+        finally:
+            conn.close()
+        raw = row["proxy_url"] if row and row["proxy_url"] else None
+        if raw is None:
+            return None
+        try:
+            return validate_proxy_url(raw)
+        except ValueError:
+            return None
+
+    def set_account_enabled(self, account_id: str, enabled: bool) -> None:
+        """Enable or disable a registered account."""
+        aid = self._check_id(account_id)
+        ts = int(time.time())
+        with self._lock:
+            conn = self._connect(create=True)
+            assert conn is not None
+            try:
+                conn.execute("BEGIN IMMEDIATE")
+                cur = conn.execute(
+                    "UPDATE accounts SET enabled = ?, updated_at = ? WHERE id = ?",
+                    (1 if enabled else 0, ts, aid),
+                )
+                if cur.rowcount != 1:
+                    conn.execute("ROLLBACK")
+                    raise UnknownAccount(f"account {aid} is not registered")
+                conn.execute("COMMIT")
+            except BaseException:
+                if conn.in_transaction:
+                    conn.execute("ROLLBACK")
+                raise
+            finally:
+                conn.close()
+
+    def set_account_priority(self, account_id: str, priority: int) -> None:
+        """Set scheduling priority for a registered account."""
+        aid = self._check_id(account_id)
+        if isinstance(priority, bool) or not isinstance(priority, int):
+            raise ValueError("priority must be an int")
+        ts = int(time.time())
+        with self._lock:
+            conn = self._connect(create=True)
+            assert conn is not None
+            try:
+                conn.execute("BEGIN IMMEDIATE")
+                cur = conn.execute(
+                    "UPDATE accounts SET priority = ?, updated_at = ? WHERE id = ?",
+                    (int(priority), ts, aid),
+                )
+                if cur.rowcount != 1:
+                    conn.execute("ROLLBACK")
+                    raise UnknownAccount(f"account {aid} is not registered")
+                conn.execute("COMMIT")
+            except BaseException:
+                if conn.in_transaction:
+                    conn.execute("ROLLBACK")
+                raise
+            finally:
+                conn.close()
+
+    def delete_account(self, account_id: str) -> bool:
+        """Remove a registered account, its ``account_health`` rows, and its staged home."""
+        aid = self._check_id(account_id)
+        was_active = False
+        deleted = False
+        with self._cross_process_lock(), self._adopt_lock, self._lock:
+            conn = self._connect(create=False)
+            if conn is None:
+                return False
+            try:
+                conn.execute("BEGIN IMMEDIATE")
+                active_row = conn.execute("SELECT account_id FROM active WHERE id = 1").fetchone()
+                if active_row is not None and active_row["account_id"] == aid:
+                    was_active = True
+                    conn.execute(
+                        "UPDATE active SET account_id = NULL, revision = revision + 1 WHERE id = 1"
+                    )
+                if self._has_health_table(conn):
+                    conn.execute("DELETE FROM account_health WHERE account_id = ?", (aid,))
+                cur = conn.execute("DELETE FROM accounts WHERE id = ?", (aid,))
+                deleted = cur.rowcount > 0
+                conn.execute("COMMIT")
+            except BaseException:
+                if conn.in_transaction:
+                    conn.execute("ROLLBACK")
+                raise
+            finally:
+                conn.close()
+
+            if was_active:
+                self._evict_account_pool(aid)
+            if deleted or was_active:
+                self._invalidate_caches()
+            if deleted:
+                with contextlib.suppress(Exception):
+                    self.discard_home(aid)
+        return deleted
 
     def label(self, account_id: str) -> str | None:
         conn = self._connect(create=False)

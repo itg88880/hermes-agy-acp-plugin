@@ -3,10 +3,27 @@
 from __future__ import annotations
 
 from collections.abc import Callable
-import json
 from threading import Event, Thread
 
 from ..core.host_tools_transport import open_loopback_mcp
+from ..core.result_budget import result_json, utf8_size
+
+_MAX_TOOL_DESC_BYTES = 1350
+
+
+def _cap_desc(text: str, max_bytes: int = _MAX_TOOL_DESC_BYTES) -> str:
+    if utf8_size(text) <= max_bytes:
+        return text
+    suffix = "…"
+    budget = max(0, max_bytes - utf8_size(suffix))
+    lo, hi = 0, len(text)
+    while lo < hi:
+        mid = (lo + hi + 1) // 2
+        if utf8_size(text[:mid]) <= budget:
+            lo = mid
+        else:
+            hi = mid - 1
+    return text[:lo] + suffix if budget > 0 else ""
 
 
 def _tool_entries(schemas) -> list[dict]:
@@ -14,7 +31,7 @@ def _tool_entries(schemas) -> list[dict]:
     return [
         {
             "name": tool_name,
-            "description": description,
+            "description": _cap_desc(str(description or "")),
             "inputSchema": schema,
             "annotations": {
                 "readOnlyHint": tool_name in {"delegate_result", "workspace_list", "workspace_read"},
@@ -37,7 +54,7 @@ def open_mcp(schemas, handle_call, *, name="delegation_bridge", auth_token: Call
         limit_concurrency=16,
         thread_name="hermes-agy-mcp",
         start_error="ACP delegation bridge could not start its local MCP server.",
-        format_result=lambda data: json.dumps(data, ensure_ascii=False),
+        format_result=result_json,
         thread_cls=Thread,
         event_cls=Event,
     )

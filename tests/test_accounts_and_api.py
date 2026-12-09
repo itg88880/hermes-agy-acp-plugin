@@ -386,6 +386,134 @@ class TestAccountUsageAndLedger(unittest.TestCase):
             self.assertEqual(u2["by_account"][acct]["all"]["requests"], 2)
             self.assertEqual(u2["by_account"][acct]["all"]["total_tokens"], 330)
 
+    def test_current_reset_cycle_window_per_pool_and_legacy_fallback(self) -> None:
+        from datetime import datetime, timezone
+
+        with tempfile.TemporaryDirectory() as td:
+            pdir = Path(td).resolve()
+            store = self.store_mod.get_store(pdir)
+            acct = "d" * 32
+            home = store.new_home(acct)
+            store.add_verified(acct, "D", "d@example.com")
+
+            # Freeze now at 2026-12-03T00:00:00Z
+            now_ms = int(datetime(2026, 12, 3, 0, 0, 0, tzinfo=timezone.utc).timestamp() * 1000)
+            # Gemini weekly reset at 2026-12-08T13:09:47Z -> cycle start 2026-12-01T13:09:47Z
+            # Claude weekly is full (remaining=1.0) checked at 2026-12-02T16:00:00Z
+            quota_snap = {
+                "checked_at": int(datetime(2026, 12, 2, 16, 0, 0, tzinfo=timezone.utc).timestamp()),
+                "groups": [
+                    {
+                        "name": "Gemini Models",
+                        "windows": [
+                            {"window": "weekly", "remaining": 0.9, "reset_at": "2026-12-08T13:09:47Z"},
+                            {"window": "5h", "remaining": 0.7, "reset_at": "2026-12-03T03:00:00Z"},
+                        ],
+                    },
+                    {
+                        "name": "Claude and GPT models",
+                        "windows": [
+                            {"window": "weekly", "remaining": 1.0, "reset_at": "2026-12-09T16:00:00Z"},
+                        ],
+                    },
+                ],
+            }
+
+            sid = "66666666-6666-6666-6666-666666666666"
+            _write_transcript(home, sid, [
+                # 1) Gemini request BEFORE cycle start (still inside 7d) -> excluded from cycle
+                {"type": "PLANNER_RESPONSE", "model": "gemini-4-neon", "input_tokens": 1000, "output_tokens": 100, "created_at": "2026-12-01T10:00:00Z"},
+                # 2) Gemini request AT exact cycle-start minute (2s before server recorded reset_at-7d) -> included
+                {"type": "PLANNER_RESPONSE", "model": "gemini-4-neon", "input_tokens": 2000, "output_tokens": 200, "created_at": "2026-12-01T13:09:45Z"},
+                # 3) Gemini request well inside cycle -> included
+                {"type": "PLANNER_RESPONSE", "model": "gemini-4-hydrogen", "input_tokens": 3000, "output_tokens": 300, "created_at": "2026-12-02T12:00:00Z"},
+                # 4) Claude request BEFORE checked_at while Claude pool is full -> excluded from cycle
+                {"type": "PLANNER_RESPONSE", "model": "claude-opus-5-5", "input_tokens": 4000, "output_tokens": 400, "created_at": "2026-12-02T10:00:00Z"},
+                # 5) Claude request AFTER checked_at -> included in cycle
+                {"type": "PLANNER_RESPONSE", "model": "claude-opus-5-5", "input_tokens": 5000, "output_tokens": 500, "created_at": "2026-12-02T17:00:00Z"},
+            ])
+            _init_state_db(pdir, [{
+                "id": "s_cycle",
+                "model_config": json.dumps({"agy_acp_session": {"provider": "agy-acp", "session_id": sid, "account_id": acct}}),
+            }])
+
+            res = self.usage.collect_accounts_usage(
+                pdir,
+                store=store,
+                quota_snapshots={acct: quota_snap},
+                now_ms=now_ms,
+            )
+            u = res["by_account"][acct]
+            self.assertEqual(u["all"]["requests"], 5)
+            self.assertEqual(u["week"]["requests"], 5)
+            self.assertEqual(u["cycle"]["requests"], 3)
+            self.assertEqual(u["cycle"]["total_tokens"], (2000 + 200) + (3000 + 300) + (5000 + 500))
+            self.assertEqual(u["cycle"]["cycle_status"], "active")
+            self.assertFalse(u["cycle"]["cycle_approximate"])
+            self.assertEqual(
+                u["cycle"]["cycle_reset_ms"],
+                int(datetime(2026, 12, 8, 13, 9, 47, tzinfo=timezone.utc).timestamp() * 1000),
+            )
+
+            # Fallback when no quota snapshot is available -> 7d window, status == fallback
+            res_fb = self.usage.collect_accounts_usage(pdir, store=store, quota_snapshots={}, now_ms=now_ms)
+            self.assertEqual(res_fb["by_account"][acct]["cycle"]["cycle_status"], "fallback")
+            self.assertEqual(res_fb["by_account"][acct]["cycle"]["requests"], 5)
+
+            # Expired snapshot (reset_at <= now within 7d) -> cycle starts at reset_at
+            expired_snap = {
+                "checked_at": int(datetime(2026, 12, 1, 0, 0, 0, tzinfo=timezone.utc).timestamp()),
+                "groups": [
+                    {
+                        "name": "Gemini Models",
+                        "windows": [{"window": "weekly", "remaining": 0.4, "reset_at": "2026-12-02T00:00:00Z"}],
+                    },
+                ],
+            }
+            res_exp = self.usage.collect_accounts_usage(
+                pdir,
+                store=store,
+                quota_snapshots={acct: expired_snap},
+                now_ms=now_ms,
+            )
+            self.assertEqual(res_exp["by_account"][acct]["cycle"]["cycle_status"], "expired")
+            # Events on 2026-12-02 (12:00, 10:00, 17:00) >= 2026-12-02T00:00:00Z
+            self.assertEqual(res_exp["by_account"][acct]["cycle"]["requests"], 3)
+
+            # Legacy deleted ledger entry (no slices) on boundary day uses updated_at heuristic
+            with self.usage._locked_ledger(pdir, create=True):
+                ledger = self.usage._read_ledger(pdir)
+                cycle_start_s = int(datetime(2026, 12, 1, 13, 9, 47, tzinfo=timezone.utc).timestamp())
+                local_bday = datetime.fromtimestamp(cycle_start_s).astimezone().strftime("%Y-%m-%d")
+                ledger["sessions"][f"{acct}:legacy-before"] = {
+                    "account_id": acct,
+                    "agy_sid": "77777777-7777-7777-7777-777777777777",
+                    "hermes_sid": "old-before",
+                    "deleted": True,
+                    "updated_at": cycle_start_s - 3600,
+                    "days": {local_bday: {"gemini-4-neon": [2, 100, 0, 0, 10]}},
+                    "buckets": {local_bday: {f"2026-12-01|gemini-4-neon|0": [2, 100, 0, 0, 10]}},
+                }
+                ledger["sessions"][f"{acct}:legacy-after"] = {
+                    "account_id": acct,
+                    "agy_sid": "88888888-8888-8888-8888-888888888888",
+                    "hermes_sid": "old-after",
+                    "deleted": True,
+                    "updated_at": cycle_start_s + 3600,
+                    "days": {local_bday: {"gemini-4-neon": [4, 200, 0, 0, 20]}},
+                    "buckets": {local_bday: {f"2026-12-01|gemini-4-neon|0": [4, 200, 0, 0, 20]}},
+                }
+                self.usage._write_ledger(pdir, ledger)
+
+            res_leg = self.usage.collect_accounts_usage(
+                pdir,
+                store=store,
+                quota_snapshots={acct: quota_snap},
+                now_ms=now_ms,
+            )
+            self.assertEqual(res_leg["by_account"][acct]["cycle"]["requests"], 3 + 4)
+            self.assertTrue(res_leg["by_account"][acct]["cycle"]["cycle_approximate"])
+
 
 class TestApiAuthAndAtomicity(unittest.TestCase):
     def setUp(self) -> None:
@@ -917,6 +1045,41 @@ class TestSeatbeltMacOS(unittest.TestCase):
             finally:
                 outside.terminate()
                 outside.wait(timeout=5)
+
+    def test_identity_only_mode_blocks_keychain_write_without_prompt(self) -> None:
+        if sys.platform != "darwin" or not self.runtime.supported() or not os.access("/usr/bin/security", os.X_OK):
+            self.skipTest("macOS sandbox-exec, agy, and /usr/bin/security required")
+        with tempfile.TemporaryDirectory() as td:
+            td_p = Path(td).resolve()
+            home = td_p / "agy-accounts" / "homes" / ("c" * 32)
+            home.mkdir(parents=True, mode=0o700)
+
+            cmd, env = self.runtime.command(
+                home,
+                ["acp", "--disable-telemetry"],
+                workspace=Path.home(),
+                restrict_workspace=False,
+            )
+            p_idx = cmd.index("-p")
+            profile = cmd[p_idx + 1]
+            self.assertIn('(global-name "com.apple.authd")', profile)
+            self.assertIn('(global-name-prefix "com.apple.CoreAuthentication.")', profile)
+            self.assertIn('(global-name-prefix "com.apple.LocalAuthentication.")', profile)
+
+            sb_prefix = cmd[: p_idx + 2]
+            t0 = time.monotonic()
+            res = subprocess.run(
+                [*sb_prefix, "/usr/bin/security", "-i"],
+                input="add-generic-password -U -s antigravity-sandbox-regression -a probe -w dummy\n",
+                env=env,
+                cwd=str(Path.home()),
+                capture_output=True,
+                text=True,
+                timeout=3,
+            )
+            elapsed = time.monotonic() - t0
+            self.assertLess(elapsed, 2.0, msg=f"security write stalled ({elapsed:.2f}s): {res.stderr}")
+            self.assertEqual(res.returncode, 152, msg=f"unexpected rc={res.returncode}: {res.stderr}")
 
 
 class TestAuditRegressionFixes(unittest.TestCase):

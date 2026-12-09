@@ -31,6 +31,7 @@ import weakref
 from .adapter import (
     _canon_provider as _canonical_provider,
     _is_agy_provider,
+    _normalize_error_code,
     _sanitize_projected_call_id as _sanitize_wire_call_id,
     _sanitize_projected_tool_name as _sanitize_wire_tool_name,
 )
@@ -43,7 +44,6 @@ from .native_usage import (
 logger = logging.getLogger(__name__)
 
 _SHIM_STATE_ATTR = "_hermes_agy_acp_shim_state"
-_MISSING = object()
 
 
 def _init_shared_state() -> dict[str, Any]:
@@ -61,7 +61,6 @@ def _init_shared_state() -> dict[str, Any]:
         "dispatch": {},
         "runners": {},
         "scoped_runners": {},
-        "leaf_runners": {},
         "compactors": {},
         "scoped_compactors": {},
         "finder": None,
@@ -78,6 +77,7 @@ def _init_shared_state() -> dict[str, Any]:
 
 
 _STATE: dict[str, Any] = _init_shared_state()
+_MISSING: object = _STATE.setdefault("missing_sentinel", object())
 _LOCK: threading.RLock = _STATE["lock"]
 _PATCHED_MODULES: set[str] = _STATE["patched_modules"]
 _DEGRADED_TARGETS: dict[str, dict[str, Any]] = _STATE["degraded_targets"]
@@ -177,15 +177,16 @@ def _rollback_targets(names: set[str] | frozenset[str] | tuple[str, ...]) -> Non
         else:
             kept.append(entry)
     for kind, obj, key, orig, _fullname in reversed(to_restore):
+        is_missing = orig is _MISSING or type(orig) is object
         with contextlib.suppress(Exception):
             if kind == "attr":
-                if orig is _MISSING:
+                if is_missing:
                     if hasattr(obj, key):
                         delattr(obj, key)
                 else:
                     setattr(obj, key, orig)
             elif kind == "dict":
-                if orig is _MISSING:
+                if is_missing:
                     obj.pop(key, None)
                 else:
                     obj[key] = orig
@@ -225,6 +226,8 @@ class WholeTurnOutcome:
     text: str = ""
     interrupted: bool = False
     error: Optional[str] = None
+    error_code: str = ""
+    has_side_effects: bool = False
     stop_reason: str = ""
     missed_steer: str = ""
     unconfirmed_steer: str = ""
@@ -238,7 +241,6 @@ class WholeTurnOutcome:
 
 _RUNNERS: dict[str, Callable[..., dict[str, Any]]] = _STATE["runners"]
 _SCOPED_RUNNERS: dict[tuple[str, str], Callable[..., dict[str, Any]]] = _STATE["scoped_runners"]
-_LEAF_RUNNERS: dict[tuple[str, str], Callable[..., dict[str, Any]]] = _STATE["leaf_runners"]
 _COMPACTORS: dict[str, Callable[..., dict[str, str]]] = _STATE["compactors"]
 _SCOPED_COMPACTORS: dict[tuple[str, str], Callable[..., dict[str, str]]] = _STATE["scoped_compactors"]
 
@@ -248,7 +250,6 @@ def register_whole_turn_runtime(
     runner: Callable[..., dict[str, Any]],
     *,
     provider: str | None = None,
-    child_runner: Callable[..., dict[str, Any]] | None = None,
 ) -> None:
     mode = str(api_mode or "").strip()
     if not mode:
@@ -256,8 +257,6 @@ def register_whole_turn_runtime(
     if provider:
         key = (mode, _canonical_provider(provider))
         _SCOPED_RUNNERS[key] = runner
-        if child_runner is not None:
-            _LEAF_RUNNERS[key] = child_runner
     else:
         _RUNNERS[mode] = runner
 
@@ -266,13 +265,10 @@ def get_whole_turn_runtime(
     api_mode: str,
     *,
     provider: str | None = None,
-    delegated: bool = False,
 ) -> Optional[Callable[..., dict[str, Any]]]:
     mode = str(api_mode or "").strip()
     if provider:
         key = (mode, _canonical_provider(provider))
-        if delegated and key in _LEAF_RUNNERS:
-            return _LEAF_RUNNERS[key]
         if key in _SCOPED_RUNNERS:
             return _SCOPED_RUNNERS[key]
     return _RUNNERS.get(mode)
@@ -594,6 +590,29 @@ def _impl_switch_model(orig_fn: Callable[..., Any], agent: Any, new_model: Any, 
     return res
 
 
+def _impl_rebuild_primary_client(
+    orig_fn: Callable[..., Any], agent: Any, rt: Any, *args: Any, reason: str = "restore_primary", **kwargs: Any
+) -> Any:
+    _track_agent(agent)
+    wt_modes: Any = ()
+    with contextlib.suppress(Exception):
+        from agent.turn_runtime_registry import whole_turn_api_modes as _wt_modes
+        wt_modes = _wt_modes()
+    api_mode = str(getattr(agent, "api_mode", "") or (rt.get("api_mode") if isinstance(rt, dict) else "") or "")
+    if api_mode in wt_modes:
+        agent._anthropic_client = None
+        agent._is_anthropic_oauth = False
+        agent.client = None
+        agent._client_kwargs = {}
+        if not hasattr(agent, "_agy_saved_compression_enabled") and hasattr(agent, "compression_enabled"):
+            agent._agy_saved_compression_enabled = agent.compression_enabled
+        agent.compression_enabled = False
+        with contextlib.suppress(Exception):
+            _reload_agent_tools_for_mode(agent)
+        return None
+    return orig_fn(agent, rt, *args, reason=reason, **kwargs)
+
+
 def _patch_agent_runtime_helpers(arh: Any) -> None:
     orig_bsc = getattr(arh, "_build_switched_client", None)
     if callable(orig_bsc) and not getattr(orig_bsc, "_agy_shimmed", False):
@@ -614,6 +633,17 @@ def _patch_agent_runtime_helpers(arh: Any) -> None:
 
         _wrapped_switch_model._agy_shimmed = True  # type: ignore[attr-defined]
         _record_attr_patch("agent.agent_runtime_helpers", arh, "switch_model", _wrapped_switch_model)
+
+    orig_rpc = getattr(arh, "_rebuild_primary_client", None)
+    if callable(orig_rpc) and not getattr(orig_rpc, "_agy_shimmed", False):
+        @functools.wraps(orig_rpc)
+        def _wrapped_rebuild_primary_client(agent, rt, *args, reason="restore_primary", **kwargs):
+            return _dispatch_call(
+                "rebuild_primary_client", orig_rpc, agent, rt, *args, reason=reason, **kwargs
+            )
+
+        _wrapped_rebuild_primary_client._agy_shimmed = True  # type: ignore[attr-defined]
+        _record_attr_patch("agent.agent_runtime_helpers", arh, "_rebuild_primary_client", _wrapped_rebuild_primary_client)
 
 
 def _patch_agent_init(agent_init: Any) -> None:
@@ -659,8 +689,65 @@ def _scope_sentence(scope: dict[str, Any], *, unknown_ok: bool = True) -> str:
     return "账号未知：先按官方默认 agy 列出，可刷新"
 
 
+def _sync_agy_row_capabilities(row: dict[str, Any], *, create_missing: bool = False) -> None:
+    """Mirror AGY scoped ``model_efforts`` into v1.0.0 ``capabilities[model].reasoning_efforts``
+    and mark newly surfaced fixed-tier models ``reasoning: False``."""
+    efforts = row.get("model_efforts")
+    efforts_map = efforts if isinstance(efforts, dict) else {}
+    models = row.get("models")
+    model_list = [m for m in models if isinstance(m, str) and m] if isinstance(models, list) else None
+    model_set = set(model_list) if model_list is not None else None
+    fixed_models: frozenset[str] = frozenset()
+    with contextlib.suppress(Exception):
+        from ..accounts.catalog import FIXED_MODELS as _fixed_models
+        fixed_models = _fixed_models
+    has_fixed_model = bool(model_set and any(m in fixed_models and m not in efforts_map for m in model_set))
+    caps = row.get("capabilities")
+    if not isinstance(caps, dict):
+        if not (create_missing and (efforts_map or has_fixed_model)):
+            return
+        caps = {}
+        row["capabilities"] = caps
+    if model_set is not None:
+        for stale in [k for k in caps if k not in model_set]:
+            caps.pop(stale, None)
+    for mid, entry in list(caps.items()):
+        if not isinstance(entry, dict):
+            continue
+        levels = efforts_map.get(mid)
+        if isinstance(levels, list) and levels:
+            entry["reasoning"] = True
+            entry["can_disable_reasoning"] = False
+            entry["reasoning_efforts"] = list(levels)
+        elif mid in fixed_models:
+            entry["reasoning"] = False
+            entry.pop("can_disable_reasoning", None)
+            entry.pop("reasoning_efforts", None)
+        else:
+            entry.pop("reasoning_efforts", None)
+            if entry.get("reasoning"):
+                entry["can_disable_reasoning"] = False
+    for mid, levels in efforts_map.items():
+        if not isinstance(mid, str) or not mid or not (isinstance(levels, list) and levels):
+            continue
+        if model_set is not None and mid not in model_set:
+            continue
+        if not isinstance(caps.get(mid), dict):
+            caps[mid] = {
+                "fast": False,
+                "reasoning": True,
+                "can_disable_reasoning": False,
+                "reasoning_efforts": list(levels),
+            }
+    if model_list is not None:
+        for mid in model_list:
+            if mid in fixed_models and mid not in efforts_map and not isinstance(caps.get(mid), dict):
+                caps[mid] = {"fast": False, "reasoning": False}
+
+
 def _enrich_agy_picker_rows(
-    providers_list: list[dict], *, force_refresh: bool = False, non_blocking: bool = False
+    providers_list: list[dict], *, force_refresh: bool = False, non_blocking: bool = False,
+    model: str | None = None,
 ) -> None:
     session_ctx = _PICKER_SESSION_CTX.get()
     with contextlib.suppress(Exception):
@@ -690,6 +777,7 @@ def _enrich_agy_picker_rows(
                     row["model_efforts"] = dict(efforts)
                 else:
                     row.pop("model_efforts", None)
+                _sync_agy_row_capabilities(row, create_missing=True)
             elif kind in ("session", "system-login", "unknown") or session_ctx is not None:
                 # Never leave default-account models on a bound/unknown-scope row when its own
                 # scoped catalog is cold or unreadable.
@@ -700,12 +788,18 @@ def _enrich_agy_picker_rows(
                 row.pop("featured", None)
                 if isinstance(row.get("capabilities"), dict):
                     row["capabilities"] = {k: v for k, v in row["capabilities"].items() if k == "agy"}
+                    _sync_agy_row_capabilities(row, create_missing=False)
             has_real_models = bool(ids) or any(
                 m and m != "agy" for m in (row.get("models") or ())
             )
             note = _scope_sentence(scope or {}, unknown_ok=has_real_models)
             if note:
                 row["warning"] = note
+                hook = getattr(prof, "picker_usage_note", None)
+                if model and callable(hook):
+                    updated = hook(None, note, model=model, scope=scope or {})
+                    if isinstance(updated, str) and updated.strip():
+                        row["warning"] = updated.strip()
 
 
 def _impl_signed_in(orig_signed_in: Callable[..., Any], slug: str, *args: Any, **kwargs: Any) -> bool:
@@ -721,35 +815,29 @@ def _impl_build_models(orig_build_models: Callable[..., Any], *args: Any, **kwar
     payload = orig_build_models(*args, **kwargs)
     providers_list = payload.get("providers") if isinstance(payload, dict) else None
     if isinstance(providers_list, list):
+        from ..accounts.catalog import real_model
+
         force_refresh = bool(kwargs.get("refresh"))
         non_blocking = bool(kwargs.get("non_blocking_catalogs")) and not force_refresh
+        selected = payload.get("model")
+        model = real_model(selected) if _is_agy_provider(payload.get("provider")) and isinstance(selected, str) else None
         _enrich_agy_picker_rows(
-            providers_list, force_refresh=force_refresh, non_blocking=non_blocking
+            providers_list, force_refresh=force_refresh, non_blocking=non_blocking, model=model
         )
     return payload
 
 
 def _impl_apply_usage(orig_apply_usage: Callable[..., Any], rows: list[dict], *args: Any, **kwargs: Any) -> Any:
-    res = orig_apply_usage(rows, *args, **kwargs)
-    with contextlib.suppress(Exception):
-        from agent.account_usage_cache import cached_account_usage, snapshot_is_stale
-        from providers import get_provider_profile
-
-        for row in rows:
-            if not isinstance(row, dict) or not _is_agy_provider(row.get("slug")):
-                continue
-            if not row.get("warning"):
-                _enrich_agy_picker_rows([row], force_refresh=False, non_blocking=True)
-            slug = str(row.get("slug") or "")
-            snap = cached_account_usage(slug)
-            if snap is None or snapshot_is_stale(snap):
-                continue
-            prof = get_provider_profile(slug)
-            hook = getattr(prof, "picker_usage_note", None) if prof is not None else None
-            if callable(hook):
-                updated = hook(snap, row.get("warning"))
-                if isinstance(updated, str) and updated.strip():
-                    row["warning"] = updated.strip()
+    agy_rows, others = [], []
+    for row in rows:
+        (agy_rows if isinstance(row, dict) and _is_agy_provider(row.get("slug")) else others).append(row)
+    # Host _apply_usage receives only provider rows and uses an identity-less quota slot.
+    # The scoped subtitle was set beside the account catalog in _impl_build_models.
+    res = orig_apply_usage(others if agy_rows else rows, *args, **kwargs)
+    for row in agy_rows:
+        row.pop("usage", None)
+        if not row.get("warning"):
+            _enrich_agy_picker_rows([row], force_refresh=False, non_blocking=True)
     return res
 
 
@@ -758,12 +846,7 @@ def _impl_apply_caps(orig_apply_caps: Callable[..., Any], rows: list[dict], *arg
     for row in rows:
         if not isinstance(row, dict) or not _is_agy_provider(row.get("slug")):
             continue
-        caps = row.get("capabilities")
-        if not isinstance(caps, dict):
-            continue
-        for entry in caps.values():
-            if isinstance(entry, dict) and entry.get("reasoning"):
-                entry["can_disable_reasoning"] = False
+        _sync_agy_row_capabilities(row, create_missing=False)
     return res
 
 
@@ -1100,9 +1183,95 @@ def _record_whole_turn_usage(agent: Any, s: Any, raw_usage: dict[str, Any], repl
                     ))
 
 
+_FALLBACK_ERROR_CODES = frozenset({"verification_required", "quota_exhausted", "rate_limited", "auth"})
+
+
+def _try_activate_whole_turn_fallback(
+    conv_mod: Any, agent: Any, s: Any, error_text: str, *, error_code: str = "verification_required"
+) -> bool:
+    """Activate a configured fallback provider after a side-effect-free AGY auth/quota/rate failure.
+
+    Mirrors Hermes v1.0.0's native ``_codex_app_server_turn`` failover path so ``conversation_loop``
+    continues cleanly into the generic retry loop for the exact same user message.
+    """
+    error_code = _normalize_error_code(error_code) or "verification_required"
+    has_pending = getattr(agent, "_has_pending_fallback", None)
+    try_activate = getattr(agent, "_try_activate_fallback", None)
+    if not callable(has_pending) or not callable(try_activate):
+        return False
+    try:
+        if not has_pending():
+            return False
+    except Exception:
+        return False
+
+    try:
+        from agent.error_classifier import FailoverReason
+        if error_code in ("quota_exhausted", "rate_limited"):
+            reason: Any = getattr(FailoverReason, "rate_limit", None) or FailoverReason.auth
+        else:
+            reason = FailoverReason.auth
+    except Exception:
+        reason = None
+
+    with contextlib.suppress(Exception):
+        buf_fn = getattr(agent, "_buffer_diagnostic_status", None)
+        if callable(buf_fn):
+            if error_code in ("quota_exhausted", "rate_limited"):
+                buf_fn("⚠️ AGY quota/rate limit reached across available accounts — switching to fallback provider...")
+            else:
+                buf_fn("⚠️ AGY account verification required — switching to fallback provider...")
+    if reason is not None:
+        with contextlib.suppress(Exception):
+            from agent.fallback_notice import record_fallback_trigger
+            record_fallback_trigger(agent, reason, error_text)
+
+    try:
+        activated = bool(try_activate(reason=reason)) if reason is not None else bool(try_activate())
+    except TypeError:
+        activated = bool(try_activate())
+    except Exception:
+        logger.debug("agy host_shim: fallback activation failed", exc_info=True)
+        return False
+    if not activated:
+        return False
+
+    # Restore full Hermes toolset & compression when switching away from whole-turn ACP mode.
+    wt_modes: Any = ()
+    with contextlib.suppress(Exception):
+        import agent.turn_runtime_registry as _tr_reg
+        wt_modes = _tr_reg.whole_turn_api_modes()
+    if str(getattr(agent, "api_mode", "") or "") not in wt_modes:
+        if hasattr(agent, "_agy_saved_compression_enabled"):
+            with contextlib.suppress(Exception):
+                agent.compression_enabled = agent._agy_saved_compression_enabled
+                delattr(agent, "_agy_saved_compression_enabled")
+        with contextlib.suppress(Exception):
+            _reload_agent_tools_for_mode(agent)
+
+    s.api_call_count = int(getattr(s, "api_call_count", 0) or 0) + 1
+    sync_fn = getattr(conv_mod, "_sync_failover_system_message", None) if conv_mod is not None else None
+    if callable(sync_fn):
+        with contextlib.suppress(Exception):
+            s.active_system_prompt = sync_fn(agent, None, getattr(s, "active_system_prompt", None))
+    logger.warning(
+        "%sAGY whole-turn failed (verification_required) — switched to fallback provider=%s model=%s",
+        getattr(agent, "log_prefix", ""),
+        getattr(agent, "provider", ""),
+        getattr(agent, "model", ""),
+    )
+    return True
+
+
 def _finish_whole_turn(conv_mod: Any, agent: Any, s: Any, outcome: WholeTurnOutcome) -> dict[str, Any]:
     s.interrupted = bool(outcome.interrupted)
     s.failed = bool(outcome.error) and not s.interrupted
+    error_code = _normalize_error_code(getattr(outcome, "error_code", ""))
+    use_native_error_boundary = (
+        s.failed
+        and not outcome.text
+        and error_code in _FALLBACK_ERROR_CODES
+    )
     if s.interrupted:
         s._turn_exit_reason = "interrupted"
     elif s.failed:
@@ -1114,6 +1283,8 @@ def _finish_whole_turn(conv_mod: Any, agent: Any, s: Any, outcome: WholeTurnOutc
 
     if outcome.text:
         s.final_response = outcome.text
+    elif use_native_error_boundary:
+        s.final_response = ""
     elif outcome.error:
         s.final_response = f"The turn failed: {outcome.error}"
     elif s.interrupted:
@@ -1123,6 +1294,19 @@ def _finish_whole_turn(conv_mod: Any, agent: Any, s: Any, outcome: WholeTurnOutc
 
     append_fn = getattr(conv_mod, "append_message", None)
     msgs = getattr(s, "messages", None)
+    # For native error boundaries (verification_required) ending on a tool row, keep projected
+    # tool rows in msgs BEFORE _finalize_from_state so _save_trajectory, _persist_session, and
+    # on_turn_complete all receive the complete transcript. When turn_finalizer's
+    # _rollback_interrupted_preflight_display hook is active, hold a transient sentinel across
+    # lines 682-705 (pending_tool_result) and pop it right at line 725 before trajectory/persist.
+    tf_mod = sys.modules.get("agent.turn_finalizer")
+    can_use_boundary_sentinel = bool(
+        tf_mod is not None
+        and getattr(getattr(tf_mod, "_rollback_interrupted_preflight_display", None), "_agy_shimmed", False)
+    )
+    defer_projected_for_boundary = bool(
+        use_native_error_boundary and outcome.projected_messages and not can_use_boundary_sentinel
+    )
     if isinstance(msgs, list):
         def _push(row: dict[str, Any]) -> None:
             if callable(append_fn):
@@ -1130,7 +1314,7 @@ def _finish_whole_turn(conv_mod: Any, agent: Any, s: Any, outcome: WholeTurnOutc
             else:
                 msgs.append(row)
 
-        if outcome.projected_messages:
+        if outcome.projected_messages and not defer_projected_for_boundary:
             for projected_msg in outcome.projected_messages:
                 if isinstance(projected_msg, dict) and projected_msg.get("role") in ("user", "assistant", "tool"):
                     _push(dict(projected_msg))
@@ -1194,8 +1378,61 @@ def _finish_whole_turn(conv_mod: Any, agent: Any, s: Any, outcome: WholeTurnOutc
                     row_fin["reasoning_content"] = outcome.reasoning
                 _push(row_fin)
 
-    result = conv_mod._finalize_from_state(agent, s)
+    boundary_sentinel: Optional[dict[str, Any]] = None
+    if (
+        use_native_error_boundary
+        and can_use_boundary_sentinel
+        and isinstance(msgs, list)
+        and msgs
+        and isinstance(msgs[-1], dict)
+        and msgs[-1].get("role") == "tool"
+    ):
+        boundary_sentinel = {"role": "_agy_boundary_hold"}
+        msgs.append(boundary_sentinel)
+
+        def _pop_boundary_sentinel() -> None:
+            if msgs and msgs[-1] is boundary_sentinel:
+                msgs.pop()
+
+        agent._agy_pending_boundary_cleanup = _pop_boundary_sentinel
+
+    try:
+        result = conv_mod._finalize_from_state(agent, s)
+    finally:
+        if boundary_sentinel is not None:
+            if getattr(agent, "_agy_pending_boundary_cleanup", None) is not None:
+                with contextlib.suppress(Exception):
+                    agent._agy_pending_boundary_cleanup = None
+            if isinstance(msgs, list) and msgs and msgs[-1] is boundary_sentinel:
+                msgs.pop()
+    if defer_projected_for_boundary and isinstance(msgs, list):
+        for projected_msg in outcome.projected_messages:
+            if isinstance(projected_msg, dict) and projected_msg.get("role") in ("user", "assistant", "tool"):
+                if callable(append_fn):
+                    append_fn(msgs, dict(projected_msg))
+                else:
+                    msgs.append(dict(projected_msg))
+        if not getattr(agent, "_persist_disabled", False):
+            flush_fn = getattr(agent, "_flush_messages_to_session_db", None)
+            persist_fn = getattr(agent, "_persist_session", None)
+            try:
+                if callable(flush_fn):
+                    flush_fn(msgs)
+                elif callable(persist_fn):
+                    persist_fn(msgs, None)
+            except Exception:
+                logger.debug("agy host_shim: failed to flush deferred projected tool rows", exc_info=True)
     if isinstance(result, dict):
+        if use_native_error_boundary:
+            # Leave final_response empty and stamp error/failure_reason so conversation_loop's
+            # _close_durable_failed_turn writes Hermes's native FAILED_TURN_DISPLAY_KIND boundary.
+            result["final_response"] = ""
+            result["completed"] = False
+            result["failed"] = True
+            result["error"] = outcome.error or "AGY account requires Google verification (VALIDATION_REQUIRED)."
+            result["error_code"] = error_code
+            result["failure_reason"] = "rate_limit" if error_code in ("quota_exhausted", "rate_limited") else "auth"
+            result["failure_retryable"] = error_code in ("quota_exhausted", "rate_limited")
         if outcome.reasoning and not result.get("last_reasoning"):
             result["last_reasoning"] = outcome.reasoning
         if outcome.outcome_unknown:
@@ -1233,7 +1470,6 @@ def _impl_turn_without_loop(
     runner = _get_wt_runtime(
         api_mode,
         provider=getattr(agent, "provider", None),
-        delegated=getattr(agent, "platform", None) == "subagent",
     )
     if runner is None:
         return _finish_whole_turn(
@@ -1277,8 +1513,26 @@ def _impl_turn_without_loop(
         )
     missed, unconfirmed = raw.get("missed_steer"), raw.get("unconfirmed_steer")
     sent_unverified = raw.get("sent_unverified_steer")
+    error_code = _normalize_error_code(raw.get("error_code"))
+    raw_text = raw.get("final_response") if isinstance(raw.get("final_response"), str) else ""
+    raw_projected = tuple(raw["projected_messages"]) if isinstance(raw.get("projected_messages"), (list, tuple)) else ()
+    has_side_effects = (
+        bool(raw.get("has_side_effects"))
+        or bool(raw_projected)
+        or bool(raw_text.strip())
+    )
+    if (
+        error_code in _FALLBACK_ERROR_CODES
+        and not bool(raw.get("interrupted"))
+        and not bool(getattr(agent, "_interrupt_requested", False))
+        and not has_side_effects
+        and _try_activate_whole_turn_fallback(
+            conv, agent, s, str(raw.get("error") or error_code), error_code=error_code
+        )
+    ):
+        return None
     outcome_kwargs: dict[str, Any] = {
-        "text": raw.get("final_response") if isinstance(raw.get("final_response"), str) else "",
+        "text": raw_text,
         "interrupted": bool(raw.get("interrupted")),
         "error": raw.get("error") if isinstance(raw.get("error"), str) and raw.get("error") else None,
         "stop_reason": str(raw.get("stop_reason") or ""),
@@ -1287,12 +1541,17 @@ def _impl_turn_without_loop(
         "outcome_unknown": bool(raw.get("outcome_unknown")) or str(raw.get("delivery_state") or "") == "unknown",
         "usage": raw.get("usage") if isinstance(raw.get("usage"), dict) else None,
         "partial_streamed": bool(raw.get("partial_streamed")),
-        "projected_messages": tuple(raw["projected_messages"]) if isinstance(raw.get("projected_messages"), (list, tuple)) else (),
+        "projected_messages": raw_projected,
         "reasoning": raw.get("reasoning") if isinstance(raw.get("reasoning"), str) else "",
     }
     sent_unverified_str = sent_unverified if isinstance(sent_unverified, str) else ""
-    if "sent_unverified_steer" in getattr(outcome_cls, "__dataclass_fields__", {}):
+    dc_fields = getattr(outcome_cls, "__dataclass_fields__", {})
+    if "sent_unverified_steer" in dc_fields:
         outcome_kwargs["sent_unverified_steer"] = sent_unverified_str
+    if "error_code" in dc_fields:
+        outcome_kwargs["error_code"] = error_code
+    if "has_side_effects" in dc_fields:
+        outcome_kwargs["has_side_effects"] = has_side_effects
     res = _finish_whole_turn(conv, agent, s, outcome_cls(**outcome_kwargs))
     if isinstance(res, dict) and sent_unverified_str and "sent_unverified_steer" not in res:
         res["sent_unverified_steer"] = sent_unverified_str
@@ -1328,17 +1587,37 @@ def _impl_micro_compact(orig_micro: Callable[..., Any], agent: Any, *args: Any, 
     return orig_micro(agent, *args, **kwargs)
 
 
+def _impl_rollback_preflight(orig_fn: Callable[..., Any], agent: Any, interrupted: Any, *args: Any, **kwargs: Any) -> Any:
+    cleanup = getattr(agent, "_agy_pending_boundary_cleanup", None)
+    if callable(cleanup):
+        agent._agy_pending_boundary_cleanup = None
+        cleanup()
+    return orig_fn(agent, interrupted, *args, **kwargs)
+
+
 def _patch_turn_finalizer(turn_finalizer: Any) -> None:
-    if getattr(turn_finalizer._micro_compact_after_turn, "_agy_shimmed", False):
-        return
-    orig_micro = turn_finalizer._micro_compact_after_turn
+    orig_micro = getattr(turn_finalizer, "_micro_compact_after_turn", None)
+    if callable(orig_micro) and not getattr(orig_micro, "_agy_shimmed", False):
+        @functools.wraps(orig_micro)
+        def _wrapped_micro_compact(agent, *args, **kwargs):
+            return _dispatch_call("micro_compact", orig_micro, agent, *args, **kwargs)
 
-    @functools.wraps(orig_micro)
-    def _wrapped_micro_compact(agent, *args, **kwargs):
-        return _dispatch_call("micro_compact", orig_micro, agent, *args, **kwargs)
+        _wrapped_micro_compact._agy_shimmed = True  # type: ignore[attr-defined]
+        _record_attr_patch("agent.turn_finalizer", turn_finalizer, "_micro_compact_after_turn", _wrapped_micro_compact)
 
-    _wrapped_micro_compact._agy_shimmed = True  # type: ignore[attr-defined]
-    _record_attr_patch("agent.turn_finalizer", turn_finalizer, "_micro_compact_after_turn", _wrapped_micro_compact)
+    orig_rb = getattr(turn_finalizer, "_rollback_interrupted_preflight_display", None)
+    if callable(orig_rb) and not getattr(orig_rb, "_agy_shimmed", False):
+        @functools.wraps(orig_rb)
+        def _wrapped_rollback_preflight(agent, interrupted, *args, **kwargs):
+            return _dispatch_call("rollback_preflight", orig_rb, agent, interrupted, *args, **kwargs)
+
+        _wrapped_rollback_preflight._agy_shimmed = True  # type: ignore[attr-defined]
+        _record_attr_patch(
+            "agent.turn_finalizer",
+            turn_finalizer,
+            "_rollback_interrupted_preflight_display",
+            _wrapped_rollback_preflight,
+        )
 
 
 def _impl_run_turn_start_compaction(orig_fn: Callable[..., Any], agent: Any, *args: Any, **kwargs: Any) -> Any:
@@ -3150,6 +3429,7 @@ def _patch_delegate_tool_child_run(mod: Any) -> None:
     cls = getattr(mod, "_ChildRun", None)
     if cls is None:
         return
+    target_name = getattr(mod, "__name__", None) or "agent.subagents.child_run"
     orig_seed = getattr(cls, "seed_workspace", None)
     if callable(orig_seed) and not getattr(orig_seed, "_agy_shimmed", False):
         @functools.wraps(orig_seed)
@@ -3157,7 +3437,7 @@ def _patch_delegate_tool_child_run(mod: Any) -> None:
             return _dispatch_call("child_seed_workspace", orig_seed, self, *args, **kwargs)
 
         _wrapped_seed._agy_shimmed = True  # type: ignore[attr-defined]
-        _record_attr_patch("tools.delegate_tool_child_run", cls, "seed_workspace", _wrapped_seed)
+        _record_attr_patch(target_name, cls, "seed_workspace", _wrapped_seed)
 
     orig_await = getattr(cls, "await_child", None)
     if callable(orig_await) and not getattr(orig_await, "_agy_shimmed", False):
@@ -3166,7 +3446,7 @@ def _patch_delegate_tool_child_run(mod: Any) -> None:
             return _dispatch_call("child_await", orig_await, self, *args, **kwargs)
 
         _wrapped_await._agy_shimmed = True  # type: ignore[attr-defined]
-        _record_attr_patch("tools.delegate_tool_child_run", cls, "await_child", _wrapped_await)
+        _record_attr_patch(target_name, cls, "await_child", _wrapped_await)
 
 
 # ── 8. Post-Import Hook Registry (Zero Circular Imports) ─────────────────────────────────────
@@ -3197,7 +3477,7 @@ _TARGET_SPECS: dict[str, tuple[tuple[str, ...], Callable[[Any], None]]] = {
     "gateway.session_mutations": (("write_mutation",), _patch_session_mutations),
     "gateway.session_mutation_model": (("prepare_model",), _patch_session_mutation_model),
     "gateway.session_mutation_compress": (("prepare_compress",), _patch_compress),
-    "tools.delegate_tool_child_run": (("_ChildRun",), _patch_delegate_tool_child_run),
+    "agent.subagents.child_run": (("_ChildRun",), _patch_delegate_tool_child_run),
     "persistence.sqlite._holder": (("StoreHolder",), _patch_store_holder),
     "persistence.sqlite.conversation.sessions": (("SQLiteSessionRepository",), _patch_sqlite_sessions),
     "persistence.sqlite.housekeeping.maintenance": (("SQLiteSessionMaintenance",), _patch_sqlite_maintenance),
@@ -3205,6 +3485,12 @@ _TARGET_SPECS: dict[str, tuple[tuple[str, ...], Callable[[Any], None]]] = {
     "persistence.sqlite.conversation._store.mutation_transcript": (("rewind_in_transaction",), _patch_rewind_transcript),
     "persistence.sqlite.conversation._store.messages": (("replace_messages_in_transaction",), _patch_replace_messages),
     "tui_gateway.server": (("_methods",), _patch_tui_gateway),
+}
+
+# Optional pre-v1.0.0 module paths hooked opportunistically when loaded without polluting live
+# v1.0.0 contract checks or ``get_shim_health()["pending"]``.
+_LEGACY_TARGET_SPECS: dict[str, tuple[tuple[str, ...], Callable[[Any], None]]] = {
+    "tools.delegate_tool_child_run": (("_ChildRun",), _patch_delegate_tool_child_run),
 }
 
 
@@ -3217,7 +3503,7 @@ def _target_ready(mod: Any, required_attrs: tuple[str, ...]) -> bool:
 
 
 def _apply_target_hook(fullname: str, mod: Any) -> bool:
-    spec = _TARGET_SPECS.get(fullname)
+    spec = _TARGET_SPECS.get(fullname) or _LEGACY_TARGET_SPECS.get(fullname)
     if spec is None:
         return False
     required_attrs, hook = spec
@@ -3274,19 +3560,45 @@ def _module_is_initializing(mod: Any) -> bool:
     return bool(getattr(spec, "_initializing", False))
 
 
+# Optional attributes added in newer shim revisions on modules that an older in-process
+# shim may have already added to ``_PATCHED_MODULES``; checked during ``flush()`` so hot-reload
+# upgrades install newly introduced wrappers idempotently without re-wrapping existing ones.
+_UPGRADEABLE_ATTRS: dict[str, tuple[str, ...]] = {
+    "agent.agent_runtime_helpers": ("_rebuild_primary_client",),
+    "agent.turn_finalizer": ("_rollback_interrupted_preflight_display",),
+}
+
+
 def flush() -> None:
     """Patch any target module that is already loaded and initialized in ``sys.modules``."""
     _drain_orphan_detaches()
     if _STATE.get("uninstalled"):
         return
-    if len(_PATCHED_MODULES) >= len(_TARGET_SPECS):
-        return
-    for fullname in _TARGET_SPECS:
-        if fullname in _PATCHED_MODULES:
-            continue
+    for fullname in (*_TARGET_SPECS, *_LEGACY_TARGET_SPECS):
         mod = sys.modules.get(fullname)
-        if mod is not None and not _module_is_initializing(mod):
-            _apply_target_hook(fullname, mod)
+        if mod is None or _module_is_initializing(mod):
+            continue
+        if fullname in _PATCHED_MODULES:
+            extra_attrs = _UPGRADEABLE_ATTRS.get(fullname)
+            if not extra_attrs:
+                continue
+            needs_upgrade = any(
+                callable(getattr(mod, attr, None))
+                and not getattr(getattr(mod, attr, None), "_agy_shimmed", False)
+                for attr in extra_attrs
+            )
+            if not needs_upgrade:
+                continue
+            spec = _TARGET_SPECS.get(fullname) or _LEGACY_TARGET_SPECS.get(fullname)
+            if spec is not None:
+                with _LOCK:
+                    if not _STATE.get("uninstalled"):
+                        try:
+                            spec[1](mod)
+                        except Exception as exc:
+                            logger.warning("agy host_shim: %s upgrade patch failed: %s", fullname, exc)
+            continue
+        _apply_target_hook(fullname, mod)
 
 
 def get_shim_health() -> dict[str, Any]:
@@ -3360,7 +3672,7 @@ class _AgyPostImportFinder:
     def find_spec(self, fullname: str, path: Any, target: Any = None) -> Any:
         if _STATE.get("uninstalled"):
             return None
-        if fullname not in _TARGET_SPECS or fullname in _PATCHED_MODULES:
+        if (fullname not in _TARGET_SPECS and fullname not in _LEGACY_TARGET_SPECS) or fullname in _PATCHED_MODULES:
             return None
         active: set[str] | None = getattr(self._local, "active", None)
         if active is None:
@@ -3397,6 +3709,7 @@ def _refresh_dispatch_table() -> None:
         "load_tools": _impl_load_tools,
         "build_switched_client": _impl_build_switched_client,
         "switch_model": _impl_switch_model,
+        "rebuild_primary_client": _impl_rebuild_primary_client,
         "signed_in": _impl_signed_in,
         "build_models": _impl_build_models,
         "apply_usage": _impl_apply_usage,
@@ -3404,6 +3717,7 @@ def _refresh_dispatch_table() -> None:
         "validate_model": _impl_validate_model,
         "turn_without_loop": _impl_turn_without_loop,
         "micro_compact": _impl_micro_compact,
+        "rollback_preflight": _impl_rollback_preflight,
         "run_turn_start_compaction": _impl_run_turn_start_compaction,
         "build_api_messages": _impl_build_api_messages,
         "wire": _impl_wire,
@@ -3437,6 +3751,8 @@ def _refresh_dispatch_table() -> None:
 
 
 _refresh_dispatch_table()
+if _PATCHED_MODULES and not _STATE.get("uninstalled"):
+    flush()
 
 
 # ── Entry Points ─────────────────────────────────────────────────────────────────────────────

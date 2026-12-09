@@ -53,6 +53,7 @@ import fcntl
 import importlib
 import importlib.util
 import json
+import logging
 import os
 from pathlib import Path
 import re
@@ -64,7 +65,10 @@ import types
 import urllib.parse
 
 from fastapi import APIRouter, Body, Depends, HTTPException, Request, Response
+from fastapi.responses import JSONResponse
 from hermes_constants import get_hermes_home
+
+_logger = logging.getLogger(__name__)
 
 router = APIRouter()
 
@@ -240,6 +244,7 @@ _MODULE_SUBPKG = {
     "account_store": "accounts",
     "account_usage": "accounts",
     "catalog": "accounts",
+    "failover": "accounts",
     "login": "accounts",
     "quota_usage": "accounts",
     "quota_windows": "accounts",
@@ -250,9 +255,9 @@ _MODULE_SUBPKG = {
     "host_shim": "core",
     "native_compact": "core",
     "native_usage": "core",
+    "relay_telemetry": "core",
     "subagent_watch": "subagents",
     "delegation_bridge": "subagents",
-    "child_sessions": "subagents",
     "activity": "features",
     "media": "features",
     "thought_translator": "features",
@@ -345,21 +350,33 @@ def _fetch() -> tuple[list, str | None]:
     import subprocess
 
     exe = Path.home() / '.gemini/bin/agy'
-    env = {k: os.environ[k] for k in ('HOME', 'USER', 'LOGNAME', 'LANG', 'TMPDIR', 'HTTPS_PROXY', 'HTTP_PROXY', 'ALL_PROXY', 'NO_PROXY') if k in os.environ}
+    env = {
+        k: os.environ[k]
+        for k in (
+            'HOME', 'USER', 'LOGNAME', 'LANG', 'TMPDIR',
+            'HTTPS_PROXY', 'HTTP_PROXY', 'ALL_PROXY', 'NO_PROXY',
+            'https_proxy', 'http_proxy', 'all_proxy', 'no_proxy',
+        )
+        if k in os.environ
+    }
     env['PATH'] = '/usr/bin:/bin:/usr/sbin:/sbin:/opt/homebrew/bin'
     read_fd, write_fd = os.pipe()
     deadline = time.monotonic() + SYSTEM_PROBE_S
     with os.fdopen(read_fd, 'rb') as auth, os.fdopen(write_fd, 'wb') as writer, selectors.DefaultSelector() as reads:
         args = [str(exe), '-p', '/usage', '--output-format', 'json', '--log-file', f'/dev/fd/{write_fd}']
         with subprocess.Popen(args, cwd=exe.parent, env=env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
-                              stderr=subprocess.DEVNULL, start_new_session=True, pass_fds=(write_fd,)) as p:
+                              stderr=subprocess.PIPE, start_new_session=True, pass_fds=(write_fd,)) as p:
             writer.close()
+            rt = _load("account_runtime", _PLUGIN_DIR)
             raw, native = bytearray(), bytearray()
+            err_scanner = rt._BoundedTokenScanner()
             complete = False
             try:
                 assert p.stdout is not None
                 reads.register(p.stdout, selectors.EVENT_READ, raw)
                 reads.register(auth, selectors.EVENT_READ, native)
+                if p.stderr is not None:
+                    reads.register(p.stderr, selectors.EVENT_READ, err_scanner)
                 while reads.get_map():
                     remaining = deadline - time.monotonic()
                     if remaining <= 0:
@@ -368,6 +385,8 @@ def _fetch() -> tuple[list, str | None]:
                         chunk = os.read(key.fd, 65536)
                         if not chunk:
                             reads.unregister(key.fd)
+                        elif key.data is err_scanner:
+                            err_scanner.feed(chunk)
                         else:
                             key.data.extend(chunk)
                             if len(key.data) > 1_000_000:
@@ -380,9 +399,18 @@ def _fetch() -> tuple[list, str | None]:
                         os.killpg(p.pid, signal.SIGKILL)
                     except ProcessLookupError:
                         pass
+            err_has_validation = err_scanner.finish()
             if p.returncode:
-                raise ValueError('quota command unavailable')
-    groups = windows(json.loads(raw))  # verifies success and a genuine zero-turn /usage
+                if err_has_validation or rt._has_exact_validation_token(raw, None):
+                    raise rt.QuotaProbeError('quota command requires validation', probe_reason='VALIDATION_REQUIRED')
+                raise rt.QuotaProbeError('quota command unavailable', probe_reason='PROBE_UNAVAILABLE')
+    try:
+        groups = windows(json.loads(raw))  # verifies success and a genuine zero-turn /usage
+    except Exception:
+        rt = _load("account_runtime", _PLUGIN_DIR)
+        if err_has_validation or rt._has_exact_validation_token(raw, None):
+            raise rt.QuotaProbeError('quota command requires validation', probe_reason='VALIDATION_REQUIRED') from None
+        raise
     return groups, _system_email(native)
 
 
@@ -775,7 +803,7 @@ def _snapshot_crossed_reset(groups, now_ts: float | None = None) -> bool:
         if not isinstance(group, dict):
             continue
         for w in group.get("windows") or ():
-            if not isinstance(w, dict):
+            if not isinstance(w, dict) or w.get('disabled') is True:
                 continue
             rem = w.get("remaining")
             if isinstance(rem, (int, float)) and float(rem) >= 1.0:
@@ -1076,26 +1104,185 @@ def _invalidate_catalog() -> None:
 
 # --- routes ------------------------------------------------------------------
 
-def _accounts_usage_bundle(profile: str, store) -> dict:
+def _accounts_usage_bundle(profile: str, store, quota_snapshots: dict | None = None) -> dict:
     try:
         mod = _load("account_usage", _PLUGIN_DIR)
-        return mod.collect_accounts_usage(profile, store=store)
+        return mod.collect_accounts_usage(profile, store=store, quota_snapshots=quota_snapshots)
     except Exception:
         return {'by_account': {}, 'pricing': {'status': 'unavailable', 'fx_cny': 6.7}, 'fx_cny': 6.7}
 
 
-def _empty_account_usage(bundle: dict) -> dict:
+def _empty_account_usage(bundle: dict, quota_snapshot: dict | None = None) -> dict:
     try:
         mod = _load("account_usage", _PLUGIN_DIR)
-        return mod.empty_usage(float(bundle.get('fx_cny') or 6.7))
+        return mod.empty_usage(float(bundle.get('fx_cny') or 6.7), quota_snapshot=quota_snapshot)
     except Exception:
         zero = {
             'requests': 0, 'sessions': 0, 'input_tokens': 0, 'cache_read_tokens': 0,
             'cache_write_tokens': 0, 'output_tokens': 0, 'total_tokens': 0,
             'cost_usd': 0.0, 'cost_cny': 0.0, 'cache_saved_usd': 0.0,
-            'cache_hit_pct': None, 'unpriced_requests': 0,
+            'cache_hit_pct': None, 'unpriced_requests': 0, 'models': [],
         }
-        return {'all': zero, 'today': dict(zero), 'week': dict(zero), 'models': []}
+        cycle_zero = dict(zero, cycle_start_ms=None, cycle_reset_ms=None, cycle_status='fallback', cycle_approximate=False)
+        return {'all': zero, 'today': dict(zero), 'week': dict(zero), 'cycle': cycle_zero, 'models': []}
+
+
+_EMPTY_RELAY_SUMMARY = {
+    'relay_online': False,
+    'latest_seq': 0,
+    'latest_cache_hit_ratio': None,
+    'recent_breaker_count': 0,
+    'recent_429_count': 0,
+    'recent_403_count': 0,
+    'recent_error_count': 0,
+    'events_cached': 0,
+}
+
+
+def _cloud_code_url() -> str:
+    cc_url = ''
+    try:
+        rt = _load('acp_client', _PLUGIN_DIR).runtime_settings()
+        if isinstance(rt, dict):
+            cc_url = str(rt.get('cloud_code_url') or '').strip()
+    except Exception:
+        cc_url = ''
+    if not cc_url:
+        cc_url = str(
+            os.environ.get('HERMES_AGY_CLOUD_CODE_URL')
+            or os.environ.get('CLOUD_CODE_URL')
+            or ''
+        ).strip()
+    return cc_url
+
+
+def _relay_summary() -> dict:
+    try:
+        mod = _load('relay_telemetry', _PLUGIN_DIR)
+        res = mod.recent_summary(_cloud_code_url())
+        if isinstance(res, dict):
+            return {**_EMPTY_RELAY_SUMMARY, **res}
+    except Exception:
+        pass
+    return dict(_EMPTY_RELAY_SUMMARY)
+
+
+def _account_health(
+    store,
+    aid: str,
+    *,
+    health_map: dict | None = None,
+    meta_map: dict | None = None,
+) -> dict:
+    managed_only = bool(getattr(store, 'managed_only', False))
+    default_enabled = (not managed_only) if aid == 'system' else True
+    raw = dict(health_map.get(aid) or {}) if isinstance(health_map, dict) else {}
+    if not raw:
+        get_h = getattr(store, 'get_health', None)
+        if callable(get_h):
+            try:
+                got = get_h(aid)
+                if isinstance(got, dict):
+                    raw = dict(got)
+            except Exception:
+                raw = {}
+    meta = meta_map.get(aid) if isinstance(meta_map, dict) and isinstance(meta_map.get(aid), dict) else {}
+    enabled = bool(meta['enabled']) if 'enabled' in meta else bool(raw.get('enabled', default_enabled))
+    needs_verification = bool(raw.get('needs_verification', False))
+    cd_rem_raw = raw.get('cooldown_remaining_s', 0.0)
+    try:
+        cd_rem = float(cd_rem_raw or 0.0)
+    except (TypeError, ValueError):
+        cd_rem = 0.0
+    available = (
+        bool(raw['available'])
+        if 'available' in raw
+        else bool(enabled and not needs_verification and cd_rem <= 0.0)
+    )
+    return {
+        'available': available,
+        'enabled': enabled,
+        'needs_verification': needs_verification,
+        'verification_at': raw.get('verification_at'),
+        'cooldown_until': raw.get('cooldown_until'),
+        'cooldown_remaining_s': cd_rem,
+        'cooldown_reason': raw.get('cooldown_reason'),
+        'consecutive_errors': int(raw.get('consecutive_errors') or 0),
+        'families': raw.get('families') if isinstance(raw.get('families'), dict) else {},
+        'priority': int(meta.get('priority') or 0),
+        'has_proxy': bool(meta.get('has_proxy', False)),
+    }
+
+
+_EXACT_VALIDATION_TOKEN_RE = re.compile(r'(?<![A-Za-z0-9_])VALIDATION_REQUIRED(?![A-Za-z0-9_])')
+
+
+def _recheck_error_reason(exc: Exception) -> str:
+    probe_reason = getattr(exc, 'probe_reason', None)
+    if probe_reason == 'VALIDATION_REQUIRED':
+        return 'VALIDATION_REQUIRED'
+    msg = str(exc or '')
+    if _EXACT_VALIDATION_TOKEN_RE.search(msg):
+        return 'VALIDATION_REQUIRED'
+    if probe_reason in ('PROBE_TIMEOUT', 'UNAUTHENTICATED', 'RATE_LIMITED', 'QUOTA_EXHAUSTED', 'PROBE_UNAVAILABLE'):
+        return str(probe_reason)
+    low = msg.lower()
+    if isinstance(exc, TimeoutError) or 'timed out' in low or 'timeout' in low:
+        return 'PROBE_TIMEOUT'
+    try:
+        classified = _load('failover', _PLUGIN_DIR).classify_failure(error_text=msg)
+        cat = classified.get('category')
+        if cat == 'auth':
+            return 'UNAUTHENTICATED'
+        if cat == 'rate_limited':
+            return 'RATE_LIMITED'
+        if cat == 'quota_exhausted':
+            return 'QUOTA_EXHAUSTED'
+    except Exception:
+        pass
+    if any(tok in low for tok in ('unauthenticated', 'unauthorized', 'invalid_grant', '401')):
+        return 'UNAUTHENTICATED'
+    return 'PROBE_UNAVAILABLE'
+
+
+@router.get('/quota/focus', dependencies=[Depends(_private_response)])
+def quota_focus(request: Request = None, model: str = '', session_id: str = ''):
+    """Project a model from the bound (or new-chat default) account's existing receipt.
+
+    No probe, account selection, catalog refresh, or usage ledger read is performed here.
+    The account and model echo let the client reject late reads even after a handoff.
+    """
+    _require_account_owner(request)
+    profile = _profile()
+    sid = session_id.strip()
+    model = model.strip()
+    if (sid and not SESSION_ID_RE.fullmatch(sid)) or len(model) > 256:
+        raise HTTPException(status_code=400, detail='invalid quota focus')
+    resolve = _load('quota_windows', _PLUGIN_DIR).resolve_focus
+    payload = {'model': model or None, 'session_id': sid or None, 'account_id': None,
+               'status': 'unknown', 'focus': resolve([], model)}
+    state = {}
+    if sid:
+        state, exists, readable = _session_state(profile, sid)
+        if not exists or not readable:
+            return payload
+    account = _state_account(state)
+    if account is None and state.get('provider') == 'agy-acp' and state.get('session_id'):
+        return payload  # Invalid binding is not an unbound chat.
+    store = get_store(profile)
+    revision = None
+    try:
+        if account is None:
+            selected, revision = store.active()
+            account = selected or 'system'
+        if account == 'system' and (store.managed_only or store.system_drift().get('drifted')):
+            return payload
+        home = store.account_home(account) if account != 'system' else None
+    except (sqlite3.Error, OSError, ValueError, RuntimeError):
+        return payload
+    mod = _load('quota_usage', _PLUGIN_DIR)
+    focus = mod.cached_model_focus(profile, account, home, model, revision=revision)
+    return dict(payload, account_id=account, status='ok', focus=focus)
 
 
 @router.get('/quota', dependencies=[Depends(_private_response)])
@@ -1127,6 +1314,7 @@ def quota(request: Request = None, cached: bool = False):
             'managed_only': True,
             'revision': revision,
             'root': str(store.root),
+            'relay': _relay_summary(),
         }
     key = _key(profile, account)
     with _state_lock:
@@ -1184,8 +1372,9 @@ def quota(request: Request = None, cached: bool = False):
                 except FutureTimeout:
                     payload, email = (dict(disk_snap), None) if disk_snap is not None else ({'status': 'pending', 'groups': []}, None)
     account_info = _account(store, account, system_email=email)
-    usage_bundle = _accounts_usage_bundle(profile, store)
     aid = account or 'system'
+    quota_snap = {'groups': payload.get('groups') or [], 'checked_at': payload.get('checked_at')}
+    usage_bundle = _accounts_usage_bundle(profile, store, quota_snapshots={aid: quota_snap})
     try:
         tiers = _load("subagent_watch", _PLUGIN_DIR).get_account_tiers(profile)
     except Exception:
@@ -1196,7 +1385,7 @@ def quota(request: Request = None, cached: bool = False):
         account_count = 1
     tier_val = tiers.get(aid, '')
     if isinstance(account_info, dict):
-        account_info = dict(account_info, tier=tier_val)
+        account_info = dict(account_info, tier=tier_val, health=_account_health(store, aid))
     sys_drift = {'drifted': False, 'pinned_email': None, 'actual_email': email}
     if account is None and not managed_only:
         drift_fn = getattr(store, 'system_drift', None)
@@ -1209,7 +1398,7 @@ def quota(request: Request = None, cached: bool = False):
             email = sys_drift['actual_email']
             account_info = _account(store, account, system_email=email)
             if isinstance(account_info, dict):
-                account_info = dict(account_info, tier=tier_val)
+                account_info = dict(account_info, tier=tier_val, health=_account_health(store, aid))
     payload.update({
         'active_id': aid,
         'account_id': aid,
@@ -1224,8 +1413,9 @@ def quota(request: Request = None, cached: bool = False):
         'managed_only': managed_only,
         'revision': revision,
         'root': str(store.root),
-        'usage': usage_bundle['by_account'].get(aid) or _empty_account_usage(usage_bundle),
+        'usage': usage_bundle['by_account'].get(aid) or _empty_account_usage(usage_bundle, quota_snapshot=quota_snap),
         'pricing': usage_bundle.get('pricing'),
+        'relay': _relay_summary(),
         'server_now_ms': int(time.time() * 1000),
     })
     return payload
@@ -1268,9 +1458,6 @@ def accounts(request: Request = None, cached: bool = False):
                            else (False, "登录接口未就绪"))
     except Exception:
         available, note = False, ''
-
-    usage_bundle = _accounts_usage_bundle(profile, store)
-    by_account = usage_bundle.get('by_account') or {}
 
     started = _now()
     now_wall = time.time()
@@ -1331,7 +1518,6 @@ def accounts(request: Request = None, cached: bool = False):
             'version': version,
             'checked_at': data.get('checked_at'),
             'groups': data.get('groups', []),
-            'usage': by_account.get(account_id) or _empty_account_usage(usage_bundle),
         })
     if system_recent_data is not None or system is not None:
         if system_recent_data is not None:
@@ -1361,8 +1547,17 @@ def accounts(request: Request = None, cached: bool = False):
             'version': data.get('version', 0),
             'checked_at': data.get('checked_at'),
             'groups': data.get('groups', []),
-            'usage': by_account.get('system') or _empty_account_usage(usage_bundle),
         })
+    quota_snapshots = {
+        row['id']: {'groups': row.get('groups') or [], 'checked_at': row.get('checked_at')}
+        for row in rows
+        if row.get('id')
+    }
+    usage_bundle = _accounts_usage_bundle(profile, store, quota_snapshots=quota_snapshots)
+    by_account = usage_bundle.get('by_account') or {}
+    for row in rows:
+        rid = row.get('id')
+        row['usage'] = by_account.get(rid) or _empty_account_usage(usage_bundle, quota_snapshot=quota_snapshots.get(rid))
     try:
         sw_mod = _load("subagent_watch", _PLUGIN_DIR)
         subagent_mode = sw_mod.get_subagent_mode(profile)
@@ -1370,8 +1565,19 @@ def accounts(request: Request = None, cached: bool = False):
     except Exception:
         subagent_mode = 'acp'
         account_tiers = {}
+    try:
+        all_h = store.all_health() if callable(getattr(store, 'all_health', None)) else {}
+    except Exception:
+        all_h = {}
+    try:
+        meta_list = store.accounts_meta() if callable(getattr(store, 'accounts_meta', None)) else []
+        meta_map = {m['id']: m for m in meta_list if isinstance(m, dict) and m.get('id')}
+    except Exception:
+        meta_map = {}
     for row in rows:
+        rid = row.get('id') or 'system'
         row['tier'] = account_tiers.get(row.get('id') or '', '')
+        row['health'] = _account_health(store, rid, health_map=all_h, meta_map=meta_map)
     return {
         'status': 'ok',
         'revision': revision,
@@ -1384,6 +1590,7 @@ def accounts(request: Request = None, cached: bool = False):
         'pricing': usage_bundle.get('pricing'),
         'subagent_mode': subagent_mode,
         'account_tiers': account_tiers,
+        'relay': _relay_summary(),
         'server_now_ms': int(time.time() * 1000),
     }
 
@@ -1835,6 +2042,106 @@ def update_settings(request: Request = None, payload: dict = Body(default={})):
         'subagent_mode': saved,
         'account_tiers': tiers,
         'managed_only': store.managed_only,
+    }
+
+
+@router.get('/relay/summary', dependencies=[Depends(_private_response)])
+def relay_summary(request: Request = None):
+    """Return recent loopback AGY relay telemetry summary (fail-open when offline)."""
+    _require_account_owner(request)
+    return {'ok': True, **_relay_summary()}
+
+
+@router.post('/accounts/recheck', dependencies=[Depends(_private_response)])
+def recheck(request: Request = None, payload: dict = Body(...)):
+    """Run a bounded zero-turn /usage probe for one account and update verification/cooldown health."""
+    _require_account_owner(request, payload)
+    if not isinstance(payload, dict):
+        raise HTTPException(status_code=400, detail="body must be an object")
+    store_mod = account_store()
+    try:
+        account_id = store_mod.canon(payload.get('account_id'))
+    except store_mod.InvalidAccountId as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from None
+    if account_id is not None and not store_mod.ID_RE.fullmatch(account_id):
+        raise HTTPException(status_code=400, detail="account_id must be 32 lowercase hex or 'system'")
+
+    profile = _profile()
+    store = get_store(profile)
+    if store.managed_only and account_id is None:
+        raise HTTPException(status_code=400, detail="system route is unavailable in this managed-only profile")
+    if account_id is not None and store.label(account_id) is None:
+        raise HTTPException(status_code=404, detail="unknown account")
+
+    aid = account_id or 'system'
+    key = _key(profile, account_id)
+    with _state_lock:
+        expected_gen = _generations.get(key, 0)
+    email = None
+    groups = None
+    probe_err: Exception | None = None
+    with _slots:
+        try:
+            if account_id is None:
+                fetched = _fetch()
+                groups, email = fetched if isinstance(fetched, tuple) else (fetched, None)
+            else:
+                groups = _load("account_runtime", _PLUGIN_DIR).read_quota(account_id, store)
+        except Exception as exc:
+            probe_err = exc
+
+    if probe_err is None and isinstance(groups, list):
+        data = {'status': 'ok', 'groups': groups, 'checked_at': int(time.time())}
+        if account_id is None:
+            data['email'] = email
+            if email:
+                try:
+                    record_fn = getattr(store, 'record_system_email', None)
+                    if callable(record_fn):
+                        record_fn(email, pin=False)
+                except Exception:
+                    pass
+        _store_cache(key, data, expected_generation=expected_gen)
+        try:
+            clear_ver = getattr(store, 'clear_verification_required', None)
+            if callable(clear_ver):
+                clear_ver(aid)
+            clear_cd = getattr(store, 'clear_cooldown', None)
+            if callable(clear_cd):
+                clear_cd(aid)
+        except Exception as exc:
+            _logger.warning("agy recheck failed to clear health for %s: %s", aid[:8], exc)
+            return JSONResponse(
+                status_code=500,
+                content={
+                    'ok': False,
+                    'account_id': aid,
+                    'verified': False,
+                    'reason': 'health_clear_failed',
+                    'health': _account_health(store, aid),
+                },
+            )
+        return {
+            'ok': True,
+            'account_id': aid,
+            'verified': True,
+            'health': _account_health(store, aid),
+        }
+
+    reason = _recheck_error_reason(probe_err) if probe_err is not None else 'PROBE_UNAVAILABLE'
+    if reason == 'VALIDATION_REQUIRED':
+        try:
+            mark_ver = getattr(store, 'mark_verification_required', None)
+            if callable(mark_ver):
+                mark_ver(aid)
+        except Exception as exc:
+            _logger.warning("agy recheck failed to mark verification required for %s: %s", aid[:8], exc)
+    return {
+        'ok': True,
+        'account_id': aid,
+        'verified': False,
+        'health': _account_health(store, aid),
+        'reason': reason,
     }
 
 

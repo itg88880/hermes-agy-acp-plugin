@@ -479,6 +479,39 @@ class _AgyChildProxyAgent:
         return False
 
 
+def _load_subagent_registry():
+    try:
+        from agent.subagents import registry as reg
+        return reg
+    except ModuleNotFoundError:
+        from tools import delegate_tool_registry as reg
+        return reg
+
+
+def _preview_roster_goal(raw: Any, max_chars: int = 220) -> str:
+    try:
+        from agent.subagents.child_run import _preview_goal
+        return _preview_goal(raw, max_chars)
+    except Exception:
+        pass
+    if not isinstance(raw, str) or not raw:
+        return ""
+    collapsed = " ".join(raw.split())
+    if len(collapsed) <= max_chars:
+        return collapsed
+    return collapsed[: max_chars - 1].rstrip() + "…"
+
+
+def _derive_roster_owner_home(
+    proxy: Any, parent_agent: Any, owner_session_record: Any
+) -> Optional[str]:
+    try:
+        from agent.subagents.child_run import _derive_owner_profile_home
+        return _derive_owner_profile_home(proxy, parent_agent, owner_session_record)
+    except Exception:
+        return None
+
+
 def _registry_register(
     parent_agent: Any,
     proxy: _AgyChildProxyAgent,
@@ -489,7 +522,7 @@ def _registry_register(
     parent_session_id: str,
 ) -> Optional[dict[str, Any]]:
     try:
-        from tools import delegate_tool_registry as reg
+        reg = _load_subagent_registry()
     except Exception:
         return None
     owner_ui_sid = None
@@ -498,11 +531,21 @@ def _registry_register(
         owner_ui_sid = get_session_env("HERMES_UI_SESSION_ID", "") or None
     except Exception:
         owner_ui_sid = None
+    owner_transport = None
+    owner_session_record = None
+    if owner_ui_sid:
+        try:
+            from agent.subagents.child_run import _capture_gateway_steer_authority
+            owner_transport, owner_session_record = _capture_gateway_steer_authority(owner_ui_sid)
+        except Exception:
+            owner_transport, owner_session_record = None, None
+    owner_profile_home = _derive_roster_owner_home(proxy, parent_agent, owner_session_record)
     record: dict[str, Any] = {
         "subagent_id": subagent_id,
         "parent_id": None,
         "depth": 0,
         "goal": goal,
+        "goal_preview": _preview_roster_goal(goal),
         "delegation_id": subagent_id,
         "model": model or None,
         "started_at": time.time(),
@@ -513,8 +556,9 @@ def _registry_register(
         "agent": proxy,
         "owner_agent_session_id": parent_session_id or None,
         "owner_session_id": owner_ui_sid,
-        "owner_transport": None,
-        "owner_session_record": None,
+        "owner_profile_home": owner_profile_home,
+        "owner_transport": owner_transport,
+        "owner_session_record": owner_session_record,
     }
     try:
         reg._register_subagent(record)
@@ -528,7 +572,7 @@ def _registry_update(record: Optional[dict[str, Any]], **updates: Any) -> None:
     if record is None:
         return
     try:
-        from tools import delegate_tool_registry as reg
+        reg = _load_subagent_registry()
         with reg._active_subagents_lock:
             for k, v in updates.items():
                 if v is not None:
@@ -541,7 +585,7 @@ def _registry_unregister(subagent_id: str, proxy: Optional[_AgyChildProxyAgent])
     if not subagent_id or proxy is None:
         return
     try:
-        from tools import delegate_tool_registry as reg
+        reg = _load_subagent_registry()
         reg._unregister_subagent(subagent_id, agent=proxy)
     except Exception:
         logger.debug("agy subagent_watch: registry unregister failed", exc_info=True)

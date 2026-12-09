@@ -78,7 +78,15 @@ def _resolve_binary() -> Optional[str]:
 
 def _raw_listing(binary: str, *, timeout: float) -> Optional[str]:
     """One bounded ``models`` call. None on any failure: the caller caches the degrade."""
-    env = {k: os.environ[k] for k in ('HOME', 'USER', 'LOGNAME', 'LANG', 'TMPDIR', 'HTTPS_PROXY', 'HTTP_PROXY', 'ALL_PROXY', 'NO_PROXY') if k in os.environ}
+    env = {
+        k: os.environ[k]
+        for k in (
+            'HOME', 'USER', 'LOGNAME', 'LANG', 'TMPDIR',
+            'HTTPS_PROXY', 'HTTP_PROXY', 'ALL_PROXY', 'NO_PROXY',
+            'https_proxy', 'http_proxy', 'all_proxy', 'no_proxy',
+        )
+        if k in os.environ
+    }
     env['PATH'] = '/usr/bin:/bin:/usr/sbin:/sbin:/opt/homebrew/bin'
     try:
         completed = subprocess.run(

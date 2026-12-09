@@ -11,10 +11,13 @@ import json
 import os
 from pathlib import Path
 import re
+import selectors
 import signal
 import stat
 import subprocess
 import sys
+import time
+import urllib.parse
 
 SANDBOX = '/usr/bin/sandbox-exec'
 ID = re.compile(r'[0-9a-f]{32}\Z')
@@ -38,7 +41,16 @@ def _inside(path: Path, parent: Path) -> bool:
     return path == parent or parent in path.parents
 
 
-def command(home, argv, *, workspace=None, restrict_workspace: bool = True, path_env: str | None = None):
+def _merge_no_proxy(base: str | None, required: str) -> str:
+    parts = [part.strip() for part in (base or '').split(',') if part.strip()]
+    for item in required.split(','):
+        tok = item.strip()
+        if tok and tok not in parts:
+            parts.append(tok)
+    return ','.join(parts)
+
+
+def command(home, argv, *, workspace=None, restrict_workspace: bool = True, path_env: str | None = None, proxy_url: str | None = None):
     """Build a confined process invocation. Never retry without the OS boundary.
 
     * ``restrict_workspace=True`` (default; also used for ``workspace=None`` probes): default-deny
@@ -99,9 +111,14 @@ def command(home, argv, *, workspace=None, restrict_workspace: bool = True, path
 (deny mach-lookup
     (global-name "com.apple.SecurityServer")
     (global-name "com.apple.securityd")
-    (global-name "com.apple.securityd.xpc")
+    (global-name-prefix "com.apple.securityd.")
     (global-name "com.apple.secd")
-    (global-name-prefix "com.apple.security."))
+    (global-name-prefix "com.apple.security.")
+    (global-name "com.apple.authd")
+    (global-name "com.apple.SecurityAgent")
+    (global-name-prefix "com.apple.SecurityAgent.")
+    (global-name-prefix "com.apple.CoreAuthentication.")
+    (global-name-prefix "com.apple.LocalAuthentication."))
 (deny file-read* file-write*
     (subpath "/Library/Keychains")
     (subpath (param "USER_KEYCHAINS"))
@@ -146,7 +163,11 @@ def command(home, argv, *, workspace=None, restrict_workspace: bool = True, path
             args.extend(['-D', 'ROOT%d=%s' % (i, path)])
     env = {
         k: os.environ[k]
-        for k in ('USER', 'LOGNAME', 'LANG', 'LC_ALL', 'LC_CTYPE', 'HTTPS_PROXY', 'HTTP_PROXY', 'ALL_PROXY', 'NO_PROXY')
+        for k in (
+            'USER', 'LOGNAME', 'LANG', 'LC_ALL', 'LC_CTYPE',
+            'HTTPS_PROXY', 'HTTP_PROXY', 'ALL_PROXY', 'NO_PROXY',
+            'https_proxy', 'http_proxy', 'all_proxy', 'no_proxy',
+        )
         if k in os.environ
     }
     loc_blob = f"{env.get('LC_ALL', '')} {env.get('LC_CTYPE', '')} {env.get('LANG', '')}".upper()
@@ -156,6 +177,19 @@ def command(home, argv, *, workspace=None, restrict_workspace: bool = True, path
     effective_path = path_env if (use_identity_only and path_env) else (
         os.environ.get('PATH', '/usr/bin:/bin:/usr/sbin:/sbin') if use_identity_only else '/usr/bin:/bin:/usr/sbin:/sbin'
     )
+    from .account_store import validate_proxy_url
+    validated_proxy = validate_proxy_url(proxy_url)
+    if validated_proxy is not None:
+        env.pop('ALL_PROXY', None)
+        env.pop('all_proxy', None)
+        env['HTTPS_PROXY'] = validated_proxy
+        env['HTTP_PROXY'] = validated_proxy
+        env['https_proxy'] = validated_proxy
+        env['http_proxy'] = validated_proxy
+        upper_base = env.get('NO_PROXY') or env.get('no_proxy')
+        lower_base = env.get('no_proxy') or env.get('NO_PROXY')
+        env['NO_PROXY'] = _merge_no_proxy(upper_base, 'localhost,127.0.0.1,::1')
+        env['no_proxy'] = _merge_no_proxy(lower_base, 'localhost,127.0.0.1,::1')
     env.update(HOME=str(home), CFFIXED_USER_HOME=str(home), TMPDIR=str(tmp), PATH=effective_path)
     return [*args, '-p', profile, str(exe), *argv], env
 
@@ -192,34 +226,179 @@ def route_for_turn(state):
     return route
 
 
-def _read(home, args, timeout):
-    cmd, env = command(home, args)
-    p = subprocess.Popen(cmd, env=env, cwd=home, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
-                         stderr=subprocess.DEVNULL, close_fds=True, start_new_session=True)
+_EXACT_VALIDATION_RE = re.compile(r'(?<![A-Za-z0-9_])VALIDATION_REQUIRED(?![A-Za-z0-9_])')
+
+
+class _BoundedTokenScanner:
+    """Streaming exact-token scanner using O(1) memory with mathematically exact word boundaries."""
+
+    _TOKEN_LEN = len(b'VALIDATION_REQUIRED')  # 19 bytes
+
+    @staticmethod
+    def _is_word_byte(b: int) -> bool:
+        return (48 <= b <= 57) or (65 <= b <= 90) or (97 <= b <= 122) or b == 95
+
+    def __init__(self) -> None:
+        self._tail = b''
+        self.found = False
+
+    def feed(self, chunk: bytes | bytearray | memoryview | None) -> None:
+        if self.found or not chunk:
+            return
+        buf = self._tail + bytes(chunk)
+        full_txt = buf.decode('utf-8', errors='replace')
+        for m in _EXACT_VALIDATION_RE.finditer(full_txt):
+            # Only confirm during streaming when at least one subsequent character is present,
+            # preventing a prefix split of VALIDATION_REQUIRED_SUFFIX at a chunk boundary.
+            if m.end() < len(full_txt):
+                self.found = True
+                self._tail = b''
+                return
+        # Keep at most 19 trailing bytes plus 1 sentinel byte preserving whether the
+        # immediately preceding byte was a word char (so _VALIDATION_REQUIRED across any
+        # chunk/tail offset never loses its leading '_' lookbehind).
+        if len(buf) > self._TOKEN_LEN:
+            prefix = b'_' if self._is_word_byte(buf[-self._TOKEN_LEN - 1]) else b' '
+            self._tail = prefix + buf[-self._TOKEN_LEN:]
+        else:
+            self._tail = buf
+
+    def finish(self) -> bool:
+        if not self.found and self._tail:
+            txt = self._tail.decode('utf-8', errors='replace')
+            if _EXACT_VALIDATION_RE.search(txt):
+                self.found = True
+        self._tail = b''
+        return self.found
+
+
+class QuotaProbeError(ValueError):
+    """Sanitized failure from probing ``agy``; carries ``probe_reason`` without raw stderr/URLs."""
+
+    def __init__(self, message: str, *, probe_reason: str | None = None) -> None:
+        super().__init__(message)
+        self.probe_reason = probe_reason
+
+
+def _has_exact_validation_token(stdout_bytes, stderr_bytes) -> bool:
+    for data in (stdout_bytes, stderr_bytes):
+        if not data:
+            continue
+        scanner = _BoundedTokenScanner()
+        scanner.feed(data)
+        if scanner.finish():
+            return True
+    return False
+
+
+def _kill_process_group(pid: int) -> None:
     try:
-        raw, _ = p.communicate(timeout=timeout)
-    except subprocess.TimeoutExpired:
+        os.killpg(pid, signal.SIGKILL)
+    except (ProcessLookupError, PermissionError, OSError):
+        pass
+
+
+def _read(home, args, timeout, *, proxy_url=None):
+    cmd, env = command(home, args, proxy_url=proxy_url)
+    p = subprocess.Popen(cmd, env=env, cwd=home, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                         stderr=subprocess.PIPE, close_fds=True, start_new_session=True)
+    stdout_pipe = getattr(p, 'stdout', None)
+    stderr_pipe = getattr(p, 'stderr', None)
+    has_real_fds = (
+        stdout_pipe is not None and callable(getattr(stdout_pipe, 'fileno', None))
+        and stderr_pipe is not None and callable(getattr(stderr_pipe, 'fileno', None))
+    )
+    if not has_real_fds:
         try:
-            os.killpg(p.pid, signal.SIGKILL)
-        except ProcessLookupError:
+            raw, err_raw = p.communicate(timeout=timeout)
+        except subprocess.TimeoutExpired:
+            _kill_process_group(p.pid)
+            p.communicate()
+            raise QuotaProbeError('Account read timed out', probe_reason='PROBE_TIMEOUT') from None
+        if p.returncode or len(raw) > 1_000_000:
+            if _has_exact_validation_token(raw, err_raw):
+                raise QuotaProbeError('Account requires validation', probe_reason='VALIDATION_REQUIRED')
+            raise QuotaProbeError('Account data unavailable', probe_reason='PROBE_UNAVAILABLE')
+        return raw
+
+    raw_buf = bytearray()
+    out_scanner = _BoundedTokenScanner()
+    err_scanner = _BoundedTokenScanner()
+    exceeded = False
+    deadline = time.monotonic() + float(timeout)
+    complete = False
+    try:
+        with selectors.DefaultSelector() as sel:
+            sel.register(stdout_pipe, selectors.EVENT_READ, 'out')
+            sel.register(stderr_pipe, selectors.EVENT_READ, 'err')
+            while sel.get_map():
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise subprocess.TimeoutExpired(cmd, timeout)
+                for key, _ in sel.select(remaining):
+                    chunk = os.read(key.fd, 65536)
+                    if not chunk:
+                        sel.unregister(key.fd)
+                        continue
+                    if key.data == 'err':
+                        err_scanner.feed(chunk)
+                    else:
+                        out_scanner.feed(chunk)
+                        if not exceeded:
+                            if len(raw_buf) + len(chunk) <= 1_000_000:
+                                raw_buf.extend(chunk)
+                            else:
+                                exceeded = True
+        remaining = max(0.0, deadline - time.monotonic())
+        p.wait(timeout=remaining)
+        complete = True
+    except subprocess.TimeoutExpired:
+        _kill_process_group(p.pid)
+        try:
+            p.wait(timeout=1.0)
+        except Exception:
             pass
-        p.communicate(); raise ValueError('Account read timed out') from None
-    if p.returncode or len(raw) > 1_000_000:
-        raise ValueError('Account data unavailable')
-    return raw
+        raise QuotaProbeError('Account read timed out', probe_reason='PROBE_TIMEOUT') from None
+    finally:
+        if not complete:
+            _kill_process_group(p.pid)
+        for pipe in (stdout_pipe, stderr_pipe):
+            try:
+                pipe.close()
+            except Exception:
+                pass
+    found_validation = out_scanner.finish() or err_scanner.finish()
+    if p.returncode or exceeded:
+        if found_validation:
+            raise QuotaProbeError('Account requires validation', probe_reason='VALIDATION_REQUIRED')
+        raise QuotaProbeError('Account data unavailable', probe_reason='PROBE_UNAVAILABLE')
+    return bytes(raw_buf)
 
 
-def quota_payload(home):
-    payload = json.loads(_read(home, ['-p','/usage','--output-format','json'],15))
+def quota_payload(home, *, proxy_url=None):
+    raw = _read(home, ['-p','/usage','--output-format','json'], 15, proxy_url=proxy_url)
+    try:
+        payload = json.loads(raw)
+    except Exception:
+        if _has_exact_validation_token(raw, None):
+            raise QuotaProbeError('Account requires validation', probe_reason='VALIDATION_REQUIRED') from None
+        raise
     if not isinstance(payload,dict) or payload.get('status') != 'SUCCESS' or type(payload.get('num_turns')) is not int or payload['num_turns'] != 0 or (payload.get('command') or {}).get('name') != 'usage':
-        raise ValueError('No authenticated zero-turn quota receipt')
+        if _has_exact_validation_token(raw, None):
+            raise QuotaProbeError('Account requires validation', probe_reason='VALIDATION_REQUIRED')
+        raise QuotaProbeError('No authenticated zero-turn quota receipt', probe_reason='PROBE_UNAVAILABLE')
     return payload
 
 
 def read_quota(account_id, store):
     from .quota_windows import windows
-    return windows(quota_payload(store.account_home(account_id)))
+    proxy_url = None
+    if account_id != 'system' and callable(getattr(store, 'get_account_proxy', None)):
+        proxy_url = store.get_account_proxy(account_id)
+    home = store.account_home(account_id)
+    payload = quota_payload(home, proxy_url=proxy_url) if proxy_url is not None else quota_payload(home)
+    return windows(payload)
 
 
-def model_listing(home):
-    return _read(home, ['models'],8).decode('utf-8')
+def model_listing(home, *, proxy_url=None):
+    return _read(home, ['models'], 8, proxy_url=proxy_url).decode('utf-8')

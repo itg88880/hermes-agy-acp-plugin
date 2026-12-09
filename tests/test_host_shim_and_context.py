@@ -1409,6 +1409,402 @@ class TestHostShimAndContracts(unittest.TestCase):
             run2.await_child()
             self.assertEqual(child2._delegate_worktree_info, wt_info)
 
+        # Canonical v1.0.0 module path `agent.subagents.child_run` must also patch and propagate.
+        fake_v1_mod = types.ModuleType("agent.subagents.child_run")
+
+        class _FakeV1ChildRun:
+            def __init__(self, child):
+                self.child = child
+                self.worktree_info = None
+
+            def seed_workspace(self):
+                self.worktree_info = dict(wt_info)
+
+            def await_child(self):
+                return {"ok": True}, None, False
+
+        fake_v1_mod._ChildRun = _FakeV1ChildRun
+        with patch.dict(sys.modules, {"agent.subagents.child_run": fake_v1_mod}):
+            self.host_shim._PATCHED_MODULES.discard("agent.subagents.child_run")
+            self.host_shim.flush()
+            child_v1 = types.SimpleNamespace()
+            run_v1 = _FakeV1ChildRun(child_v1)
+            run_v1.seed_workspace()
+            self.assertEqual(child_v1._delegate_worktree_info, wt_info)
+
+    def test_agy_picker_and_apply_caps_mirror_model_efforts_to_reasoning_efforts(self) -> None:
+        class _ScopedProf:
+            fallback_models = ("agy",)
+
+            def scoped_catalog(self, session_ctx=None, **_kw):
+                return ["gemini-4-neon", "gemini-3.5-flash-lite", "gemini-pro-orchestrator-neon"], {
+                    "scope": "default-account",
+                    "account": "aaaa1111bbbb2222",
+                    "model_names": {"gemini-4-neon": "Gemini 4 Neon"},
+                    "model_efforts": {"gemini-4-neon": ["low", "medium", "high", "xhigh"]},
+                }
+
+        rows = [{
+            "slug": "agy-acp",
+            "models": ["stale-model", "gemini-4-neon"],
+            "total_models": 2,
+            "capabilities": {
+                "stale-model": {"fast": False, "reasoning": True, "reasoning_efforts": ["max"]},
+                "gemini-4-neon": {"fast": False, "reasoning": True},
+                "gemini-3.5-flash-lite": {"fast": False, "reasoning": False, "reasoning_efforts": ["high"]},
+            },
+        }]
+        with patch("providers.get_provider_profile", return_value=_ScopedProf()):
+            self.host_shim._enrich_agy_picker_rows(rows, non_blocking=True)
+
+        caps = rows[0]["capabilities"]
+        self.assertNotIn("stale-model", caps)
+        self.assertEqual(caps["gemini-4-neon"]["reasoning_efforts"], ["low", "medium", "high", "xhigh"])
+        self.assertIs(caps["gemini-4-neon"]["can_disable_reasoning"], False)
+        self.assertNotIn("reasoning_efforts", caps["gemini-3.5-flash-lite"])
+        # Newly surfaced fixed-tier model absent from initial capabilities must be reasoning=False.
+        self.assertIn("gemini-pro-orchestrator-neon", caps)
+        self.assertIs(caps["gemini-pro-orchestrator-neon"]["reasoning"], False)
+
+        # _impl_apply_caps also enforces reasoning_efforts and can_disable_reasoning on pre-enriched rows.
+        rows2 = [{
+            "slug": "agy-acp",
+            "models": ["gemini-4-neon"],
+            "model_efforts": {"gemini-4-neon": ["medium", "high"]},
+            "capabilities": {"gemini-4-neon": {"fast": False, "reasoning": True}},
+        }]
+        self.host_shim._impl_apply_caps(lambda _rows: None, rows2)
+        self.assertEqual(rows2[0]["capabilities"]["gemini-4-neon"]["reasoning_efforts"], ["medium", "high"])
+        self.assertIs(rows2[0]["capabilities"]["gemini-4-neon"]["can_disable_reasoning"], False)
+
+    def test_verification_required_activates_fallback_or_uses_native_error_boundary(self) -> None:
+        self.host_shim.install()
+        self.host_shim.flush()
+        conv = sys.modules["agent.conversation_loop"]
+
+        # 1. Side-effect-free verification_required with fallback activates FailoverReason.auth,
+        #    reloads tools/compression, syncs prompt, and returns None for generic-loop retry.
+        activated_reasons: list = []
+        reloaded: list = []
+
+        def fake_try_activate(*, reason=None):
+            activated_reasons.append(reason)
+            ag.provider = "hp-wu"
+            ag.model = "deepseek-v4.1-flash"
+            ag.api_mode = "chat_completions"
+            ag._cached_system_prompt = "fallback-prompt"
+            return True
+
+        ag = types.SimpleNamespace(
+            api_mode="acp_agent",
+            provider="agy-acp",
+            session_id="s-verif-fb",
+            model="gemini-4-neon",
+            _gateway_user_id="u1",
+            platform="desktop",
+            compression_enabled=False,
+            _agy_saved_compression_enabled=True,
+            _has_pending_fallback=lambda: True,
+            _try_activate_fallback=fake_try_activate,
+            _buffer_diagnostic_status=lambda _msg: None,
+            log_prefix="",
+        )
+        s = types.SimpleNamespace(
+            original_user_message="hi",
+            user_message="hi",
+            messages=[{"role": "user", "content": "hi", "_row_id": "20"}],
+            current_turn_user_idx=0,
+            effective_task_id="t-fb",
+            api_call_count=0,
+            active_system_prompt="agy-prompt",
+        )
+        verif_runner = lambda _ag, _req: {
+            "final_response": "",
+            "error": "AGY account requires Google verification (VALIDATION_REQUIRED).",
+            "error_code": "verification_required",
+            "stop_reason": "error",
+            "has_side_effects": False,
+        }
+        self.host_shim.register_whole_turn_runtime("acp_agent", verif_runner, provider="agy-acp")
+        with (
+            patch.object(self.host_shim, "_reload_agent_tools_for_mode", side_effect=reloaded.append),
+            patch.object(conv, "_sync_failover_system_message", side_effect=lambda a, _m, _p: a._cached_system_prompt, create=True),
+        ):
+            out_fb = conv._turn_without_loop(ag, s, "")
+        self.assertIsNone(out_fb)
+        self.assertEqual(len(activated_reasons), 1)
+        self.assertEqual(getattr(activated_reasons[0], "value", None), "auth")
+        self.assertEqual(reloaded, [ag])
+        self.assertIs(ag.compression_enabled, True)
+        self.assertEqual(s.active_system_prompt, "fallback-prompt")
+        self.assertEqual(s.api_call_count, 1)
+
+        # 2. Verification failure WITH side effects must NOT replay via fallback.
+        fb_called = []
+        ag_se = types.SimpleNamespace(
+            api_mode="acp_agent",
+            provider="agy-acp",
+            session_id="s-verif-se",
+            model="gemini-4-neon",
+            _gateway_user_id="u1",
+            platform="desktop",
+            _has_pending_fallback=lambda: True,
+            _try_activate_fallback=lambda **kw: fb_called.append(kw) or True,
+        )
+        s_se = types.SimpleNamespace(
+            original_user_message="hi",
+            user_message="hi",
+            messages=[{"role": "user", "content": "hi", "_row_id": "21"}],
+            current_turn_user_idx=0,
+            effective_task_id="t-se",
+            api_call_count=0,
+        )
+        verif_se_runner = lambda _ag, _req: {
+            "final_response": "",
+            "error": "AGY account requires Google verification (VALIDATION_REQUIRED).",
+            "error_code": "verification_required",
+            "stop_reason": "error",
+            "has_side_effects": True,
+        }
+        self.host_shim.register_whole_turn_runtime("acp_agent", verif_se_runner, provider="agy-acp")
+        with patch.object(conv, "_finalize_from_state", side_effect=lambda _a, st: {
+            "final_response": st.final_response, "messages": st.messages, "completed": not st.failed, "failed": st.failed,
+        }):
+            out_se = conv._turn_without_loop(ag_se, s_se, "")
+        self.assertEqual(fb_called, [])
+        self.assertEqual(out_se["final_response"], "")
+        self.assertIs(out_se["completed"], False)
+        self.assertIs(out_se["failed"], True)
+        self.assertEqual(out_se["failure_reason"], "auth")
+        self.assertEqual(out_se["error_code"], "verification_required")
+        self.assertIn("VALIDATION_REQUIRED", out_se["error"])
+        # Must NOT append a fake normal role="assistant" reply into messages.
+        self.assertEqual([m["role"] for m in s_se.messages], ["user"])
+
+        # 3. Verification failure with NO fallback leaves native error boundary (empty final_response, no fake assistant).
+        ag_nofb = types.SimpleNamespace(
+            api_mode="acp_agent",
+            provider="agy-acp",
+            session_id="s-verif-nofb",
+            model="gemini-4-neon",
+            _gateway_user_id="u1",
+            platform="desktop",
+            _has_pending_fallback=lambda: False,
+            _try_activate_fallback=lambda **_kw: False,
+        )
+        s_nofb = types.SimpleNamespace(
+            original_user_message="hi",
+            user_message="hi",
+            messages=[{"role": "user", "content": "hi", "_row_id": "22"}],
+            current_turn_user_idx=0,
+            effective_task_id="t-nofb",
+            api_call_count=0,
+        )
+        self.host_shim.register_whole_turn_runtime("acp_agent", verif_runner, provider="agy-acp")
+        with patch.object(conv, "_finalize_from_state", side_effect=lambda _a, st: {
+            "final_response": st.final_response, "messages": st.messages, "completed": not st.failed, "failed": st.failed,
+        }):
+            out_nofb = conv._turn_without_loop(ag_nofb, s_nofb, "")
+        self.assertEqual(out_nofb["final_response"], "")
+        self.assertIs(out_nofb["completed"], False)
+        self.assertEqual(out_nofb["failure_reason"], "auth")
+        self.assertEqual([m["role"] for m in s_nofb.messages], ["user"])
+
+        # 4. Cancelled turn with verification_required must NOT activate fallback.
+        fb_cancel_called = []
+        ag_can = types.SimpleNamespace(
+            api_mode="acp_agent",
+            provider="agy-acp",
+            session_id="s-verif-can",
+            model="gemini-4-neon",
+            _gateway_user_id="u1",
+            platform="desktop",
+            _interrupt_requested=True,
+            _has_pending_fallback=lambda: True,
+            _try_activate_fallback=lambda **kw: fb_cancel_called.append(kw) or True,
+        )
+        s_can = types.SimpleNamespace(
+            original_user_message="hi",
+            user_message="hi",
+            messages=[{"role": "user", "content": "hi", "_row_id": "23"}],
+            current_turn_user_idx=0,
+            effective_task_id="t-can",
+            api_call_count=0,
+        )
+        with patch.object(conv, "_finalize_from_state", side_effect=lambda _a, st: {
+            "final_response": st.final_response, "messages": st.messages, "completed": not st.failed, "failed": st.failed,
+        }):
+            conv._turn_without_loop(ag_can, s_can, "")
+        self.assertEqual(fb_cancel_called, [])
+
+        # 5. Primary route restoration back to whole-turn ACP skips OpenAI client build,
+        #    clears client, disables host compression, and reloads ACP minimal tools — including
+        #    after an in-place hot-reload where agent.agent_runtime_helpers was already in _PATCHED_MODULES.
+        arh = importlib.import_module("agent.agent_runtime_helpers")
+        orig_rpc = getattr(arh._rebuild_primary_client, "__wrapped__", arh._rebuild_primary_client)
+        arh._rebuild_primary_client = orig_rpc
+        self.host_shim._PATCHED_MODULES.add("agent.agent_runtime_helpers")
+        self.assertFalse(getattr(arh._rebuild_primary_client, "_agy_shimmed", False))
+        self.host_shim.flush()
+        self.assertTrue(getattr(arh._rebuild_primary_client, "_agy_shimmed", False))
+        reloaded_restore: list = []
+        openai_called: list = []
+        ag_rest = types.SimpleNamespace(
+            api_mode="acp_agent",
+            provider="agy-acp",
+            model="gemini-4-neon",
+            client="stale-openai-client",
+            _anthropic_client="stale-anth",
+            _is_anthropic_oauth=True,
+            _client_kwargs={"api_key": "x"},
+            compression_enabled=True,
+            _create_openai_client=lambda *a, **kw: openai_called.append((a, kw)),
+        )
+        with patch.object(self.host_shim, "_reload_agent_tools_for_mode", side_effect=reloaded_restore.append):
+            arh._rebuild_primary_client(ag_rest, {"api_mode": "acp_agent", "client_kwargs": {}}, reason="restore_primary")
+        self.assertEqual(openai_called, [])
+        self.assertIsNone(ag_rest.client)
+        self.assertIsNone(ag_rest._anthropic_client)
+        self.assertIs(ag_rest.compression_enabled, False)
+        self.assertIs(ag_rest._agy_saved_compression_enabled, True)
+        self.assertEqual(reloaded_restore, [ag_rest])
+
+        # 6. Tool-tail verification_required with real turn_finalizer + _close_durable_failed_turn:
+        #    keeps projected tool rows in trajectory, on_turn_complete, and durable storage,
+        #    skips pending_tool_result normal assistant close, and writes native FAILED_TURN_DISPLAY_KIND.
+        import agent.turn_finalizer as tf
+        from agent.turn_explainers import TurnExplainersMixin
+        FAILED_TURN_DISPLAY_KIND = conv.FAILED_TURN_DISPLAY_KIND
+        persisted_log: list[list[dict]] = []
+        trajectory_roles: list[list[str]] = []
+        turn_complete_roles: list[list[str]] = []
+
+        class _FakeDBTail:
+            def __init__(self) -> None:
+                self.rows: list[dict] = [{"role": "user", "content": "run tool"}]
+
+            def latest_conversation_role(self, _sid: str) -> str:
+                return self.rows[-1]["role"] if self.rows else ""
+
+        fake_db = _FakeDBTail()
+
+        def _flush_db(msgs: list[dict]) -> None:
+            fake_db.rows = [dict(m) for m in msgs]
+            persisted_log.append([dict(m) for m in msgs])
+
+        tool_proj = (
+            {"role": "assistant", "content": "", "tool_calls": [{"id": "tc1", "type": "function", "function": {"name": "terminal", "arguments": "{}"}}]},
+            {"role": "tool", "tool_call_id": "tc1", "name": "terminal", "content": "ok"},
+        )
+        ag_tool = types.SimpleNamespace(
+            api_mode="acp_agent",
+            provider="agy-acp",
+            base_url="process://agy-acp",
+            session_id="s-verif-tool-tail",
+            model="gemini-4-neon",
+            requested_model="gemini-4-neon",
+            _gateway_user_id="u1",
+            platform="desktop",
+            max_iterations=10,
+            iteration_budget=types.SimpleNamespace(remaining=10, used=1, total=10, max_total=10),
+            _session_db=fake_db,
+            _persist_disabled=False,
+            _flush_messages_to_session_db=_flush_db,
+            _persist_session=lambda msgs, _h: _flush_db(msgs),
+            _drop_trailing_empty_response_scaffolding=lambda _m: None,
+            _save_trajectory=lambda msgs, *_a, **_kw: trajectory_roles.append([m.get("role", "") for m in msgs]),
+            _cleanup_task_resources=lambda *_a, **_kw: None,
+            _drain_pending_steer=lambda: None,
+            _turn_completion_explainer_enabled=lambda: True,
+            _format_turn_completion_explanation=TurnExplainersMixin._format_turn_completion_explanation,
+            clear_interrupt=lambda: None,
+            _tool_guardrail_halt_decision=None,
+            _interrupt_message=None,
+            _response_was_previewed=False,
+            _reused_response_text=None,
+            _current_streamed_assistant_text="",
+            _has_pending_fallback=lambda: False,
+            _try_activate_fallback=lambda **_kw: False,
+            request_overrides={},
+            context_compressor=types.SimpleNamespace(last_prompt_tokens=0, last_real_prompt_tokens=0),
+            **{f"session_{k}": 0 for k in tf._SESSION_TOKEN_KEYS},
+            **{f"session_{k}": (0.0 if "usd" in k else "unknown") for k in tf._SESSION_COST_KEYS},
+        )
+        s_tool = types.SimpleNamespace(
+            original_user_message="run tool",
+            user_message="run tool",
+            messages=[{"role": "user", "content": "run tool", "_row_id": "30"}],
+            conversation_history=[],
+            current_turn_user_idx=0,
+            effective_task_id="t-tool",
+            turn_id="turn-tool-1",
+            api_call_count=1,
+            final_response="",
+            interrupted=False,
+            failed=False,
+            vetoed=False,
+            _turn_exit_reason="",
+            _should_review_memory=False,
+            _pending_verification_response=None,
+            _pending_verification_response_previewed=False,
+            preserved_verification_fallback=False,
+        )
+        tool_verif_runner = lambda _ag, _req: {
+            "final_response": "",
+            "error": "AGY account requires Google verification (VALIDATION_REQUIRED).",
+            "error_code": "verification_required",
+            "stop_reason": "error",
+            "has_side_effects": True,
+            "projected_messages": tool_proj,
+        }
+        self.host_shim.register_whole_turn_runtime("acp_agent", tool_verif_runner, provider="agy-acp")
+        with (
+            patch("agent.turn_finalizer._mirror_turn_to_memory", lambda *_a, **_kw: None),
+            patch("agent.turn_finalizer._invoke_hook_safely", lambda *_a, **_kw: []),
+            patch("agent.turn_finalizer.skill_review_due", lambda *_a, **_kw: False),
+            patch("agent.turn_context.start_deferred_title_upgrade", lambda *_a, **_kw: None),
+            patch("agent.prepared_compaction.maybe_prepare", lambda *_a, **_kw: None),
+            patch("agent.agent_init_session.agent_interface", lambda _a: None),
+            patch(
+                "agent.conversation_loop._notify_context_engine_turn_complete",
+                lambda _a, msgs, **_kw: turn_complete_roles.append([m.get("role", "") for m in msgs]),
+            ),
+        ):
+            out_tool = conv._turn_without_loop(ag_tool, s_tool, "")
+            out_tool["current_turn_user_idx"] = 0
+            # Trajectory, on_turn_complete, and durable storage must ALL see the complete tool rows
+            # without any sentinel or synthesized pending_tool_result normal assistant row.
+            self.assertEqual(trajectory_roles, [["user", "assistant", "tool"]])
+            self.assertEqual(turn_complete_roles, [["user", "assistant", "tool"]])
+            self.assertEqual(fake_db.latest_conversation_role("s-verif-tool-tail"), "tool")
+            self.assertEqual([m["role"] for m in out_tool["messages"]], ["user", "assistant", "tool"])
+            conv._close_durable_failed_turn(ag_tool, out_tool)
+        self.assertEqual(out_tool["messages"][-1]["role"], "assistant")
+        self.assertEqual(out_tool["messages"][-1]["display_kind"], FAILED_TURN_DISPLAY_KIND)
+        self.assertEqual(out_tool["messages"][-1]["display_metadata"]["error_surface"]["layer"], "auth")
+        self.assertEqual(fake_db.rows[-1]["display_kind"], FAILED_TURN_DISPLAY_KIND)
+
+        # 7. Reload -> uninstall -> install preserves _MISSING identity and cleanly restores/re-attaches
+        #    SQLiteSessionRepository delete hooks (including upgrading from a legacy bare object() sentinel).
+        sql_mod = importlib.import_module("persistence.sqlite.conversation.sessions")
+        repo_cls = sql_mod.SQLiteSessionRepository
+        self.host_shim.install()
+        self.host_shim.flush()
+        self.assertTrue(getattr(repo_cls, "_agy_delete_shimmed", False))
+        # Simulate reload + legacy pre-fix bare object() sentinel on _agy_delete_shimmed.
+        prev_missing = self.host_shim._MISSING
+        self.host_shim = importlib.reload(self.host_shim)
+        self.assertIs(self.host_shim._MISSING, prev_missing)
+        self.host_shim.uninstall()
+        self.assertFalse(hasattr(repo_cls, "_agy_delete_shimmed"))
+        self.assertFalse(getattr(arh._rebuild_primary_client, "_agy_shimmed", False))
+        orig_sql_delete = repo_cls.delete
+        self.host_shim.install()
+        self.host_shim.flush()
+        self.assertTrue(getattr(repo_cls, "_agy_delete_shimmed", False))
+        self.assertIsNot(repo_cls.delete, orig_sql_delete)
+        self.assertTrue(getattr(arh._rebuild_primary_client, "_agy_shimmed", False))
+
     def test_host_tools_m1_bearer_preservation_idle_fencing_and_m9_one_shot_actions(self) -> None:
         from contextlib import contextmanager
         host_tools = importlib.import_module(f"{PKG_NAME}.core.host_tools")
@@ -1543,7 +1939,7 @@ class TestHostShimAndContracts(unittest.TestCase):
                 out = scope.call("session_digest", {"action": "digest", "target": "s1", "offset": 0, "max_chars": 40000})
                 self.assertIn("content", out)
                 self.assertLessEqual(seen_args[0]["max_chars"], 8000)
-                self.assertLessEqual(len(out["content"]), host_tools._MAX_RESULT_CHARS)
+                self.assertLessEqual(len(out["content"].encode("utf-8")), host_tools.MAX_RESULT_BYTES)
                 parsed = json.loads(out["content"])
                 self.assertEqual(parsed["returned_chars"], len(parsed["digest"]))
                 self.assertEqual(parsed["next_offset"], len(parsed["digest"]))

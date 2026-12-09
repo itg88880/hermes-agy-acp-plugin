@@ -20,7 +20,6 @@ from providers.base import ProviderProfile
 from .accounts import catalog
 from .core import host_context, native_usage
 from .core.adapter import run_turn
-from .subagents.child_sessions import run_turn as run_child_turn
 from .core.native_compact import compact as native_compact
 from .core import host_shim
 
@@ -29,13 +28,12 @@ for _required_name, _required_obj in (
     ("host_context", host_context),
     ("native_usage", native_usage),
     ("run_turn", run_turn),
-    ("run_child_turn", run_child_turn),
     ("native_compact", native_compact),
     ("host_shim", host_shim),
 ):
     if _required_obj is None:
         raise ImportError(f"agy-acp-spike core symbol {_required_name!r} failed validation")
-if not (callable(run_turn) and callable(run_child_turn) and callable(native_compact)):
+if not (callable(run_turn) and callable(native_compact)):
     raise ImportError("agy-acp-spike core entrypoints must be callable")
 
 host_shim.install()
@@ -93,8 +91,10 @@ class AgyAcpProfile(ProviderProfile):
         from .accounts import quota_usage
         return quota_usage.fetch_account_usage()
 
-    def picker_usage_note(self, snapshot, existing_warning=None):
+    def picker_usage_note(self, snapshot, existing_warning=None, *, model=None, scope=None):
         from .accounts import quota_usage
+        if scope is not None:
+            return quota_usage.picker_focus_note(existing_warning, model=model, scope=scope)
         return quota_usage.format_picker_usage_note(snapshot, existing_warning)
 
     def invalidate_catalog_cache(self) -> None:
@@ -134,7 +134,7 @@ agy_acp = AgyAcpProfile(
 )
 
 register_provider(agy_acp)
-register_whole_turn_runtime(API_MODE, run_turn, provider="agy-acp", child_runner=run_child_turn)
+register_whole_turn_runtime(API_MODE, run_turn, provider="agy-acp")
 # Native /compact: a human /compress on this provider compacts the SAME agy session, never a
 # local summary of the transcript mirror. Registration also flips every automatic ML AI Code
 # compression pass for this mode to stand down (agent.turn_runtime_registry.native_compaction_owned).

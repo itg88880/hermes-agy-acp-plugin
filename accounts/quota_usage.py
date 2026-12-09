@@ -63,7 +63,11 @@ def _probe_system_groups(binary: str, timeout: float = PROBE_TIMEOUT_S) -> list[
 
     env = {
         k: os.environ[k]
-        for k in ("HOME", "USER", "LOGNAME", "LANG", "TMPDIR", "HTTPS_PROXY", "HTTP_PROXY", "ALL_PROXY", "NO_PROXY")
+        for k in (
+            "HOME", "USER", "LOGNAME", "LANG", "TMPDIR",
+            "HTTPS_PROXY", "HTTP_PROXY", "ALL_PROXY", "NO_PROXY",
+            "https_proxy", "http_proxy", "all_proxy", "no_proxy",
+        )
         if k in os.environ
     }
     env["PATH"] = "/usr/bin:/bin:/usr/sbin:/sbin:/opt/homebrew/bin"
@@ -101,12 +105,10 @@ def _probe_managed_groups(home: Path, timeout: float = PROBE_TIMEOUT_S) -> list[
 
 
 def _group_short_name(name: str) -> str:
-    lower = name.lower()
-    if "gemini" in lower:
-        return "Gemini"
-    if "claude" in lower or "gpt" in lower:
-        return "Claude/GPT"
-    return name.strip() or "Model"
+    from .quota_windows import group_pool
+
+    return {"gemini": "Gemini", "claude": "Claude/GPT", "argon": "Argon"}.get(
+        group_pool({"name": name}), name.strip() or "Model")
 
 
 def _window_label(group_short: str, window: str) -> str:
@@ -126,6 +128,8 @@ def _groups_to_snapshot(groups: list[dict[str, Any]], *, identity: str):
         entries = [w for w in (group.get("windows") or []) if isinstance(w, dict)]
         entries.sort(key=lambda w: (str(w.get("window") or "").lower() == "weekly", str(w.get("window") or "")))
         for entry in entries:
+            if entry.get("disabled") is True:
+                continue  # Hermes's generic usage-window contract has no paused state.
             remaining = entry.get("remaining")
             if type(remaining) not in (int, float) or not 0 <= float(remaining) <= 1:
                 continue
@@ -168,8 +172,8 @@ def _system_auth_fingerprint() -> str:
     return "|".join(parts)
 
 
-def _disk_groups_if_fresh(profile: str, account_id: str, *, is_system: bool) -> Optional[list[dict[str, Any]]]:
-    """Read shared ``<profile>/cache/agy-quota-cache.json`` if valid and no non-full window crossed reset."""
+def _disk_groups(profile: str, account_id: str, *, is_system: bool) -> Optional[list[dict[str, Any]]]:
+    """Read the bounded, identity-fenced, last successful receipt."""
     if not profile:
         return None
     path = Path(profile) / "cache" / "agy-quota-cache.json"
@@ -191,28 +195,29 @@ def _disk_groups_if_fresh(profile: str, account_id: str, *, is_system: bool) -> 
             return None
         if is_system and entry.get("auth_fp") != _system_auth_fingerprint():
             return None
-        for group in groups:
-            if not isinstance(group, dict):
-                continue
-            for w in group.get("windows") or ():
-                if not isinstance(w, dict):
-                    continue
-                rem = w.get("remaining")
-                if isinstance(rem, (int, float)) and float(rem) >= 1.0:
-                    continue
-                raw_reset = w.get("reset_at")
-                if isinstance(raw_reset, str) and raw_reset.strip():
-                    try:
-                        dt = datetime.fromisoformat(raw_reset.strip().replace("Z", "+00:00"))
-                        if dt.tzinfo is None:
-                            dt = dt.replace(tzinfo=UTC)
-                        if dt.timestamp() <= now_ts:
-                            return None
-                    except ValueError:
-                        pass
         return groups
     except Exception:
         return None
+
+
+def group_crossed_reset(group, now=None):
+    from agent.account_usage import _parse_dt
+
+    ref = now or datetime.now(UTC)
+    for w in group.get("windows") or ():
+        if not isinstance(w, dict) or w.get("disabled") is True or w.get("remaining") == 1:
+            continue
+        reset = _parse_dt(w.get("reset_at"))
+        if reset is not None and reset <= ref:
+            return True
+    return False
+
+
+def _disk_groups_if_fresh(profile: str, account_id: str, *, is_system: bool) -> Optional[list[dict[str, Any]]]:
+    groups = _disk_groups(profile, account_id, is_system=is_system)
+    if groups and not any(group_crossed_reset(g) for g in groups if isinstance(g, dict)):
+        return groups
+    return None
 
 
 def fetch_account_usage():
@@ -308,6 +313,77 @@ def _remaining_pct(window: Any) -> Optional[int]:
         return int(round(max(0.0, min(100.0, 100.0 - float(used)))))
     except (TypeError, ValueError):
         return None
+
+
+def format_focus_note(focus, *, now=None):
+    """Compact picker subtitle for the actual model only, using both reported clocks."""
+    from agent.account_usage import _parse_dt
+    from .quota_windows import _fraction
+
+    if not focus.get("model"):
+        return None
+    if focus["status"] == "not_entitled":
+        return "当前账号未开通该模型"
+    if focus["status"] not in ("ok", "stale"):
+        return "当前模型额度未知"
+    group = focus["group"]
+    labels = {"gemini": "Gemini", "claude": "Claude/GPT", "argon": "Argon"}
+    label = labels[focus["pool"]]
+    if focus["family"] != focus["pool"]:
+        label += "（与 Argon 共用）"
+    parts = []
+    for w in sorted(group["windows"], key=lambda item: item["window"] == "weekly"):
+        name = {"weekly": "周", "daily": "日"}.get(w["window"], w["window"])
+        if w.get("disabled") is True:
+            parts.append(f"{name} 暂停")
+            continue
+        rem = _fraction(w.get("remaining"))
+        pct = round(100 * rem) if rem is not None else None
+        value = "未知" if pct is None else "<1%" if rem > 0 and pct == 0 else f"{pct}%"
+        cd = _compact_reset_countdown(_parse_dt(w.get("reset_at")), now=now)
+        parts.append(f"{name} {value}" + (f"（{cd}重置）" if cd else ""))
+    return f"{label} {' · '.join(parts)}" + (" · 上次" if focus["status"] == "stale" else "")
+
+
+def cached_catalog_models(profile, account, home, *, revision=None):
+    """Peek at the already-held account catalog; a cold/stale one is not negative evidence."""
+    from . import catalog
+
+    binary = catalog._resolve_binary()
+    key = catalog._entry_key(binary, account, str(home) if home else None, profile=profile, revision=revision)
+    with catalog._lock:
+        _, names = catalog._cached(key, force_refresh=False)
+    return tuple(names or ())
+
+
+def cached_model_focus(profile, account, home, model, *, revision=None):
+    from .quota_windows import resolve_focus
+
+    groups = _disk_groups(profile, account, is_system=(account == "system"))
+    models = cached_catalog_models(profile, account, home, revision=revision) if model else ()
+    focus = resolve_focus(groups, model, catalog_models=models)
+    if focus["status"] == "ok" and group_crossed_reset(focus["group"]):
+        focus["status"] = "stale"
+    return focus
+
+
+def picker_focus_note(warning, *, model, scope, profile=None):
+    """Reuse the receipt cache for the exact account selected by scoped_catalog."""
+    from .account_store import get_store
+
+    account = scope.get("account")
+    if not model or not account or scope.get("scope") == "unknown":
+        return warning
+    store = get_store(profile)
+    profile = str(store.profile)
+    revision = None
+    if scope.get("scope") == "default-account":
+        active, revision = store.active()
+        if account != (active or "system"):
+            return warning
+    home = store.account_home(account) if account != "system" else None
+    note = format_focus_note(cached_model_focus(profile, account, home, model, revision=revision))
+    return f"{warning} · {note}" if warning and note else note or warning
 
 
 def format_picker_usage_note(

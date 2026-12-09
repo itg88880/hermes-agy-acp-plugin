@@ -14,6 +14,8 @@ import secrets
 import socket
 from threading import Event, Thread
 
+from .result_budget import bound_result_text, result_json
+
 logger = logging.getLogger(__name__)
 
 #: One host-tool request body (tool name + arguments). Generous for a skill name or search query,
@@ -25,8 +27,10 @@ def _format_host_tool_text(data: dict) -> str:
     # A plain result crosses as its own text, not as a JSON wrapper around one key: the model on
     # the other side reads prose. Refusals keep the code so a caller can branch on it.
     if "content" in data:
-        return str(data.get("content"))
-    return f"{data.get('error', 'ERROR')}: {data.get('message', '')}".strip()
+        return bound_result_text(str(data.get("content")))
+    if "error" not in data and (data.get("status") == "running" or "handle" in data):
+        return bound_result_text(result_json(data))
+    return bound_result_text(f"{data.get('error', 'ERROR')}: {data.get('message', '')}".strip())
 
 
 @contextmanager

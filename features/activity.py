@@ -231,6 +231,12 @@ def _extract_mcp_inner(raw_name: str, raw_input: Any) -> tuple[str, dict[str, An
     return raw_name, raw_input if isinstance(raw_input, dict) else {}
 
 
+def _extract_server_name(mapping: Any) -> str:
+    if not isinstance(mapping, dict):
+        return ""
+    return str(mapping.get("serverName") or mapping.get("server_name") or mapping.get("ServerName") or "").strip()
+
+
 def _is_focus_only(raw_name: str, raw_input: Any) -> bool:
     if raw_name in _SILENT_FOCUS_TOOLS:
         return True
@@ -982,9 +988,14 @@ class Projector:
             title=title,
             path=first_path,
         )
+        state = self.calls.get(call_id)
+        eff_raw_name = raw_name or (state.get("raw_name") if isinstance(state, dict) else "")
+        if eff_raw_name in ("mcp_tool", "call_mcp_tool"):
+            raw_srv = _extract_server_name(raw_input)
+            if raw_srv and not _extract_server_name(fresh_args):
+                fresh_args["serverName"] = sanitize(raw_srv, MAX_ARG_CHARS)
         resolved_path = first_path or str(fresh_args.get("path") or "")
 
-        state = self.calls.get(call_id)
         out: list[Activity] = []
         if state is None:
             if call_id in self.seen_call_ids:
@@ -1017,6 +1028,8 @@ class Projector:
         elif state["closed"]:
             return out
         else:
+            prev_name = state["name"]
+            prev_server = _extract_server_name(state["args"])
             if raw_name and not state.get("raw_name"):
                 state["raw_name"] = raw_name
             if diff_text:
@@ -1029,12 +1042,28 @@ class Projector:
                 state["name"] = native_name
             if has_input:
                 state["args"].update(fresh_args)
+            new_server = _extract_server_name(state["args"])
+            is_generic_mcp = (
+                raw_name in ("mcp_tool", "call_mcp_tool")
+                or state.get("raw_name") in ("mcp_tool", "call_mcp_tool")
+            )
+            server_changed = bool(is_generic_mcp and new_server and new_server != prev_server)
+            name_resolved = bool(
+                is_generic_mcp
+                and prev_name != state["name"]
+                and prev_name.startswith("agy/")
+                and not state["name"].startswith("agy/")
+            )
             if status not in TERMINAL_STATUSES:
                 if labelled and preview and preview != state["preview"]:
                     state["preview"] = preview
                     if state["name"] not in ("read_file", "patch", "write_file", "todo"):
                         state["args"]["context"] = preview
                     out.append(Activity(phase="progress", name=state["name"], preview=preview,
+                                        status=status or "in_progress", call_id=call_id,
+                                        args=dict(state["args"]), raw_name=state["raw_name"]))
+                elif server_changed or name_resolved:
+                    out.append(Activity(phase="update", name=state["name"], preview=state["preview"],
                                         status=status or "in_progress", call_id=call_id,
                                         args=dict(state["args"]), raw_name=state["raw_name"]))
                 elif started:
