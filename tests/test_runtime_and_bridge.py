@@ -2598,15 +2598,21 @@ class TestTimeoutToolIdlePoolAndTranscriptFixes(unittest.TestCase):
             os.chmod(home, 0o700)
             work = root / "workspace"
             work.mkdir()
+            fake_userhome = root / "userhome"
+            fake_agy = fake_userhome / ".gemini" / "bin" / "agy"
+            fake_agy.parent.mkdir(parents=True)
+            fake_agy.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+            os.chmod(fake_agy, 0o755)
             env_vars = {
-                "HOME": str(Path.home()),
+                "HOME": str(fake_userhome),
                 "https_proxy": "http://127.0.0.1:7890",
                 "http_proxy": "http://127.0.0.1:7891",
                 "all_proxy": "socks5://127.0.0.1:7892",
                 "no_proxy": "corp.local",
                 "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
             }
-            with patch.dict(os.environ, env_vars, clear=True):
+            with patch.dict(os.environ, env_vars, clear=True), \
+                 patch.object(account_runtime, "supported", return_value=True):
                 _cmd, m_env = account_runtime.command(home, ["acp"], workspace=str(work), restrict_workspace=False)
                 self.assertEqual(m_env.get("https_proxy"), "http://127.0.0.1:7890")
                 self.assertEqual(m_env.get("http_proxy"), "http://127.0.0.1:7891")
@@ -2643,7 +2649,7 @@ class TestTimeoutToolIdlePoolAndTranscriptFixes(unittest.TestCase):
 
             # Independent NO_PROXY vs no_proxy: no_proxy=* must NOT pollute NO_PROXY!
             split_env = {
-                "HOME": str(Path.home()),
+                "HOME": str(fake_userhome),
                 "NO_PROXY": "corp.local",
                 "no_proxy": "*",
                 "PATH": os.environ.get("PATH", "/usr/bin:/bin"),

@@ -20,7 +20,7 @@ jobs:
         uses: actions/checkout@v4
         with:
           repository: NousResearch/hermes-agent
-          ref: v0.23.5
+          ref: v1.0.0
           path: hermes-agent
 
       - name: Setup Python 3.14
@@ -36,7 +36,7 @@ jobs:
       - name: Install Hermes host and test dependencies
         run: |
           python -m pip install --upgrade pip
-          python -m pip install pytest pyflakes pyyaml "ruamel.yaml" python-dotenv fastapi httpx mcp uvicorn starlette pydantic rich openai requests psutil packaging truststore croniter snowballstemmer Markdown pathspec python-multipart tomli-w jinja2 prompt_toolkit websockets
+          python -m pip install pytest pyflakes pyyaml "ruamel.yaml" python-dotenv fastapi httpx mcp uvicorn starlette pydantic rich openai requests psutil packaging truststore croniter snowballstemmer Markdown pathspec python-multipart tomli-w jinja2 prompt_toolkit websockets defusedxml aiohttp
 
       - name: Compile Python sources
         working-directory: hermes-agy-acp-plugin
