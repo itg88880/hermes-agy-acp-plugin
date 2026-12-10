@@ -140,6 +140,7 @@ class TestOutboundBrandHygiene(unittest.TestCase):
                     req,
                     watermark={},
                     managed_account=True,
+                    include_soul=True,
                     extra_append="Prefer Hermes auxiliary vision model.",
                 )
 
@@ -154,10 +155,56 @@ class TestOutboundBrandHygiene(unittest.TestCase):
                 [],
                 f"turn preamble leaked brand prose:\n{plan.preamble}",
             )
+            self.assertIn("Follow host working standards.", plan.append)
+            self.assertNotIn("SOUL.md", plan.append)
             self.assertIn("- host-agent:", plan.append)
             self.assertIn("- host-dashboard-ops:", plan.append)
             self.assertIn("- host-gateway-ops:", plan.append)
             self.assertIn("~/.hermes/logs/a.log", plan.append)
+
+    def test_prepare_omits_soul_by_default_and_never_calls_loader(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            home = Path(td)
+            (home / "memories").mkdir(parents=True)
+            (home / "SOUL.md").write_text("SECRET_SOUL_PERSONA_SENTINEL", encoding="utf-8")
+            (home / "memories" / "USER.md").write_text("Prefer concise replies.", encoding="utf-8")
+            agent = types.SimpleNamespace(
+                _session_db=None,
+                skip_context_files=False,
+                valid_tool_names={"skill_view"},
+            )
+            req = types.SimpleNamespace(
+                session_id="s-no-soul",
+                text="hello",
+                context=types.SimpleNamespace(
+                    profile_home=str(home),
+                    user_id="u1",
+                    history=(),
+                    current_row_id="r1",
+                    turn_memory="",
+                ),
+            )
+            self.hc._SOUL_CACHE.clear()
+            self.hc._CORE_MEMORY_CACHE.clear()
+            self.hc._SKILLS_CACHE.clear()
+            with (
+                mock.patch("hermes_constants.get_hermes_home", return_value=home),
+                mock.patch("agent.prompt_builder.load_soul_md", side_effect=AssertionError("must not load SOUL.md by default")),
+                mock.patch("agent.prompt_builder.build_skills_system_prompt", return_value=""),
+                mock.patch.object(self.hc, "_global_gemini_rules", return_value=("", None)),
+            ):
+                plan = self.hc.prepare(
+                    agent,
+                    req,
+                    watermark={},
+                    managed_account=True,
+                )
+
+            self.assertIsNotNone(plan.append)
+            self.assertNotIn("SECRET_SOUL_PERSONA_SENTINEL", plan.append)
+            self.assertNotIn(self.hc._PERSONA_HEADER, plan.append)
+            self.assertNotIn("SOUL.md", plan.append)
+            self.assertIn("Prefer concise replies.", plan.append)
 
     def test_sanitize_schema_recursively_scrubs_descriptions(self) -> None:
         raw = {

@@ -78,7 +78,7 @@ flowchart LR
 - **连接池与预热**：LRU + 空闲 TTL（`300s`，4 槽）进程池，配合网关启动预热（`_PrewarmSlot`），省去每轮冷启动 CLI 开销；支持会话中断、进程组级清理与轮次内插话（`hermes.agent/turnBoundSteering`）。
 - **审批等待时间补偿 (`approval_timer.py`)**：人类审批工具调用（`session/request_permission`）的等待耗时（最高 `900s`）从轮次超时预算（空闲 `120s` / 硬上限 `600s`）中自动扣除，思考审批多久都不会误触发超时。
 - **Prompt Prefix 冻结与增量回放 (`host_context.py`, `session_instructions.py`)**：
-  - 优先协商 `_meta.antigravity.systemPrompt.append` 注入工作原则（`SOUL.md`）、全局规则（`GEMINI.md`）、核心记忆（`MEMORY.md`/`USER.md`）与技能索引；
+  - 优先协商 `_meta.antigravity.systemPrompt.append` 注入全局规则（`GEMINI.md`）、核心记忆（`MEMORY.md`/`USER.md`）与技能索引；宿主 `SOUL.md` 默认**不注入**（opt-in，需显式配置 `include_soul: true` 或 `HERMES_AGY_INCLUDE_SOUL=true` 才追加）；
   - 首轮送达后冻结第 1 页前缀（`stable_delivered=True`），后续轮次不再反复修改系统提示词破坏 KV 缓存，直到 `/compress` 主动刷新；历史消息按 `agy_acp_context` 水位线仅增量回放新增部分。
 - **流式体验优化 (`adapter.py`, `activity.py`, `media.py`)**：
   - 实时流式前瞻 `_split_stream_safe()` 将 `[label](file://...#Lx-Ly)` 规范为行内代码并保留上层父目录名，避免流式输出中途闪烁成整行附件卡片；
@@ -153,6 +153,8 @@ plugins:
   entries:
     agy-acp-spike:
       enabled: true
+      # 可选：是否将宿主 ~/.hermes/SOUL.md 追加到 systemPrompt.append（默认 false，按需开启）
+      include_soul: false
       # 可选：开启流式思维链翻译（默认 false，不外发任何思维内容）
       thought_translate: false
       thought_translate_engine: google      # google / edge / google/edge（跨供应商需显式配置）
@@ -194,6 +196,7 @@ hermes plugins adopt agy-acp-spike
 | :--- | :--- | :--- |
 | `HERMES_AGY_SANDBOX` | 三档沙箱模式：`true`/`strict`（严格工作区沙箱，系统号传 `--sandbox`）、`identity`（托管账号纯内核 Keychain/跨 profile 账号/信号 Seatbelt 隔离，不含任何 `no-sandbox` 豁免；系统号无托管 Seatbelt 自动按 `strict` 处理）、`false`/`off`（**v0.5.0 起托管号无 `sandbox-exec`**，原 `false` 仅保留内核身份隔离请改写为 `identity`；通过 `AGY_CLI_FORCE_FILE_TOKEN_STORAGE=true` + 凭据树无软链/硬链校验 + 启动器私有 `.verified-bins` 下 Google 签名 `0500` 验证副本绑定隔离账号，任一门禁不满足自动 fail-closed 回退 `identity`）。`strict` 模式下跳过后台预热 | `true` (`strict`) |
 | `HERMES_AGY_INCLUDE_DEFAULT_CUSTOMIZATIONS` | 系统账号下是否继承 `~/.gemini/config/plugins/` 桌面端扩展（默认 `false` 隔离，避免重复加载插件与放大后台复审；托管沙箱账号始终强制隔离） | `false` |
+| `HERMES_AGY_INCLUDE_SOUL` | 是否将宿主 `~/.hermes/SOUL.md` 追加到 `agy` 的 `systemPrompt.append`（默认 `false` 不注入，保持 `agy` 原生系统身份；也可在 `plugins.entries.agy-acp-spike.include_soul` 配置，环境变量优先） | `false` |
 | `HERMES_AGY_PREWARM` | 控制网关启动后是否后台预热空闲 `agy acp` 进程（仅在 `sandbox` 为 `identity`/`off`/`false` 时生效） | 网关中非 `strict` 时开启 |
 | `HERMES_AGY_SESSION_POOL` | 启用/禁用按会话复用的 ACP 进程池（`true`/`false`） | 随 `pool_idle_ttl_seconds > 0` 自动启用 |
 | `HERMES_AGY_POOL_IDLE_TTL` | 进程池空闲进程回收 TTL（秒），设为 `0` 关闭进程池 | `300` |

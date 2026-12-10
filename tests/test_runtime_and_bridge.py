@@ -1039,8 +1039,8 @@ class TestAdapterStateAndWatermark(unittest.TestCase):
             prep_calls: list[dict] = []
             commit_calls: list[dict] = []
 
-            def fake_prepare(ag, rq, *, watermark=None, managed_account=False, extra_append="", session_handle=""):
-                prep_calls.append({"watermark": watermark, "extra_append": extra_append, "session_handle": session_handle})
+            def fake_prepare(ag, rq, *, watermark=None, managed_account=False, include_soul=False, extra_append="", session_handle="", **_extra):
+                prep_calls.append({"watermark": watermark, "include_soul": include_soul, "extra_append": extra_append, "session_handle": session_handle})
                 return host_context.Plan(append=extra_append or None, current_row_id="r2", watermark=dict(watermark or {}))
 
             def fake_build_wm(rq, plan, *, applied=True, session_handle="", assistant_text="", own_assistant=True, outcome_state="delivered", **_extra):
@@ -2879,6 +2879,84 @@ class TestTimeoutToolIdlePoolAndTranscriptFixes(unittest.TestCase):
                  patch.object(acp_client, "chat_turn", side_effect=fake_chat):
                 adapter.run_turn(ag, req2)
             self.assertEqual(seen_appends[1], seen_appends[0])
+
+    def test_include_soul_runtime_settings_and_adapter_opt_in(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            clean_env = {k: v for k, v in os.environ.items() if k != "HERMES_AGY_INCLUDE_SOUL"}
+            with patch.dict(os.environ, clean_env, clear=True):
+                with patch("hermes_cli.config.load_config_readonly", return_value={}):
+                    self.assertFalse(acp_client.runtime_settings()["include_soul"])
+                with patch(
+                    "hermes_cli.config.load_config_readonly",
+                    return_value={"plugins": {"entries": {"agy-acp-spike": {"include_soul": True}}}},
+                ):
+                    self.assertTrue(acp_client.runtime_settings()["include_soul"])
+                with patch.dict(os.environ, {"HERMES_AGY_INCLUDE_SOUL": "false"}), patch(
+                    "hermes_cli.config.load_config_readonly",
+                    return_value={"plugins": {"entries": {"agy-acp-spike": {"include_soul": True}}}},
+                ):
+                    self.assertFalse(acp_client.runtime_settings()["include_soul"])
+                with patch.dict(os.environ, {"HERMES_AGY_INCLUDE_SOUL": "true"}), patch(
+                    "hermes_cli.config.load_config_readonly",
+                    return_value={"plugins": {"entries": {"agy-acp-spike": {"include_soul": False}}}},
+                ):
+                    self.assertTrue(acp_client.runtime_settings()["include_soul"])
+
+            Path(tmp, "SOUL.md").write_text("SOUL_OPT_IN_MARKER", encoding="utf-8")
+            host_context = importlib.import_module(f"{_PKG_NAME}.core.host_context")
+            host_context._SOUL_CACHE.clear()
+
+            def _run_once(session_id: str, rt_val: dict) -> str:
+                seen: list[str] = []
+                db = _FakeDB()
+                ag = SimpleNamespace(
+                    _session_db=db,
+                    provider="agy-acp",
+                    session_id=session_id,
+                    model="m",
+                    platform="cli",
+                    _interrupt_requested=False,
+                    _fire_stream_delta=lambda _t: None,
+                    skip_context_files=False,
+                )
+                req = SimpleNamespace(
+                    session_id=session_id,
+                    text="hello",
+                    cwd=tmp,
+                    model="m",
+                    media=(),
+                    context=SimpleNamespace(profile_home=tmp, history=(), current_row_id="r1", turn_memory="", user_id="u1"),
+                )
+
+                def fake_chat(**kw):
+                    seen.append(str(kw.get("system_prompt_append") or ""))
+                    kw["delivery"]["prompt_sent"] = True
+                    kw["on_session"](f"agy-{session_id}")
+                    return {
+                        "session_id": f"agy-{session_id}", "text": "ok", "stop_reason": "end_turn",
+                        "prompt_sent": True, "pooled": False, "model": "m", "instructions": "meta",
+                    }
+
+                with patch.dict(os.environ, {"HERMES_HOME": tmp}), \
+                     patch.object(adapter, "_resolve_binary", return_value="/bin/agy"), \
+                     patch.object(account_runtime, "route_for_turn", return_value=("system", None)), \
+                     patch.object(host_tools, "_settings", return_value=(None, {}, False)), \
+                     patch.object(host_tools, "host_tools_mcp", lambda a, r, **k: nullcontext([])), \
+                     patch.object(acp_client, "runtime_settings", return_value=rt_val), \
+                     patch.object(acp_client, "chat_turn", side_effect=fake_chat):
+                    adapter.run_turn(ag, req)
+                return seen[0] if seen else ""
+
+            append_default = _run_once("hs-soul-off", {"sandbox": True, "include_default_customizations": True})
+            self.assertNotIn("SOUL_OPT_IN_MARKER", append_default)
+            self.assertNotIn("SOUL.md", append_default)
+
+            append_enabled = _run_once(
+                "hs-soul-on",
+                {"sandbox": True, "include_default_customizations": True, "include_soul": True},
+            )
+            self.assertIn("SOUL_OPT_IN_MARKER", append_enabled)
+            self.assertNotIn("SOUL.md", append_enabled)
 
     def test_uppercase_error_codes_normalized_and_failover_store_uses_real_api(self):
         host_shim = importlib.import_module(f"{_PKG_NAME}.core.host_shim")

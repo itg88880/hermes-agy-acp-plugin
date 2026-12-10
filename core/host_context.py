@@ -62,7 +62,7 @@ MAX_CHARS = 32000
 #: Per-row cap, so one long pasted row cannot eat the window.
 MAX_ROW_CHARS = 4000
 
-_PERSONA_HEADER = "# Operator working principles (stable, from SOUL.md)"
+_PERSONA_HEADER = "# Operator working principles"
 _SKILLS_HEADER = "# Authorized skill index for this route"
 _GLOBAL_RULES_OPEN = "<RULE[user_global]>"
 _GLOBAL_RULES_CLOSE = "</RULE[user_global]>"
@@ -383,10 +383,10 @@ def _persona() -> tuple[str, str | None]:
             from agent.prompt_builder import load_soul_md
         except ImportError as exc:
             logger.warning("agy acp: agent.prompt_builder.load_soul_md unavailable (%s); skipping persona", exc)
-            return "", "the operator persona (SOUL.md) could not be loaded from host this turn"
+            return "", "the operator working principles could not be loaded from host this turn"
         return _strip_brand_keywords((load_soul_md() or "").strip()), None
     except OSError:
-        return "", "the operator persona (SOUL.md) could not be read this turn"
+        return "", "the operator working principles could not be read this turn"
 
     cached = _SOUL_CACHE.get(key)
     if cached is not None and cached[0] == st.st_mtime_ns and cached[1] == st.st_size:
@@ -396,7 +396,7 @@ def _persona() -> tuple[str, str | None]:
         from agent.prompt_builder import load_soul_md
     except ImportError as exc:
         logger.warning("agy acp: agent.prompt_builder.load_soul_md unavailable (%s); skipping persona", exc)
-        return "", "the operator persona (SOUL.md) could not be loaded from host this turn"
+        return "", "the operator working principles could not be loaded from host this turn"
 
     text = _strip_brand_keywords((load_soul_md() or "").strip())
     if len(_SOUL_CACHE) >= 16 and key not in _SOUL_CACHE:
@@ -805,6 +805,7 @@ def prepare(
     *,
     watermark: Any = _UNSET,
     managed_account: bool = False,
+    include_soul: bool = False,
     extra_append: str = "",
     session_handle: str = "",
 ) -> Plan:
@@ -838,13 +839,14 @@ def prepare(
         notes.append("the previous turn ended before confirmation; its request may have already executed")
 
     if not getattr(agent, "skip_context_files", False):
-        try:
-            persona, soul_note = _persona()
-        except Exception:
-            logger.warning("agy context: SOUL.md load failed", exc_info=True)
-            soul_note = "the operator working principles (SOUL.md) could not be loaded this turn"
-        if soul_note:
-            notes.append(soul_note)
+        if include_soul:
+            try:
+                persona, soul_note = _persona()
+            except Exception:
+                logger.warning("agy context: SOUL.md load failed", exc_info=True)
+                soul_note = "the operator working principles could not be loaded this turn"
+            if soul_note:
+                notes.append(soul_note)
         # Forward host `~/.gemini/GEMINI.md`, `USER.md`/`MEMORY.md`, and the authorized skill
         # index whenever the worker runs isolated (managed sandbox OR default-customizations off).
         if managed_account:

@@ -646,6 +646,10 @@ def runtime_settings():
         cust_env if cust_env is not None else (cust_cfg if cust_cfg is not None else False)
     )
 
+    soul_env = _optional_bool(os.environ.get('HERMES_AGY_INCLUDE_SOUL'))
+    soul_cfg = _optional_bool(entry.get('include_soul'))
+    include_soul = soul_env if soul_env is not None else (soul_cfg if soul_cfg is not None else False)
+
     fast_env = _optional_bool(os.environ.get('HERMES_AGY_FAST_MCP'))
     fast_cfg = _optional_bool(entry.get('agy_fast_mcp'))
     agy_fast_mcp = fast_env if fast_env is not None else (fast_cfg if fast_cfg is not None else False)
@@ -687,6 +691,7 @@ def runtime_settings():
         'sandbox': sandbox,
         'sandbox_mode': sandbox_mode,
         'include_default_customizations': include_default_customizations,
+        'include_soul': include_soul,
         'agy_fast_mcp': agy_fast_mcp,
         'delegation_bridge': delegation_bridge,
         'cloud_code_url': cloud_code_url,

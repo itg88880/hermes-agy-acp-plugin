@@ -1295,7 +1295,7 @@ class TestLifecycleHooksWorktreesAndPermissions(unittest.TestCase):
                  patch.object(account_runtime, "route_for_turn", return_value=("system", None)), \
                  patch.object(host_tools, "_settings", return_value=(None, {}, False)), \
                  patch.object(host_tools, "host_tools_mcp", lambda a, r, **k: nullcontext([])), \
-                 patch.object(acp_client, "runtime_settings", return_value={"sandbox": True, "max_tokens_auto_continue": 2}), \
+                 patch.object(acp_client, "runtime_settings", return_value={"sandbox": True, "max_tokens_auto_continue": 2, "include_soul": True}), \
                  patch.object(acp_client, "chat_turn", side_effect=fake_chat):
                 out = adapter.run_turn(ag, req)
 

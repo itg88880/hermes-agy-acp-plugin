@@ -2075,14 +2075,17 @@ def _run_turn_inner(
     try:
         rt: dict[str, Any] = {}
         include_defaults = False
+        include_soul = False
         agy_fast_enabled = False
         try:
             rt = _client().runtime_settings() or {}
             include_defaults = bool(rt.get("include_default_customizations", False))
+            include_soul = bool(rt.get("include_soul", False))
             agy_fast_enabled = bool(rt.get("agy_fast_mcp", False))
         except Exception:
             rt = {}
             include_defaults = False
+            include_soul = False
             agy_fast_enabled = False
         # Inject whitelisted agy-fast stdio MCP only when default desktop plugins are isolated
         # (managed accounts are always isolated; system account is isolated unless include_defaults=True).
@@ -2108,6 +2111,7 @@ def _run_turn_inner(
             request,
             watermark=watermark,
             managed_account=(home is not None) or (not include_defaults),
+            include_soul=include_soul,
             extra_append=extra_append,
             session_handle=str(state.get("session_id") or ""),
         )
